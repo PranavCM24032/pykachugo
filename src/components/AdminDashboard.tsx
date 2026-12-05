@@ -2181,6 +2181,23 @@ export const AdminDashboard: React.FC = () => {
                       filteredStandardTeams.length === 0 ? (
                         <EmptyTabNotice label="No registered teams yet." />
                       ) : (
+                        // Flatten teams: each mission gets its own row, repeating team info
+                        // Unique user is identified by tid
+                        const missionRows = pagedRegTeams.flatMap((team, tIndex) => {
+                          const missions = team.missions || ['UNASSIGNED'];
+                          return missions.map((mission, mIndex) => ({
+                            team,
+                            mission,
+                            rowKey: `${team.tid}-${team.name}-${mission}`,
+                          }));
+                        });
+
+                        // Sort by team name then mission for consistent ordering
+                        missionRows.sort((a, b) =>
+                          a.team.name.localeCompare(b.team.name) ||
+                          a.mission.localeCompare(b.mission)
+                        );
+
                         <table className="w-full text-left border-collapse min-w-[720px]">
                           <thead>
                             <tr className="border-b border-slate-800/80 bg-slate-900/40 text-xs font-medium text-slate-400">
@@ -2194,32 +2211,36 @@ export const AdminDashboard: React.FC = () => {
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-slate-800/60 text-xs">
-                            {pagedRegTeams.map((team, index) => (
-                              <tr
-                                key={`${team.tid}-${team.name}`}
-                                className="hover:bg-slate-800/30 transition-colors"
-                              >
-                                <td className="py-3 px-4 font-mono tabular-nums text-slate-500">
-                                  {tableStartIdx + index + 1}
-                                </td>
-                                <td className="py-3 px-4 font-mono tabular-nums text-slate-400">
-                                  {formatTime(team.regTime)}
-                                </td>
-                                <td className="py-3 px-4 font-mono tabular-nums text-slate-300 font-medium">
-                                  {team.tid || '-'}
-                                </td>
-                                <td className="py-3 px-4 font-medium text-white">{team.name}</td>
-                                <td className="py-3 px-4 font-mono text-slate-300 max-w-[240px] truncate">
-                                  {team.email || '-'}
-                                </td>
-                                <td className="py-3 px-4 font-mono text-slate-300">
-                                  {team.language || 'PYTHON'}
-                                </td>
-                                <td className="py-3 px-4 font-mono text-indigo-300">
-                                  {team.mission}
-                                </td>
-                              </tr>
-                            ))}
+                            {missionRows.map((row, i) => {
+                              const team = row.team;
+                              const index = tableStartIdx + i;
+                              return (
+                                <tr
+                                  key={row.rowKey}
+                                  className="hover:bg-slate-800/30 transition-colors"
+                                >
+                                  <td className="py-3 px-4 font-mono tabular-nums text-slate-500">
+                                    {index + 1}
+                                  </td>
+                                  <td className="py-3 px-4 font-mono tabular-nums text-slate-400">
+                                    {formatTime(team.regTime)}
+                                  </td>
+                                  <td className="py-3 px-4 font-mono tabular-nums text-slate-300 font-medium">
+                                    {team.tid || '-'}
+                                  </td>
+                                  <td className="py-3 px-4 font-medium text-white">{team.name}</td>
+                                  <td className="py-3 px-4 font-mono text-slate-300 max-w-[240px] truncate">
+                                    {team.email || '-'}
+                                  </td>
+                                  <td className="py-3 px-4 font-mono text-slate-300">
+                                    {team.language || 'PYTHON'}
+                                  </td>
+                                  <td className="py-3 px-4 font-mono text-indigo-300">
+                                    {row.mission}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       )

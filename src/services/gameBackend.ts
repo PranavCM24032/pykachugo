@@ -2301,7 +2301,8 @@ export async function hydrateSessionFromIndexedDb(epoch: number): Promise<{
       getSessionStateIdb<TeamProgressDoc>(`progress:${tidKey}`),
       getSessionStateIdb<Record<string, PuzzleNotebookEntry>>(`notebook:${tidKey}`),
     ]);
-    if (prog && prog.epoch === epoch) {
+    // Load progress if it exists; epoch advance is handled by admin wipeAllLocalGameStorage
+    if (prog) {
       activeProgressMap.set(tidKey, prog);
     }
     if (nb) {
