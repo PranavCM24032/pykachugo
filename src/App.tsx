@@ -1917,7 +1917,7 @@ const PokedexGameApp: React.FC = () => {
           }
 
           if (!matchedPuzzle) {
-            showToast('❌ Invalid Signal - Access Denied', 'error');
+            showToast('Wrong QR, Don\'t jump', 'error');
             playSound('error');
             return;
           }
