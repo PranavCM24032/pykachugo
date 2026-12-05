@@ -578,14 +578,14 @@ export async function storeStarterCatalogIdb(params: {
 }): Promise<{ verified: boolean; puzzleCount: number; meta: CatalogCacheMeta }> {
   const cleanEpoch = Math.max(1, Math.floor(params.epoch));
   const existingMeta = await getCatalogMetaIdb(cleanEpoch);
-  const sameVersionAndUnexpired =
+  const canMergePreserveTracks =
     Boolean(existingMeta) &&
     existingMeta!.catalogVersion === params.catalogVersion &&
     existingMeta!.verifiedStorage &&
-    Date.now() <= existingMeta!.expiresAt;
+    (params.isPartialCatalog !== false || !existingMeta!.isPartialCatalog);
 
-  // If version hasn't changed, merge starter rows + memes cleanly without wiping already-preloaded linked tracks
-  if (!sameVersionAndUnexpired) {
+  // If version hasn't changed, merge starter rows + memes cleanly without wiping already-preloaded linked tracks (even across TTL refresh)
+  if (!canMergePreserveTracks) {
     const bulkResult = await storeBulkCatalogIdb(params);
     const updatedMeta: CatalogCacheMeta = {
       ...bulkResult.meta,
@@ -1198,6 +1198,40 @@ export async function getSubmissionQueueCountsIdb(): Promise<{
   }
 
   return { pending, syncing, failed, synced, lastError };
+}
+
+export async function getQueuedSolvedPuzzleIdsIdb(
+  tid: string,
+  epoch: number
+): Promise<number[]> {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  const cleanEpoch = Math.max(1, Math.floor(epoch || 1));
+  if (!cleanTid) return [];
+
+  const db = await openCacheDb();
+  let rows: CachedSubmissionRecord[] = [];
+  if (!db) {
+    rows = Array.from(memoryFallbackStores.submissions.values()).filter(
+      (s) => s.tid === cleanTid && s.epoch === cleanEpoch
+    );
+  } else {
+    const tx = db.transaction(STORE_SUBMISSIONS, 'readonly');
+    rows = await idbReq<CachedSubmissionRecord[]>(
+      tx
+        .objectStore(STORE_SUBMISSIONS)
+        .index('by_tid_epoch')
+        .getAll(IDBKeyRange.only([cleanTid, cleanEpoch]))
+    );
+  }
+
+  const ids = new Set<number>();
+  rows.forEach((s) => {
+    if (s.kind === 'SOLVE' || s.action === 'SOLVED') {
+      const pid = Number(s.puzzleId);
+      if (pid > 0 && !Number.isNaN(pid)) ids.add(pid);
+    }
+  });
+  return Array.from(ids).sort((a, b) => a - b);
 }
 
 /**

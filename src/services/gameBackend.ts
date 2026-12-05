@@ -34,6 +34,7 @@ import {
   getPuzzleByLinkIdIdb,
   getPuzzleSummariesIdb,
   getPuzzlesByIdsIdb,
+  getQueuedSolvedPuzzleIdsIdb,
   getRegistrationByIdIdb,
   getSessionStateIdb,
   getSubmissionQueueCountsIdb,
@@ -571,7 +572,13 @@ export function isPuzzleAllowed(
   const id = Number(puzzle.id);
   if (solvedIds.has(id) || unlockedIds.has(id)) return true;
   if (allPuzzles && allPuzzles.length > 0) {
-    return getLeadPuzzleIds(allPuzzles).has(id);
+    if (getLeadPuzzleIds(allPuzzles).has(id)) return true;
+    return allPuzzles.some(
+      (p) =>
+        solvedIds.has(Number(p.id)) &&
+        Array.isArray(p.nextPuzzleId) &&
+        p.nextPuzzleId.some((n) => Number(n) === id)
+    );
   }
   return false;
 }
@@ -591,7 +598,7 @@ export function puzzleGateMessage(
   );
   if (prereqs.length > 0) {
     if (!currentPuzzle) {
-      return `🔒 Locked! Solve P${prereqs[0].id} (${prereqs[0].linkid}) first.`;
+      return `🔒 Locked! Solve P${prereqs[0].id} first.`;
     }
     return '🔒 Out of sequence! Finish your current puzzle first.';
   }
@@ -642,7 +649,7 @@ export function extractUniversalScanCode(rawCode: string): string {
       let extracted = '';
       params.forEach((val, key) => {
         const k = key.toLowerCase();
-        if (!extracted && (k === 'linkid' || k === 'memid')) {
+        if (!extracted && (k === 'linkid' || k === 'memid' || k === 'memeid')) {
           extracted = val;
         }
       });
@@ -660,7 +667,7 @@ export function extractUniversalScanCode(rawCode: string): string {
 export function getDeepLinkCodeFromLocation(): { linkId: string; memeId: string; rawSlug: string } {
   const params = new URLSearchParams(window.location.search);
   const linkId = standardizeString(params.get('linkid'));
-  const memeId = standardizeString(params.get('memid'));
+  const memeId = standardizeString(params.get('memid') || params.get('memeid'));
   let rawSlug = '';
   if (!linkId && !memeId) {
     const seg = (window.location.pathname || '').split('/').filter(Boolean).pop();
@@ -967,18 +974,11 @@ export function extractTeamEmails(entry: Partial<TeamEntry>): string[] {
 }
 
 let teamsMemoryCache: TeamEntry[] | null = null;
-let teamsByEmailLowerCache = new Map<string, TeamEntry>();
 let teamsLoadInFlight: Promise<TeamEntry[]> | null = null;
 const teamAuthRefreshInFlight = new Set<string>();
 
 function rebuildTeamsIndex(teams: TeamEntry[]): void {
   teamsMemoryCache = teams;
-  teamsByEmailLowerCache = new Map();
-  teams.forEach((t) => {
-    extractTeamEmails(t).forEach((email) => {
-      teamsByEmailLowerCache.set(email, t);
-    });
-  });
 }
 
 function mergeBaseTeamsWithOverrides(baseTeams: Partial<TeamEntry>[]): TeamEntry[] {
@@ -1075,29 +1075,10 @@ export async function loadMergedTeams(): Promise<TeamEntry[]> {
   return teamsLoadInFlight;
 }
 
-export function authenticateTeamLocal(emailInput: string): TeamEntry | null {
-  const cleanEmail = normalizeEmail(emailInput);
-  if (!cleanEmail || !teamsMemoryCache || teamsMemoryCache.length === 0) return null;
-  return teamsByEmailLowerCache.get(cleanEmail) || null;
-}
-
-async function authenticateTeamFromLocal(emailInput: string): Promise<TeamEntry | null> {
-  const cleanEmail = normalizeEmail(emailInput);
-  if (!cleanEmail) return null;
-
-  const cachedHit = authenticateTeamLocal(cleanEmail);
-  if (cachedHit) return cachedHit;
-
-  const cachedTeams = await getSessionStateIdb<TeamEntry[]>('teams_fallback');
-  const teams = mergeBaseTeamsWithOverrides(cachedTeams || []);
-  if (teams.length > 0) rebuildTeamsIndex(teams);
-  return authenticateTeamLocal(cleanEmail);
-}
-
 /**
  * Authoritative Team Authentication:
  * - Online: Prefers server-side `authenticate_team` RPC (validates key in PostgreSQL without leaking roster keys)
- * - Fallback / Offline: Uses IndexedDB cached team auth verifier or cached roster
+ * - Offline: Only previously verified IndexedDB sessions can resume; new sign-ins require the server
  */
 export async function authenticateTeamCredentials(
   emailInput: string,
@@ -1146,8 +1127,9 @@ export async function authenticateTeamCredentials(
           }
           const payload = rpcRes.data as { authorized?: boolean; tid?: string; team?: string } | null;
           if (payload?.authorized && payload.tid && payload.team) {
+            const normTid = String(payload.tid).trim().toUpperCase();
             void setSessionStateIdb(authCacheKey, {
-              tid: payload.tid,
+              tid: normTid,
               team: payload.team,
               email: cleanEmail,
               keyDigest,
@@ -1162,7 +1144,11 @@ export async function authenticateTeamCredentials(
     }
     return {
       ok: true,
-      team: { tid: cachedAuth.tid, team: cachedAuth.team, email: cleanEmail },
+      team: {
+        tid: String(cachedAuth.tid).trim().toUpperCase(),
+        team: cachedAuth.team,
+        email: cleanEmail,
+      },
     };
   }
 
@@ -1177,7 +1163,6 @@ export async function authenticateTeamCredentials(
   }
 
   // 2. Online: try authoritative RPC with 1 smooth jittered retry on transient timeout/429/5xx
-  let useLocalFallback = !client;
   if (client) {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0) {
@@ -1201,7 +1186,6 @@ export async function authenticateTeamCredentials(
 
         if (rpcRes.error) {
           if (isRpcMissingError(rpcRes.error)) {
-            useLocalFallback = true;
             break;
           }
           recordSupabaseCallFailure(
@@ -1212,8 +1196,6 @@ export async function authenticateTeamCredentials(
           if (attempt === 0 && isTransientBackendError(rpcRes.error.message)) {
             continue;
           }
-          // Server unreachable/throttled after retry -> check local roster before failing
-          useLocalFallback = true;
           break;
         }
 
@@ -1228,8 +1210,9 @@ export async function authenticateTeamCredentials(
             email?: string;
           };
           if (payload.authorized && payload.tid && payload.team) {
+            const normTid = String(payload.tid).trim().toUpperCase();
             void setSessionStateIdb(authCacheKey, {
-              tid: payload.tid,
+              tid: normTid,
               team: payload.team,
               email: cleanEmail,
               keyDigest,
@@ -1237,7 +1220,7 @@ export async function authenticateTeamCredentials(
             }).catch(() => {});
             return {
               ok: true,
-              team: { tid: payload.tid, team: payload.team, email: cleanEmail },
+              team: { tid: normTid, team: payload.team, email: cleanEmail },
             };
           }
           if (payload.reason === 'INVALID_KEY') {
@@ -1253,20 +1236,17 @@ export async function authenticateTeamCredentials(
               retryAfterSeconds: Math.max(1, Number(payload.retryAfterSeconds || 5)),
             };
           }
-          useLocalFallback = true;
           break;
         }
 
         recordSupabaseCallFailure(Date.now() - startedAt, 'Invalid authenticate_team response', true);
         if (attempt === 0) continue;
-        useLocalFallback = true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'authenticate_team error';
         recordSupabaseCallFailure(Date.now() - startedAt, msg, isTransientBackendError(msg));
         if (attempt === 0 && isTransientBackendError(msg)) {
           continue;
         }
-        useLocalFallback = true;
       }
     }
   }
@@ -1276,27 +1256,7 @@ export async function authenticateTeamCredentials(
     return { ok: false, reason: 'INVALID_KEY' };
   }
 
-  if (!useLocalFallback) return { ok: false, reason: 'UNAVAILABLE' };
-
-  // 3. Offline / transient-congestion fallback checks cached local team records before failing
-  const foundTeam = await authenticateTeamFromLocal(cleanEmail);
-  if (!foundTeam) {
-    return { ok: false, reason: 'UNAVAILABLE' };
-  }
-  if (standardizeString(cleanKey) !== standardizeString(foundTeam.securityKey)) {
-    return { ok: false, reason: 'INVALID_KEY' };
-  }
-  void setSessionStateIdb(authCacheKey, {
-    tid: foundTeam.tid,
-    team: foundTeam.team,
-    email: cleanEmail,
-    keyDigest,
-    verifiedAt: Date.now(),
-  }).catch(() => {});
-  return {
-    ok: true,
-    team: { tid: foundTeam.tid, team: foundTeam.team, email: cleanEmail },
-  };
+  return { ok: false, reason: 'UNAVAILABLE' };
 }
 
 // ==========================================
@@ -2022,10 +1982,15 @@ export async function hydrateMissingTrackPoolsForScan(params: {
   const candidateRoots = new Set<number>(rememberedRoots.map((r) => r.rootId));
   initialSummaries.forEach((s) => {
     const id = Number(s.id);
-    const hasMissingChild = (s.nextPuzzleId || []).some((childId) => !knownIds.has(Number(childId)));
+    const childIds = (s.nextPuzzleId || []).map(Number).filter((n) => n > 0 && !Number.isNaN(n));
+    const hasMissingChild = childIds.some((childId) => !knownIds.has(childId));
+    const hasTouchedChild = childIds.some(
+      (childId) => params.solvedIds.includes(childId) || params.unlockedIds.includes(childId)
+    );
     const isTouched =
       params.solvedIds.includes(id) ||
-      (params.unlockedIds.includes(id) && !isStartingPuzzle(s));
+      (params.unlockedIds.includes(id) && !isStartingPuzzle(s)) ||
+      hasTouchedChild;
     if (isTouched && hasMissingChild) {
       candidateRoots.add(id);
     }
@@ -2276,6 +2241,7 @@ export async function hydrateSessionFromIndexedDb(epoch: number): Promise<{
   savedState: Partial<SavedGameState>;
   latestRegistration: CachedRegistrationRecord | null;
   recoveredSubmissions: number;
+  restoredProgressEpoch: number | null;
 }> {
   await openCacheDb();
   void recoverStuckSyncingSubmissionsIdb().then((count) => {
@@ -2295,14 +2261,29 @@ export async function hydrateSessionFromIndexedDb(epoch: number): Promise<{
     storedHints.forEach((k) => activeHintMap.add(k));
   }
 
-  if (remembered?.tid) {
-    const tidKey = remembered.tid.toUpperCase();
+  let restoredProgressEpoch: number | null = null;
+  const tidKey = String(remembered?.tid || saved?.currentTeamTid || '').trim().toUpperCase();
+  if (tidKey) {
     const [prog, nb] = await Promise.all([
       getSessionStateIdb<TeamProgressDoc>(`progress:${tidKey}`),
       getSessionStateIdb<Record<string, PuzzleNotebookEntry>>(`notebook:${tidKey}`),
     ]);
     // Load progress if it exists; epoch advance is handled by admin wipeAllLocalGameStorage
     if (prog) {
+      restoredProgressEpoch = Math.max(1, Number(prog.epoch || 1));
+      const queuedSolved = await getQueuedSolvedPuzzleIdsIdb(tidKey, restoredProgressEpoch);
+      if (queuedSolved.length > 0) {
+        prog.solved = Array.from(
+          new Set([...(prog.solved || []).map(Number), ...queuedSolved])
+        )
+          .filter((n) => n > 0 && !Number.isNaN(n))
+          .sort((a, b) => a - b);
+        prog.unlocked = Array.from(
+          new Set([...(prog.unlocked || []).map(Number), ...queuedSolved])
+        )
+          .filter((n) => n > 0 && !Number.isNaN(n))
+          .sort((a, b) => a - b);
+      }
       activeProgressMap.set(tidKey, prog);
     }
     if (nb) {
@@ -2316,6 +2297,7 @@ export async function hydrateSessionFromIndexedDb(epoch: number): Promise<{
     savedState: activeSavedGameState,
     latestRegistration: latestReg,
     recoveredSubmissions: 0,
+    restoredProgressEpoch,
   };
 }
 
@@ -2324,8 +2306,12 @@ export function getRememberedTeamInfo(): RememberedTeamInfo | null {
 }
 
 export function saveRememberedTeamInfo(info: RememberedTeamInfo): void {
-  activeRememberedTeam = info;
-  void setSessionStateIdb('remembered_team', info);
+  const normalized: RememberedTeamInfo = {
+    ...info,
+    tid: String(info.tid || '').trim().toUpperCase(),
+  };
+  activeRememberedTeam = normalized;
+  void setSessionStateIdb('remembered_team', normalized);
 }
 
 export function getSavedGameState(): Partial<SavedGameState> {
@@ -2333,8 +2319,12 @@ export function getSavedGameState(): Partial<SavedGameState> {
 }
 
 export function saveGameStateLocal(state: SavedGameState): void {
-  activeSavedGameState = state;
-  void setSessionStateIdb('active_session', state);
+  const normalized: SavedGameState = {
+    ...state,
+    currentTeamTid: String(state.currentTeamTid || '').trim().toUpperCase(),
+  };
+  activeSavedGameState = normalized;
+  void setSessionStateIdb('active_session', normalized);
 }
 
 export function clearGameStateLocal(): void {
@@ -2342,13 +2332,15 @@ export function clearGameStateLocal(): void {
   void deleteSessionStateIdb('active_session');
 }
 
-export function getTeamScoreStateLocal(teamKey: string): {
+export function getTeamScoreStateLocal(tid: string): {
   score: number;
   solved: number[];
   unlocked: number[];
   hintsUsed: number[];
 } {
-  const prog = activeProgressMap.get(teamKey.toUpperCase());
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid) return { score: 0, solved: [], unlocked: [], hintsUsed: [] };
+  const prog = activeProgressMap.get(cleanTid);
   if (!prog) return { score: 0, solved: [], unlocked: [], hintsUsed: [] };
   return {
     score: Number(prog.score || 0),
@@ -2359,11 +2351,11 @@ export function getTeamScoreStateLocal(teamKey: string): {
 }
 
 export function saveTeamScoreStateLocal(
-  teamKey: string,
+  tid: string,
   state: { score: number; solved: number[]; unlocked: number[]; hintsUsed: number[] }
 ): void {
-  if (!teamKey) return;
-  const cleanTid = teamKey.toUpperCase();
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid) return;
   const prev = activeProgressMap.get(cleanTid);
   const nowIso = new Date().toISOString();
   const currentEpoch = Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
@@ -2409,33 +2401,41 @@ export function saveTeamScoreStateLocal(
   void setSessionStateIdb(`progress:${cleanTid}`, next);
 }
 
-export function getHintUsedLocal(teamName: string, puzzleId: number): boolean {
-  return activeHintMap.has(`${teamName}_${puzzleId}`);
+export function getHintUsedLocal(tid: string, puzzleId: number): boolean {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid || !puzzleId) return false;
+  return activeHintMap.has(`${cleanTid}_${puzzleId}`);
 }
 
-export function saveHintUsedLocal(teamName: string, puzzleId: number): void {
-  if (!teamName || !puzzleId) return;
-  activeHintMap.add(`${teamName}_${puzzleId}`);
+export function saveHintUsedLocal(tid: string, puzzleId: number): void {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid || !puzzleId) return;
+  activeHintMap.add(`${cleanTid}_${puzzleId}`);
   void setSessionStateIdb('hint_used_keys', Array.from(activeHintMap));
 }
 
-export function getPuzzleNotebook(teamKey: string): Record<string, PuzzleNotebookEntry> {
-  return activeNotebookMap.get(teamKey.toUpperCase()) || {};
+export function getPuzzleNotebook(tid: string): Record<string, PuzzleNotebookEntry> {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid) return {};
+  return activeNotebookMap.get(cleanTid) || {};
 }
 
 export function savePuzzleNotebook(
-  teamKey: string,
+  tid: string,
   notebook: Record<string, PuzzleNotebookEntry>
 ): void {
-  const cleanTid = teamKey.toUpperCase();
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid) return;
   activeNotebookMap.set(cleanTid, notebook);
   void setSessionStateIdb(`notebook:${cleanTid}`, notebook);
 }
 
-export function deletePuzzleNotebookEntry(teamKey: string, puzzleId: number): void {
-  const nb = { ...getPuzzleNotebook(teamKey) };
+export function deletePuzzleNotebookEntry(tid: string, puzzleId: number): void {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid) return;
+  const nb = { ...getPuzzleNotebook(cleanTid) };
   delete nb[String(puzzleId)];
-  savePuzzleNotebook(teamKey, nb);
+  savePuzzleNotebook(cleanTid, nb);
 }
 
 export function createNotebookEntry(
@@ -2460,25 +2460,27 @@ export function createNotebookEntry(
   return entry;
 }
 
-export function notepadStartLocal(teamKey: string, puzzle: PuzzleSummary | null): void {
-  if (!teamKey || !puzzle) return;
-  const nb = { ...getPuzzleNotebook(teamKey) };
+export function notepadStartLocal(tid: string, puzzle: PuzzleSummary | null): void {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid || !puzzle) return;
+  const nb = { ...getPuzzleNotebook(cleanTid) };
   const key = String(puzzle.id);
   const n = nb[key] ? { ...nb[key] } : createNotebookEntry(nb, puzzle);
   n.unlockedAt = n.unlockedAt || Date.now();
   n.lastActivityAt = Date.now();
   n.dirty = true;
   nb[key] = n;
-  savePuzzleNotebook(teamKey, nb);
+  savePuzzleNotebook(cleanTid, nb);
 }
 
 export function notepadBumpLocal(
-  teamKey: string,
+  tid: string,
   field: 'scan' | 'wrong' | 'hint' | 'tabswitch',
   puzzle: PuzzleSummary | null
 ): PuzzleNotebookEntry | null {
-  if (!teamKey || !puzzle) return null;
-  const nb = { ...getPuzzleNotebook(teamKey) };
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid || !puzzle) return null;
+  const nb = { ...getPuzzleNotebook(cleanTid) };
   const key = String(puzzle.id);
   const n = nb[key] ? { ...nb[key] } : createNotebookEntry(nb, puzzle);
   if (field === 'scan') n.scanCount += 1;
@@ -2488,7 +2490,7 @@ export function notepadBumpLocal(
   n.lastActivityAt = Date.now();
   n.dirty = true;
   nb[key] = n;
-  savePuzzleNotebook(teamKey, nb);
+  savePuzzleNotebook(cleanTid, nb);
   return n;
 }
 
@@ -2500,7 +2502,6 @@ export function wipeAllLocalGameStorage(newEpoch?: number, includeCatalogOverrid
   if (includeCatalogOverrides) {
     activeRememberedTeam = null;
     teamsMemoryCache = null;
-    teamsByEmailLowerCache.clear();
     localStorage.removeItem(STORAGE_KEYS.localCatalogOverrides);
   }
   const targetEpoch = typeof newEpoch === 'number' && newEpoch >= 1 ? newEpoch : 1;
@@ -2861,16 +2862,26 @@ export async function submitAndSyncRegistration(params: {
   const starterUnlocked = computeLocalUnlocked(params.puzzles, []);
   const storedProg = await getSessionStateIdb<TeamProgressDoc>(`progress:${cleanTid}`);
   const sameEpochProg = storedProg && storedProg.epoch === localEpoch ? storedProg : null;
+  const queuedLocalSolved = await getQueuedSolvedPuzzleIdsIdb(cleanTid, localEpoch);
 
-  const solved = sameEpochProg?.solved || [];
-  const hintsUsed = sameEpochProg?.hintsUsed || [];
+  const solved = Array.from(
+    new Set([...(sameEpochProg?.solved || []).map(Number), ...queuedLocalSolved])
+  )
+    .filter((n) => n > 0 && !Number.isNaN(n))
+    .sort((a, b) => a - b);
+  const hintsUsed = (sameEpochProg?.hintsUsed || [])
+    .map(Number)
+    .filter((n) => n > 0 && !Number.isNaN(n));
   const unlocked = Array.from(
     new Set([
       ...starterUnlocked,
       ...computeLocalUnlocked(params.puzzles, solved),
-      ...(sameEpochProg?.unlocked || []),
+      ...(sameEpochProg?.unlocked || []).map(Number),
+      ...solved,
     ])
-  ).sort((a, b) => a - b);
+  )
+    .filter((n) => n > 0 && !Number.isNaN(n))
+    .sort((a, b) => a - b);
 
   let teamProgress: TeamProgressDoc = {
     tid: cleanTid,
@@ -2939,41 +2950,89 @@ export async function submitAndSyncRegistration(params: {
     const remoteResult = await dispatchRegistrationRecordToSupabase(regRecord, teamProgress);
     const effectiveEpoch = Math.max(1, remoteResult.epoch);
     const rState = remoteResult.teamState;
+    const rSolved = Array.isArray(rState?.solved)
+      ? rState.solved.map(Number).filter((n) => n > 0 && !Number.isNaN(n))
+      : [];
+    const rUnlocked = Array.isArray(rState?.unlocked)
+      ? rState.unlocked.map(Number).filter((n) => n > 0 && !Number.isNaN(n))
+      : [];
+    const rHints = Array.isArray(rState?.hintsUsed)
+      ? rState.hintsUsed.map(Number).filter((n) => n > 0 && !Number.isNaN(n))
+      : [];
 
     if (effectiveEpoch > localEpoch) {
       localStorage.setItem(STORAGE_KEYS.gameEpoch, String(effectiveEpoch));
-      const rSolved = Array.isArray(rState?.solved) ? rState.solved.map(Number) : [];
-      const rHints = Array.isArray(rState?.hintsUsed) ? rState.hintsUsed.map(Number) : [];
+      const sameEffectiveLocal = storedProg && storedProg.epoch === effectiveEpoch ? storedProg : null;
+      const queuedEffectiveSolved = await getQueuedSolvedPuzzleIdsIdb(cleanTid, effectiveEpoch);
+      const mergedSolved = Array.from(
+        new Set([
+          ...rSolved,
+          ...(sameEffectiveLocal?.solved || []).map(Number),
+          ...queuedEffectiveSolved,
+        ])
+      )
+        .filter((n) => n > 0 && !Number.isNaN(n))
+        .sort((a, b) => a - b);
+      const mergedHints = Array.from(
+        new Set([...rHints, ...(sameEffectiveLocal?.hintsUsed || []).map(Number)])
+      )
+        .filter((n) => n > 0 && !Number.isNaN(n))
+        .sort((a, b) => a - b);
+      const mergedUnlocked = Array.from(
+        new Set([
+          ...starterUnlocked,
+          ...computeLocalUnlocked(params.puzzles, mergedSolved),
+          ...rUnlocked,
+          ...(sameEffectiveLocal?.unlocked || []).map(Number),
+          ...mergedSolved,
+        ])
+      )
+        .filter((n) => n > 0 && !Number.isNaN(n))
+        .sort((a, b) => a - b);
+
       teamProgress = {
         ...teamProgress,
         epoch: effectiveEpoch,
-        score: typeof rState?.score === 'number' ? rState.score : 0,
-        solved: rSolved,
-        unlocked: Array.from(
-          new Set([...starterUnlocked, ...computeLocalUnlocked(params.puzzles, rSolved)])
-        ).sort((a, b) => a - b),
-        hintsUsed: rHints,
-        tabSwitches: typeof rState?.tabSwitches === 'number' ? rState.tabSwitches : 0,
-        currentPuzzle: typeof rState?.currentPuzzle === 'number' ? rState.currentPuzzle : 0,
-        totalSolveSeconds: typeof rState?.totalSolveSeconds === 'number' ? rState.totalSolveSeconds : 0,
+        score:
+          sameEffectiveLocal && sameEffectiveLocal.solved.length > rSolved.length
+            ? Math.max(sameEffectiveLocal.score, typeof rState?.score === 'number' ? rState.score : 0)
+            : typeof rState?.score === 'number'
+              ? Math.max(sameEffectiveLocal?.score ?? 0, rState.score)
+              : (sameEffectiveLocal?.score ?? 0),
+        solved: mergedSolved,
+        unlocked: mergedUnlocked,
+        hintsUsed: mergedHints,
+        tabSwitches: Math.max(
+          sameEffectiveLocal?.tabSwitches ?? 0,
+          typeof rState?.tabSwitches === 'number' ? rState.tabSwitches : 0
+        ),
+        currentPuzzle:
+          sameEffectiveLocal?.currentPuzzle ||
+          (typeof rState?.currentPuzzle === 'number' ? rState.currentPuzzle : 0),
+        totalSolveSeconds: Math.max(
+          sameEffectiveLocal?.totalSolveSeconds ?? 0,
+          typeof rState?.totalSolveSeconds === 'number' ? rState.totalSolveSeconds : 0
+        ),
         updatedAt: new Date().toISOString(),
       };
     } else if (rState) {
-      const rSolved = Array.isArray(rState.solved) ? rState.solved.map(Number) : [];
-      const rHints = Array.isArray(rState.hintsUsed) ? rState.hintsUsed.map(Number) : [];
-      const mergedSolved = Array.from(new Set([...teamProgress.solved, ...rSolved])).sort(
-        (a, b) => a - b
-      );
-      const mergedHints = Array.from(new Set([...teamProgress.hintsUsed, ...rHints])).sort(
-        (a, b) => a - b
-      );
+      const mergedSolved = Array.from(new Set([...teamProgress.solved, ...rSolved]))
+        .filter((n) => n > 0 && !Number.isNaN(n))
+        .sort((a, b) => a - b);
+      const mergedHints = Array.from(new Set([...teamProgress.hintsUsed, ...rHints]))
+        .filter((n) => n > 0 && !Number.isNaN(n))
+        .sort((a, b) => a - b);
       const mergedUnlocked = Array.from(
         new Set([
           ...teamProgress.unlocked,
+          ...rUnlocked,
           ...starterUnlocked,
           ...computeLocalUnlocked(params.puzzles, mergedSolved),
+          ...mergedSolved,
         ])
-      ).sort((a, b) => a - b);
+      )
+        .filter((n) => n > 0 && !Number.isNaN(n))
+        .sort((a, b) => a - b);
 
       teamProgress = {
         ...teamProgress,
@@ -3065,7 +3124,7 @@ export async function retryPendingRegistrations(): Promise<{
   const pendingRegs = await getPendingOrFailedRegistrationsIdb();
   const actionable = pendingRegs.filter(
     (r) =>
-      Boolean(r.tid && r.teamName && r.isValidated) &&
+      Boolean(r.tid && r.isValidated) &&
       !activeRegistrationSyncIds.has(r.registrationId)
   );
   let synced = 0;
@@ -3079,7 +3138,7 @@ export async function retryPendingRegistrations(): Promise<{
         activeProgressMap.get(reg.tid.toUpperCase()) ||
         (await getSessionStateIdb<TeamProgressDoc>(`progress:${reg.tid.toUpperCase()}`)) || {
           tid: reg.tid,
-          teamName: reg.teamName,
+          teamName: reg.teamName || reg.tid,
           email: reg.email,
           mission: reg.mission,
           language: toFirestoreLanguage(reg.language),
@@ -4582,66 +4641,34 @@ export async function adminResetAllData(
   let nextEpoch = Math.min(1000000, curEpoch + 1);
 
   const supabaseClient = isBrowserOnline() ? getSupabaseClient() : null;
+  if (hasSupabaseBackend() && !supabaseClient) {
+    throw new Error('You must be online to reset event data in Supabase.');
+  }
   const adminCreds = getStoredAdminCredentials(adminKey);
   if (supabaseClient) {
-    let handledViaRpc = false;
-    if (adminCreds && !unavailableRpcs.has('admin_reset_all_data')) {
-      try {
-        const rpcRes = await withPromiseTimeout(
-          supabaseClient.rpc('admin_reset_all_data', {
-            p_email: adminCreds.email,
-            p_password: adminCreds.password,
-            p_clear_catalog: clearCustomCatalog,
-          }),
-          10000,
-          'Supabase admin_reset_all_data RPC'
-        );
-        if (!rpcRes.error && typeof rpcRes.data === 'number') {
-          nextEpoch = Math.max(nextEpoch, Math.floor(rpcRes.data));
-          handledViaRpc = true;
-        } else if (rpcRes.error) {
-          if (isRpcMissingError(rpcRes.error)) {
-            markRpcUnavailable('admin_reset_all_data');
-          } else {
-            throw new Error(rpcRes.error.message);
-          }
-        }
-      } catch (err) {
-        if (err instanceof Error && /unauthorized/i.test(err.message)) {
-          throw err;
-        }
-        console.warn('[Supabase] Reset RPC error:', err);
-      }
+    if (!adminCreds) {
+      throw new Error('Admin session expired. Sign in again before resetting event data.');
     }
 
-    if (!handledViaRpc) {
-      try {
-        const metaRes = await withPromiseTimeout(
-          supabaseClient.from('game_meta').select('epoch').eq('id', 1).maybeSingle(),
-          4000,
-          'Supabase reset meta'
-        );
-        const remoteEpoch = Number(metaRes.data?.epoch || curEpoch);
-        nextEpoch = Math.min(1000000, Math.max(nextEpoch, Math.floor(remoteEpoch) + 1));
-
-        const ops: PromiseLike<{ error: { message: string } | null }>[] = [
-          supabaseClient.from('puzzle_logs').delete().neq('id', ''),
-          supabaseClient.from('team_progress').delete().neq('tid', ''),
-          supabaseClient.from('team_registrations').delete().neq('registration_id', ''),
-          supabaseClient
-            .from('game_meta')
-            .upsert({ id: 1, epoch: nextEpoch, updated_at: new Date().toISOString() }, { onConflict: 'id' }),
-        ];
-        if (clearCustomCatalog) {
-          ops.push(supabaseClient.from('teams').delete().neq('tid', ''));
-          ops.push(supabaseClient.from('memes').delete().neq('memeid', ''));
-          ops.push(supabaseClient.from('puzzles').delete().gt('id', 0));
-        }
-        await withPromiseTimeout(Promise.all(ops), 10000, 'Supabase reset');
-      } catch (err) {
-        console.warn('[Supabase] Reset error:', err);
+    const rpcRes = await withPromiseTimeout(
+      supabaseClient.rpc('admin_reset_all_data', {
+        p_email: adminCreds.email,
+        p_password: adminCreds.password,
+        p_clear_catalog: clearCustomCatalog,
+      }),
+      10000,
+      'Supabase admin_reset_all_data RPC'
+    );
+    if (rpcRes.error) {
+      if (isRpcMissingError(rpcRes.error)) {
+        throw new Error('Supabase reset is not installed. Apply the current supabase/schema.sql, then retry.');
       }
+      throw new Error(rpcRes.error.message);
     }
+    if (typeof rpcRes.data !== 'number' || !Number.isFinite(rpcRes.data)) {
+      throw new Error('Supabase reset returned an invalid response.');
+    }
+    nextEpoch = Math.max(1, Math.min(1000000, Math.floor(rpcRes.data)));
   }
 
   wipeAllLocalGameStorage(nextEpoch, clearCustomCatalog);

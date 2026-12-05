@@ -9,14 +9,8 @@ INSERT INTO public.game_meta (id, epoch, catalog_version)
 VALUES (1, 1, 1)
 ON CONFLICT (id) DO NOTHING;
 
--- 2. Seed Admins (from admin.json)
-INSERT INTO public.admins (email, password)
-VALUES
-  ('admin@pykachu.go', '123'),
-  ('pranavpaunikar16@gmail.com', '123')
-ON CONFLICT (email) DO UPDATE SET
-  password = EXCLUDED.password,
-  updated_at = NOW();
+-- 2. Admin accounts are intentionally not seeded. Create an administrator
+-- directly in Supabase using unique credentials; do not commit them here.
 
 -- 3. Seed Game Config (from config.json)
 INSERT INTO public.game_config (id, config)
@@ -88,51 +82,50 @@ ON CONFLICT (memeid) DO UPDATE SET
 -- 5. Seed Teams (from teams.json: T001 - T040)
 INSERT INTO public.teams (tid, team, email, emails, security_key, team_members)
 VALUES
-  ('T001', 'PRANAV', 'pranav@pykachu.go', ARRAY['pranav@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T002', 'TEAM02', 'team02@pykachu.go', ARRAY['team02@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T003', 'TEAM03', 'team03@pykachu.go', ARRAY['team03@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T004', 'TEAM04', 'team04@pykachu.go', ARRAY['team04@pykachu.go'], '321', ARRAY['A', 'B', 'C', 'D']),
-  ('T005', 'TEAM05', 'team05@pykachu.go', ARRAY['team05@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T006', 'TEAM06', 'team06@pykachu.go', ARRAY['team06@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T007', 'TEAM07', 'team07@pykachu.go', ARRAY['team07@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T008', 'TEAM08', 'team08@pykachu.go', ARRAY['team08@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T009', 'TEAM09', 'team09@pykachu.go', ARRAY['team09@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T010', 'TEAM10', 'team10@pykachu.go', ARRAY['team10@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T011', 'TEAM11', 'team11@pykachu.go', ARRAY['team11@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T012', 'TEAM12', 'team12@pykachu.go', ARRAY['team12@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T013', 'TEAM13', 'team13@pykachu.go', ARRAY['team13@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T014', 'TEAM14', 'team14@pykachu.go', ARRAY['team14@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T015', 'TEAM15', 'team15@pykachu.go', ARRAY['team15@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T016', 'TEAM16', 'team16@pykachu.go', ARRAY['team16@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T017', 'TEAM17', 'team17@pykachu.go', ARRAY['team17@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T018', 'TEAM18', 'team18@pykachu.go', ARRAY['team18@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T019', 'TEAM19', 'team19@pykachu.go', ARRAY['team19@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T020', 'TEAM20', 'team20@pykachu.go', ARRAY['team20@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T021', 'TEAM21', 'team21@pykachu.go', ARRAY['team21@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T022', 'TEAM22', 'team22@pykachu.go', ARRAY['team22@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T023', 'TEAM23', 'team23@pykachu.go', ARRAY['team23@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T024', 'TEAM24', 'team24@pykachu.go', ARRAY['team24@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T025', 'TEAM25', 'team25@pykachu.go', ARRAY['team25@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T026', 'TEAM26', 'team26@pykachu.go', ARRAY['team26@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T027', 'TEAM27', 'team27@pykachu.go', ARRAY['team27@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T028', 'TEAM28', 'team28@pykachu.go', ARRAY['team28@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T029', 'TEAM29', 'team29@pykachu.go', ARRAY['team29@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T030', 'TEAM30', 'team30@pykachu.go', ARRAY['team30@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T031', 'TEAM31', 'team31@pykachu.go', ARRAY['team31@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T032', 'TEAM32', 'team32@pykachu.go', ARRAY['team32@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T033', 'TEAM33', 'team33@pykachu.go', ARRAY['team33@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T034', 'TEAM34', 'team34@pykachu.go', ARRAY['team34@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T035', 'TEAM35', 'team35@pykachu.go', ARRAY['team35@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T036', 'TEAM36', 'team36@pykachu.go', ARRAY['team36@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T037', 'TEAM37', 'team37@pykachu.go', ARRAY['team37@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T038', 'TEAM38', 'team38@pykachu.go', ARRAY['team38@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T039', 'TEAM39', 'team39@pykachu.go', ARRAY['team39@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D']),
-  ('T040', 'TEAM40', 'team40@pykachu.go', ARRAY['team40@pykachu.go'], '123', ARRAY['A', 'B', 'C', 'D'])
+  ('T001', 'PRANAV', 'pranav@pykachu.go', ARRAY['pranav@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T002', 'TEAM02', 'team02@pykachu.go', ARRAY['team02@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T003', 'TEAM03', 'team03@pykachu.go', ARRAY['team03@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T004', 'TEAM04', 'team04@pykachu.go', ARRAY['team04@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T005', 'TEAM05', 'team05@pykachu.go', ARRAY['team05@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T006', 'TEAM06', 'team06@pykachu.go', ARRAY['team06@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T007', 'TEAM07', 'team07@pykachu.go', ARRAY['team07@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T008', 'TEAM08', 'team08@pykachu.go', ARRAY['team08@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T009', 'TEAM09', 'team09@pykachu.go', ARRAY['team09@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T010', 'TEAM10', 'team10@pykachu.go', ARRAY['team10@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T011', 'TEAM11', 'team11@pykachu.go', ARRAY['team11@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T012', 'TEAM12', 'team12@pykachu.go', ARRAY['team12@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T013', 'TEAM13', 'team13@pykachu.go', ARRAY['team13@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T014', 'TEAM14', 'team14@pykachu.go', ARRAY['team14@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T015', 'TEAM15', 'team15@pykachu.go', ARRAY['team15@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T016', 'TEAM16', 'team16@pykachu.go', ARRAY['team16@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T017', 'TEAM17', 'team17@pykachu.go', ARRAY['team17@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T018', 'TEAM18', 'team18@pykachu.go', ARRAY['team18@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T019', 'TEAM19', 'team19@pykachu.go', ARRAY['team19@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T020', 'TEAM20', 'team20@pykachu.go', ARRAY['team20@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T021', 'TEAM21', 'team21@pykachu.go', ARRAY['team21@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T022', 'TEAM22', 'team22@pykachu.go', ARRAY['team22@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T023', 'TEAM23', 'team23@pykachu.go', ARRAY['team23@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T024', 'TEAM24', 'team24@pykachu.go', ARRAY['team24@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T025', 'TEAM25', 'team25@pykachu.go', ARRAY['team25@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T026', 'TEAM26', 'team26@pykachu.go', ARRAY['team26@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T027', 'TEAM27', 'team27@pykachu.go', ARRAY['team27@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T028', 'TEAM28', 'team28@pykachu.go', ARRAY['team28@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T029', 'TEAM29', 'team29@pykachu.go', ARRAY['team29@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T030', 'TEAM30', 'team30@pykachu.go', ARRAY['team30@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T031', 'TEAM31', 'team31@pykachu.go', ARRAY['team31@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T032', 'TEAM32', 'team32@pykachu.go', ARRAY['team32@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T033', 'TEAM33', 'team33@pykachu.go', ARRAY['team33@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T034', 'TEAM34', 'team34@pykachu.go', ARRAY['team34@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T035', 'TEAM35', 'team35@pykachu.go', ARRAY['team35@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T036', 'TEAM36', 'team36@pykachu.go', ARRAY['team36@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T037', 'TEAM37', 'team37@pykachu.go', ARRAY['team37@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T038', 'TEAM38', 'team38@pykachu.go', ARRAY['team38@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T039', 'TEAM39', 'team39@pykachu.go', ARRAY['team39@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D']),
+  ('T040', 'TEAM40', 'team40@pykachu.go', ARRAY['team40@pykachu.go'], encode(gen_random_bytes(24), 'hex'), ARRAY['A', 'B', 'C', 'D'])
 ON CONFLICT (tid) DO UPDATE SET
   team = EXCLUDED.team,
   email = EXCLUDED.email,
   emails = EXCLUDED.emails,
-  security_key = EXCLUDED.security_key,
   team_members = EXCLUDED.team_members,
   updated_at = NOW();
 
@@ -347,3 +340,6 @@ ON CONFLICT (id) DO UPDATE SET
   pokemon_id = EXCLUDED.pokemon_id,
   pokemon_name = EXCLUDED.pokemon_name,
   updated_at = NOW();
+
+-- Run this query in the private SQL editor to retrieve generated team login keys.
+SELECT tid, email, security_key FROM public.teams ORDER BY tid;

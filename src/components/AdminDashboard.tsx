@@ -282,7 +282,7 @@ const TAB_META: Record<
     label: 'Attack Studio',
     shortLabel: 'Attacks',
     section: 'DATA',
-    description: 'Numbered option list and live preview stage for all 16 Pokémon wrong-answer attacks.',
+    description: `Numbered option list and live preview stage for all ${ATTACK_CATALOG.length} Pokémon wrong-answer attacks.`,
   },
 };
 
@@ -561,26 +561,27 @@ export const AdminDashboard: React.FC = () => {
     return base;
   }, [config]);
 
-  // Build unified team map with O(1) TID + Canonical Name indexing
-  // Merges mission-prefixed aliases (e.g. L1_fire_team2 + L1water_team2 -> TEAM2) into one team
+  // Build unified team map strictly keyed by unique normalized TID
+  // Legacy rows missing a TID fall back to `NAME::${canonicalKey}` and never merge with any TID-identified user
   const { teamMap, totalSolved, registeredCount, flaggedTabCount } = useMemo(() => {
     const map: Record<string, TeamMapRecord> = {};
     const byTidMap = new Map<string, TeamMapRecord>();
-    const solveSecondsByTeamTid = new Map<TeamMapRecord, Map<string, number>>();
 
     teams.forEach((t) => {
+      const normTid = String(t.tid || '').trim().toUpperCase();
       const { canonicalKey, displayName, extractedMission } = parseCanonicalTeamIdentity(t.team || '');
-      if (!canonicalKey) return;
+      if (!normTid && !canonicalKey) return;
+      const recordKey = normTid || `NAME::${canonicalKey}`;
       const emailSummary =
         t.emails && t.emails.length > 0 ? t.emails.join(', ') : t.email || '';
-      const normTid = String(t.tid || '').trim().toUpperCase();
-      let rec = (normTid ? byTidMap.get(normTid) : undefined) || map[canonicalKey];
+      let rec = normTid ? byTidMap.get(normTid) : map[recordKey];
       if (!rec) {
+        const labelName = displayName || canonicalKey || normTid;
         rec = {
-          name: canonicalKey,
-          teamName: displayName,
+          name: canonicalKey || normTid,
+          teamName: labelName,
           email: '',
-          tid: '',
+          tid: normTid,
           tids: [],
           aliases: [],
           registered: false,
@@ -592,10 +593,13 @@ export const AdminDashboard: React.FC = () => {
           totalSolveSeconds: 0,
           levels: { L1: [], L2: [], L3: [] },
         };
-        map[canonicalKey] = rec;
+        map[recordKey] = rec;
       } else if (!extractedMission && t.team) {
-        // Prefer the clean unprefixed team name if present in the roster
         rec.teamName = t.team;
+        if (canonicalKey) rec.name = canonicalKey;
+      } else if (canonicalKey && rec.name === normTid) {
+        rec.name = canonicalKey;
+        rec.teamName = displayName || canonicalKey;
       }
       addTeamTid(rec, normTid);
       addTeamEmail(rec, emailSummary);
@@ -609,19 +613,24 @@ export const AdminDashboard: React.FC = () => {
     const solvedPuzzleIdsByTeam = new Map<TeamMapRecord, Set<number>>();
 
     liveLogs.forEach((log) => {
-      const rawName = String(log.teamName || '').trim().toUpperCase();
-      if (!rawName || rawName === 'UNKNOWN' || rawName === 'NO TEAM') return;
-      const { canonicalKey, displayName, extractedMission } = parseCanonicalTeamIdentity(log.teamName || '');
-      if (!canonicalKey) return;
-
       const normTid = String(log.tid || '').trim().toUpperCase();
-      let t = (normTid ? byTidMap.get(normTid) : undefined) || map[canonicalKey] || null;
+      const rawName = String(log.teamName || '').trim().toUpperCase();
+      const hasValidName = Boolean(rawName && rawName !== 'UNKNOWN' && rawName !== 'NO TEAM');
+      if (!normTid && !hasValidName) return;
+      const { canonicalKey, displayName, extractedMission } = parseCanonicalTeamIdentity(
+        hasValidName ? log.teamName || '' : ''
+      );
+      if (!normTid && !canonicalKey) return;
+
+      const recordKey = normTid || `NAME::${canonicalKey}`;
+      let t = (normTid ? byTidMap.get(normTid) : map[recordKey]) || null;
       if (!t) {
+        const labelName = displayName || canonicalKey || normTid;
         t = {
-          name: canonicalKey,
-          teamName: displayName || canonicalKey,
+          name: canonicalKey || normTid,
+          teamName: labelName,
           email: '',
-          tid: '',
+          tid: normTid,
           tids: [],
           aliases: [],
           registered: false,
@@ -633,14 +642,17 @@ export const AdminDashboard: React.FC = () => {
           totalSolveSeconds: 0,
           levels: { L1: [], L2: [], L3: [] },
         };
-        map[canonicalKey] = t;
+        map[recordKey] = t;
+      } else if (canonicalKey && normTid && t.name === normTid) {
+        t.name = canonicalKey;
+        t.teamName = displayName || canonicalKey;
       }
 
       if (normTid) {
         addTeamTid(t, normTid);
         byTidMap.set(normTid, t);
       }
-      addTeamAlias(t, log.teamName);
+      if (hasValidName) addTeamAlias(t, log.teamName);
       addTeamEmail(t, log.email);
       addTeamMission(t, extractedMission);
       addTeamMission(t, log.mission);
@@ -659,7 +671,7 @@ export const AdminDashboard: React.FC = () => {
           t.levels[lvl].push({
             lastActive: log.lastActive || log.timestamp || '',
             tid: log.tid || t.tid || '',
-            teamName: log.teamName || t.teamName,
+            teamName: (hasValidName ? log.teamName : '') || t.teamName,
             mission: effectiveRowMission,
             puzzleId: pid,
             status,
@@ -695,20 +707,25 @@ export const AdminDashboard: React.FC = () => {
       }
     });
 
-    // Merge authoritative team_progress snapshot so active & solved teams appear immediately
+    // Merge authoritative team_progress snapshot strictly by TID (so active & solved teams appear immediately)
     teamProgressRows.forEach((prog) => {
       const normTid = String(prog.tid || '').trim().toUpperCase();
-      const { canonicalKey, displayName, extractedMission } = parseCanonicalTeamIdentity(prog.teamName || '');
-      let t =
-        (normTid ? byTidMap.get(normTid) : undefined) ||
-        (canonicalKey ? map[canonicalKey] : undefined) ||
-        null;
-      if (!t && canonicalKey) {
+      const rawName = String(prog.teamName || '').trim().toUpperCase();
+      const hasValidName = Boolean(rawName && rawName !== 'UNKNOWN' && rawName !== 'NO TEAM');
+      const { canonicalKey, displayName, extractedMission } = parseCanonicalTeamIdentity(
+        hasValidName ? prog.teamName || '' : ''
+      );
+      if (!normTid && !canonicalKey) return;
+
+      const recordKey = normTid || `NAME::${canonicalKey}`;
+      let t = (normTid ? byTidMap.get(normTid) : map[recordKey]) || null;
+      if (!t) {
+        const labelName = displayName || canonicalKey || normTid;
         t = {
-          name: canonicalKey,
-          teamName: displayName || canonicalKey,
+          name: canonicalKey || normTid,
+          teamName: labelName,
           email: '',
-          tid: '',
+          tid: normTid,
           tids: [],
           aliases: [],
           registered: true,
@@ -720,34 +737,24 @@ export const AdminDashboard: React.FC = () => {
           totalSolveSeconds: 0,
           levels: { L1: [], L2: [], L3: [] },
         };
-        map[canonicalKey] = t;
+        map[recordKey] = t;
+      } else if (canonicalKey && normTid && t.name === normTid) {
+        t.name = canonicalKey;
+        t.teamName = displayName || canonicalKey;
       }
-      if (!t) return;
 
       t.registered = true;
       if (normTid) {
         addTeamTid(t, normTid);
         byTidMap.set(normTid, t);
       }
-      addTeamAlias(t, prog.teamName);
+      if (hasValidName) addTeamAlias(t, prog.teamName);
       addTeamEmail(t, prog.email);
       addTeamMission(t, extractedMission);
       addTeamMission(t, prog.mission);
 
-      // Sum totalSolveSeconds across distinct merged TIDs, taking max for the same TID
-      const tidKey = normTid || canonicalKey || 'DEFAULT';
-      let secMap = solveSecondsByTeamTid.get(t);
-      if (!secMap) {
-        secMap = new Map<string, number>();
-        solveSecondsByTeamTid.set(t, secMap);
-      }
       const nextSec = Math.max(0, Number(prog.totalSolveSeconds || 0));
-      secMap.set(tidKey, Math.max(secMap.get(tidKey) || 0, nextSec));
-      let summedSec = 0;
-      secMap.forEach((v) => {
-        summedSec += v;
-      });
-      t.totalSolveSeconds = summedSec;
+      t.totalSolveSeconds = Math.max(t.totalSolveSeconds, nextSec);
 
       if (!t.regTime) t.regTime = prog.registeredAt || prog.updatedAt || '';
       if (prog.language) t.language = prog.language;
@@ -931,7 +938,18 @@ export const AdminDashboard: React.FC = () => {
     const leaderboardLevels: Array<'L1' | 'L2' | 'L3'> =
       levelFilter === 'ALL' ? ['L1', 'L2', 'L3'] : [levelFilter as 'L1' | 'L2' | 'L3'];
 
-    let rows = Object.values(teamMap).map((t) => {
+    const sourceTeams =
+      levelFilter === 'ALL'
+        ? Object.values(teamMap)
+        : Object.values(teamMap).filter((t) => {
+            const lvlKey = levelFilter as 'L1' | 'L2' | 'L3';
+            return (
+              (t.levels[lvlKey] && t.levels[lvlKey].length > 0) ||
+              teamMatchesLevel(t.missions, t.mission, levelFilter)
+            );
+          });
+
+    let rows = sourceTeams.map((t) => {
       let solved = 0;
       let totalHints = 0;
       let totalTabs = 0;
@@ -987,6 +1005,7 @@ export const AdminDashboard: React.FC = () => {
       return {
         name: t.name,
         teamName: t.teamName,
+        email: t.email,
         tid: t.tid || '-',
         timestamp: latestTimestamp,
         solved,
@@ -1011,6 +1030,7 @@ export const AdminDashboard: React.FC = () => {
           r.name.toLowerCase().includes(normalizedSearch) ||
           r.teamName.toLowerCase().includes(normalizedSearch) ||
           r.aliases.some((a) => a.toLowerCase().includes(normalizedSearch)) ||
+          String(r.email || '').toLowerCase().includes(normalizedSearch) ||
           String(r.tid || '').toLowerCase().includes(normalizedSearch)
       );
     }
@@ -1032,7 +1052,8 @@ export const AdminDashboard: React.FC = () => {
           ? a.totalSolveSeconds - b.totalSolveSeconds
           : 0) ||
         b.solved - a.solved ||
-        a.name.localeCompare(b.name)
+        a.name.localeCompare(b.name) ||
+        a.tid.localeCompare(b.tid, undefined, { numeric: true })
     );
     return rows;
   }, [teamMap, levelFilter, normalizedSearch, typeFilter, securityFilter]);
@@ -1271,7 +1292,9 @@ export const AdminDashboard: React.FC = () => {
       console.error('Reset failed:', err);
       setSystemStatusText('Reset failed');
       setSystemStateKind('error');
-      setLastUpdatedText('Permission or network error');
+      setLastUpdatedText(
+        err instanceof Error ? err.message : 'Permission or network error'
+      );
     } finally {
       setResetting(false);
     }
@@ -2112,7 +2135,7 @@ export const AdminDashboard: React.FC = () => {
                               const rank = tableStartIdx + i + 1;
                               return (
                                 <tr
-                                  key={`${r.tid}-${r.name}`}
+                                  key={`${r.tid}-${r.name}-${i}`}
                                   className="hover:bg-slate-800/30 transition-colors"
                                 >
                                   <td className="py-3 px-4 font-mono tabular-nums font-semibold">
@@ -2180,70 +2203,76 @@ export const AdminDashboard: React.FC = () => {
                     ) : activeTab === 'REG' ? (
                       filteredStandardTeams.length === 0 ? (
                         <EmptyTabNotice label="No registered teams yet." />
-                      ) : (
+                      ) : (() => {
                         // Flatten teams: each mission gets its own row, repeating team info
                         // Unique user is identified by tid
-                        const missionRows = pagedRegTeams.flatMap((team, tIndex) => {
-                          const missions = team.missions || ['UNASSIGNED'];
-                          return missions.map((mission, mIndex) => ({
+                        const missionRows = pagedRegTeams.flatMap((team, teamIdx) => {
+                          const missions =
+                            team.missions && team.missions.length > 0
+                              ? team.missions
+                              : ['UNASSIGNED'];
+                          return missions.map((mission) => ({
                             team,
                             mission,
-                            rowKey: `${team.tid}-${team.name}-${mission}`,
+                            rowKey: `${team.tid || `NOTID_${teamIdx}`}-${team.name}-${mission}`,
                           }));
                         });
 
-                        // Sort by team name then mission for consistent ordering
+                        // Sort by team name, TID, then mission for consistent ordering
                         missionRows.sort((a, b) =>
                           a.team.name.localeCompare(b.team.name) ||
+                          a.team.tid.localeCompare(b.team.tid, undefined, { numeric: true }) ||
                           a.mission.localeCompare(b.mission)
                         );
 
-                        <table className="w-full text-left border-collapse min-w-[720px]">
-                          <thead>
-                            <tr className="border-b border-slate-800/80 bg-slate-900/40 text-xs font-medium text-slate-400">
-                              <th className="py-3 px-4 w-16">#</th>
-                              <th className="py-3 px-4 w-28">Time</th>
-                              <th className="py-3 px-4 w-24">TID</th>
-                              <th className="py-3 px-4">Team Name</th>
-                              <th className="py-3 px-4">Email ID</th>
-                              <th className="py-3 px-4 w-28">Language</th>
-                              <th className="py-3 px-4 w-36">Mission</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-800/60 text-xs">
-                            {missionRows.map((row, i) => {
-                              const team = row.team;
-                              const index = tableStartIdx + i;
-                              return (
-                                <tr
-                                  key={row.rowKey}
-                                  className="hover:bg-slate-800/30 transition-colors"
-                                >
-                                  <td className="py-3 px-4 font-mono tabular-nums text-slate-500">
-                                    {index + 1}
-                                  </td>
-                                  <td className="py-3 px-4 font-mono tabular-nums text-slate-400">
-                                    {formatTime(team.regTime)}
-                                  </td>
-                                  <td className="py-3 px-4 font-mono tabular-nums text-slate-300 font-medium">
-                                    {team.tid || '-'}
-                                  </td>
-                                  <td className="py-3 px-4 font-medium text-white">{team.name}</td>
-                                  <td className="py-3 px-4 font-mono text-slate-300 max-w-[240px] truncate">
-                                    {team.email || '-'}
-                                  </td>
-                                  <td className="py-3 px-4 font-mono text-slate-300">
-                                    {team.language || 'PYTHON'}
-                                  </td>
-                                  <td className="py-3 px-4 font-mono text-indigo-300">
-                                    {row.mission}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      )
+                        return (
+                          <table className="w-full text-left border-collapse min-w-[720px]">
+                            <thead>
+                              <tr className="border-b border-slate-800/80 bg-slate-900/40 text-xs font-medium text-slate-400">
+                                <th className="py-3 px-4 w-16">#</th>
+                                <th className="py-3 px-4 w-28">Time</th>
+                                <th className="py-3 px-4 w-24">TID</th>
+                                <th className="py-3 px-4">Team Name</th>
+                                <th className="py-3 px-4">Email ID</th>
+                                <th className="py-3 px-4 w-28">Language</th>
+                                <th className="py-3 px-4 w-36">Mission</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/60 text-xs">
+                              {missionRows.map((row, i) => {
+                                const team = row.team;
+                                const index = tableStartIdx + i;
+                                return (
+                                  <tr
+                                    key={row.rowKey}
+                                    className="hover:bg-slate-800/30 transition-colors"
+                                  >
+                                    <td className="py-3 px-4 font-mono tabular-nums text-slate-500">
+                                      {index + 1}
+                                    </td>
+                                    <td className="py-3 px-4 font-mono tabular-nums text-slate-400">
+                                      {formatTime(team.regTime)}
+                                    </td>
+                                    <td className="py-3 px-4 font-mono tabular-nums text-slate-300 font-medium">
+                                      {team.tid || '-'}
+                                    </td>
+                                    <td className="py-3 px-4 font-medium text-white">{team.name}</td>
+                                    <td className="py-3 px-4 font-mono text-slate-300 max-w-[240px] truncate">
+                                      {team.email || '-'}
+                                    </td>
+                                    <td className="py-3 px-4 font-mono text-slate-300">
+                                      {team.language || 'PYTHON'}
+                                    </td>
+                                    <td className="py-3 px-4 font-mono text-indigo-300">
+                                      {row.mission}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        );
+                      })()
                     ) : levelAssertRows.length === 0 ? (
                       <EmptyTabNotice label={`No ${TAB_META[activeTab].label.toLowerCase()} logged yet.`} />
                     ) : (

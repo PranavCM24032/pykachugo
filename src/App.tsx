@@ -28,7 +28,6 @@ import {
   getCachedPuzzleByLinkId,
   getDeepLinkCodeFromLocation,
   getHintUsedLocal,
-  getLeadPuzzleIds,
   getPokemonArtworkUrl,
   getPuzzleNotebook,
   getPuzzleQuestion,
@@ -335,8 +334,8 @@ const PokedexGameApp: React.FC = () => {
   const aux1Ref = useRef<HTMLDivElement | null>(null);
   const aux2Ref = useRef<HTMLDivElement | null>(null);
 
-  const isLoggedIn = Boolean(currentTeam && currentTeam.trim() !== '');
-  const teamKey = currentTeamTid || currentTeam;
+  const isLoggedIn = Boolean(currentTeamTid && currentTeamTid.trim() !== '');
+  const teamKey = currentTeamTid ? currentTeamTid.trim().toUpperCase() : '';
   const currentTeamTidRef = useRef(currentTeamTid);
   currentTeamTidRef.current = currentTeamTid;
   const isRegSubmittingRef = useRef(isRegSubmitting);
@@ -542,7 +541,10 @@ const PokedexGameApp: React.FC = () => {
     (async () => {
       try {
         const localEpoch = Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
-        const [{ rememberedTeam, savedState, latestRegistration }, cachedCatalog] = await Promise.all([
+        const [
+          { rememberedTeam, savedState, latestRegistration, restoredProgressEpoch },
+          cachedCatalog,
+        ] = await Promise.all([
           hydrateSessionFromIndexedDb(localEpoch),
           readCachedCatalogSummaries(localEpoch),
         ]);
@@ -566,7 +568,12 @@ const PokedexGameApp: React.FC = () => {
                 setPuzzleSummaries(res.summaries);
                 catalogVersionRef.current = res.catalogVersion;
                 if (res.epoch > localEpoch) {
-                  if (!isRegSubmittingRef.current && !currentTeamTidRef.current) {
+                  const highestLocalEpoch = Math.max(localEpoch, restoredProgressEpoch || 0);
+                  if (
+                    res.epoch > highestLocalEpoch &&
+                    !isRegSubmittingRef.current &&
+                    !currentTeamTidRef.current
+                  ) {
                     wipeAllLocalGameStorage(res.epoch);
                     setCurrentTeam('');
                     setCurrentTeamTid('');
@@ -667,33 +674,42 @@ const PokedexGameApp: React.FC = () => {
           setFormMissionLevel(defaultMission);
         }
 
-        // Seamless cache-first session recovery across browser refresh (only if epoch did not advance during boot)
+        // Seamless cache-first session recovery across browser refresh (only if epoch did not advance past saved progress)
+        const savedTid = String(savedState.currentTeamTid || '').trim().toUpperCase();
         if (
-          activeBootEpoch <= localEpoch &&
-          savedState.currentTeam &&
-          savedState.currentTeamTid &&
+          (activeBootEpoch <= localEpoch || restoredProgressEpoch === activeBootEpoch) &&
+          savedTid &&
           (savedState.currentStep === 2 ||
             savedState.currentStep === 3 ||
             savedState.currentStep === 4 ||
             savedState.currentStep === 'startcode')
         ) {
-          const tid = savedState.currentTeamTid;
+          const tid = savedTid;
+          const restoredMission =
+            legacyMappings[savedState.currentMissionLevel || ''] ||
+            savedState.currentMissionLevel ||
+            defaultMission;
+          const restoredLanguage = (savedState.currentLanguage as LanguageCode) || defaultLang;
+          const restoredSessionId = savedState.sessionId || sessionId;
           const teamScoreState = getTeamScoreStateLocal(tid);
-          const restoredUnlocked = Array.from(
+          let bootSummaries = loadedSummaries;
+          let restoredUnlocked = Array.from(
             new Set([
               ...teamScoreState.unlocked,
-              ...computeLocalUnlocked(loadedSummaries, teamScoreState.solved),
+              ...computeLocalUnlocked(bootSummaries, teamScoreState.solved),
+              ...teamScoreState.solved,
             ])
           ).sort((a, b) => a - b);
 
-          setCurrentTeam(savedState.currentTeam);
+          if (restoredProgressEpoch === activeBootEpoch && activeBootEpoch > localEpoch) {
+            localStorage.setItem(STORAGE_KEYS.gameEpoch, String(activeBootEpoch));
+            setEpoch(activeBootEpoch);
+          }
+
+          setCurrentTeam(savedState.currentTeam || tid);
           setCurrentTeamTid(tid);
-          setCurrentMissionLevel(
-            legacyMappings[savedState.currentMissionLevel || ''] ||
-              savedState.currentMissionLevel ||
-              defaultMission
-          );
-          setCurrentLanguage((savedState.currentLanguage as LanguageCode) || defaultLang);
+          setCurrentMissionLevel(restoredMission);
+          setCurrentLanguage(restoredLanguage);
           if (savedState.sessionId) setSessionId(savedState.sessionId);
           setTabSwitchCount(Number(savedState.tabSwitchCount || 0));
           setScore(teamScoreState.score);
@@ -701,16 +717,140 @@ const PokedexGameApp: React.FC = () => {
           setUnlockedIds(restoredUnlocked);
           setHintsUsedIds(teamScoreState.hintsUsed);
 
+          const syncHydratedBootState = (updated: PuzzleSummary[]) => {
+            if (cancelled || updated.length === 0) return;
+            bootSummaries = updated;
+            setPuzzleSummaries(updated);
+            restoredUnlocked = Array.from(
+              new Set([
+                ...restoredUnlocked,
+                ...computeLocalUnlocked(updated, teamScoreState.solved),
+                ...teamScoreState.solved,
+              ])
+            ).sort((a, b) => a - b);
+            setUnlockedIds(restoredUnlocked);
+            saveTeamScoreStateLocal(tid, {
+              score: teamScoreState.score,
+              solved: teamScoreState.solved,
+              unlocked: restoredUnlocked,
+              hintsUsed: teamScoreState.hintsUsed,
+            });
+          };
+
+          const bootDeepLink = pendingDeepLinkRef.current;
+          const hasPuzzleDeepLink = Boolean(
+            bootDeepLink && (bootDeepLink.linkId || bootDeepLink.rawSlug)
+          );
+
+          if (
+            hasPuzzleDeepLink &&
+            (teamScoreState.solved.length > 0 || restoredUnlocked.length > 0) &&
+            isBrowserOnline()
+          ) {
+            const updated = await hydrateMissingTrackPoolsForScan({
+              epoch: activeBootEpoch,
+              tid,
+              sessionId: restoredSessionId,
+              catalogVersion: effectiveCatalog?.catalogVersion,
+              solvedIds: teamScoreState.solved,
+              unlockedIds: restoredUnlocked,
+            }).catch(() => [] as PuzzleSummary[]);
+            syncHydratedBootState(updated);
+            if (cancelled) return;
+          }
+
+          if (hasPuzzleDeepLink && bootDeepLink) {
+            const linkCode = bootDeepLink.linkId || bootDeepLink.rawSlug;
+            let deepPuzzle = linkCode
+              ? await getCachedPuzzleByLinkId(activeBootEpoch, linkCode)
+              : null;
+            if (!deepPuzzle && isBrowserOnline()) {
+              const updated = await hydrateMissingTrackPoolsForScan({
+                epoch: activeBootEpoch,
+                tid,
+                sessionId: restoredSessionId,
+                catalogVersion: effectiveCatalog?.catalogVersion,
+                solvedIds: teamScoreState.solved,
+                unlockedIds: restoredUnlocked,
+              }).catch(() => [] as PuzzleSummary[]);
+              syncHydratedBootState(updated);
+              if (linkCode) {
+                deepPuzzle = await getCachedPuzzleByLinkId(activeBootEpoch, linkCode);
+              }
+            }
+            if (cancelled) return;
+            pendingDeepLinkRef.current = null;
+            if (deepPuzzle) {
+              const solvedS = new Set<number>(teamScoreState.solved.map(Number));
+              const unlockedS = new Set<number>([
+                ...restoredUnlocked.map(Number),
+                ...computeLocalUnlocked(bootSummaries, teamScoreState.solved),
+              ]);
+              if (isPuzzleAllowed(deepPuzzle, solvedS, unlockedS, bootSummaries)) {
+                if (isStartingPuzzle(deepPuzzle)) {
+                  setUrlLockedPuzzle(deepPuzzle);
+                  setCurrentStep('startcode');
+                } else {
+                  const fxElement = resolveMissionElement(
+                    restoredMission,
+                    deepPuzzle.pokemonId,
+                    deepPuzzle.level,
+                    deepPuzzle.attackId
+                  );
+                  await Promise.race([
+                    Promise.all([
+                      preloadElementChunk(fxElement, deepPuzzle.pokemonId),
+                      deepPuzzle.pokemonId
+                        ? preloadSingleImageAsync(getPokemonArtworkUrl(deepPuzzle.pokemonId), 1800)
+                        : Promise.resolve(null),
+                    ]),
+                    new Promise<void>((resolve) => window.setTimeout(resolve, 1800)),
+                  ]);
+                  if (cancelled) return;
+                  const nbEntry = getPuzzleNotebook(tid)[String(deepPuzzle.id)];
+                  setPuzzleStartMs(
+                    nbEntry?.startedAt && nbEntry.startedAt > 0 ? nbEntry.startedAt : Date.now()
+                  );
+                  setCurrentPuzzle(deepPuzzle);
+                  setAnswerValue('');
+                  setLastSolveExit(false);
+                  answerLockedRef.current = false;
+                  repeatEntryDeductedRef.current = null;
+                  setCurrentStep(3);
+                }
+                return;
+              }
+              showToast(puzzleGateMessage(deepPuzzle, bootSummaries, null), 'error');
+              setCurrentStep(2);
+              return;
+            }
+          }
+
           if ((savedState.currentStep === 3 || savedState.currentStep === 4) && savedState.currentPuzzleId) {
-            const restoredPuzzle = await getCachedPuzzleById(activeBootEpoch, Number(savedState.currentPuzzleId));
+            let restoredPuzzle = await getCachedPuzzleById(
+              activeBootEpoch,
+              Number(savedState.currentPuzzleId)
+            );
+            if (!restoredPuzzle && isBrowserOnline()) {
+              const updated = await hydrateMissingTrackPoolsForScan({
+                epoch: activeBootEpoch,
+                tid,
+                sessionId: restoredSessionId,
+                catalogVersion: effectiveCatalog?.catalogVersion,
+                solvedIds: teamScoreState.solved,
+                unlockedIds: restoredUnlocked,
+              }).catch(() => [] as PuzzleSummary[]);
+              syncHydratedBootState(updated);
+              if (cancelled) return;
+              restoredPuzzle = await getCachedPuzzleById(
+                activeBootEpoch,
+                Number(savedState.currentPuzzleId)
+              );
+            }
             if (restoredPuzzle && !cancelled) {
               if (savedState.currentStep === 3) {
-                const missionForBoot =
-                  legacyMappings[savedState.currentMissionLevel || ''] ||
-                  savedState.currentMissionLevel ||
-                  defaultMission;
                 const fxElement = resolveMissionElement(
-                  missionForBoot,
+                  restoredMission,
                   restoredPuzzle.pokemonId,
                   restoredPuzzle.level,
                   restoredPuzzle.attackId
@@ -735,14 +875,12 @@ const PokedexGameApp: React.FC = () => {
               void hydrateMissingTrackPoolsForScan({
                 epoch: activeBootEpoch,
                 tid,
-                sessionId: savedState.sessionId || sessionId,
+                sessionId: restoredSessionId,
                 catalogVersion: effectiveCatalog?.catalogVersion,
                 solvedIds: teamScoreState.solved,
                 unlockedIds: restoredUnlocked,
               })
-                .then((updated) => {
-                  if (!cancelled && updated.length > 0) setPuzzleSummaries(updated);
-                })
+                .then((updated) => syncHydratedBootState(updated))
                 .catch(() => {});
             } else if (!cancelled) {
               setCurrentStep(2);
@@ -755,8 +893,32 @@ const PokedexGameApp: React.FC = () => {
             } else if (!cancelled) {
               setCurrentStep(2);
             }
+            if (teamScoreState.solved.length > 0 || restoredUnlocked.length > 0) {
+              void hydrateMissingTrackPoolsForScan({
+                epoch: activeBootEpoch,
+                tid,
+                sessionId: restoredSessionId,
+                catalogVersion: effectiveCatalog?.catalogVersion,
+                solvedIds: teamScoreState.solved,
+                unlockedIds: restoredUnlocked,
+              })
+                .then((updated) => syncHydratedBootState(updated))
+                .catch(() => {});
+            }
           } else if (!cancelled) {
             setCurrentStep(2);
+            if (teamScoreState.solved.length > 0 || restoredUnlocked.length > 0) {
+              void hydrateMissingTrackPoolsForScan({
+                epoch: activeBootEpoch,
+                tid,
+                sessionId: restoredSessionId,
+                catalogVersion: effectiveCatalog?.catalogVersion,
+                solvedIds: teamScoreState.solved,
+                unlockedIds: restoredUnlocked,
+              })
+                .then((updated) => syncHydratedBootState(updated))
+                .catch(() => {});
+            }
           }
         }
       } catch (err) {
@@ -828,7 +990,7 @@ const PokedexGameApp: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [epoch, currentPuzzle]);
+  }, [epoch, currentPuzzle, puzzleSummaries]);
 
   // Warm Step 4 Three.js chunk gently while player is on Step 3 (confetti celebration audio only for end_celebration)
   useEffect(() => {
@@ -1044,8 +1206,8 @@ const PokedexGameApp: React.FC = () => {
       const nextHints = Array.from(new Set([...hintsUsedIds, pid]));
       const firstUse = !hintsUsedIds.includes(pid);
       setHintsUsedIds(nextHints);
-      if (currentTeam) saveHintUsedLocal(currentTeam, pid);
       if (teamKey) {
+        saveHintUsedLocal(teamKey, pid);
         saveTeamScoreStateLocal(teamKey, {
           score,
           solved: solvedIds,
@@ -1432,9 +1594,11 @@ const PokedexGameApp: React.FC = () => {
         }
       }
 
-      const activeTid = opts?.tidOverride ?? currentTeamTid;
+      const activeTid = String(opts?.tidOverride ?? currentTeamTid ?? '')
+        .trim()
+        .toUpperCase();
       const activeTeamName = opts?.teamNameOverride ?? currentTeam;
-      const activeKey = activeTid || activeTeamName;
+      const activeKey = activeTid;
       const effSolved = opts?.solvedOverride ?? solvedIds;
       const effUnlocked = opts?.unlockedOverride ?? unlockedIds;
       const effHintsUsed = opts?.hintsUsedOverride ?? hintsUsedIds;
@@ -1594,11 +1758,13 @@ const PokedexGameApp: React.FC = () => {
         return;
       }
 
-      const resolvedTeamName = auth.team.team;
-      const resolvedTid = auth.team.tid;
+      const resolvedTid = String(auth.team.tid || '').trim().toUpperCase();
+      const resolvedTeamName = String(auth.team.team || '').trim() || resolvedTid;
       const prevRemembered = getRememberedTeamInfo();
-      const prevKey = prevRemembered ? prevRemembered.tid || prevRemembered.teamName : '';
-      const isDifferentTeam = !prevKey || prevKey !== resolvedTid;
+      const prevTid = String(prevRemembered?.tid || getSavedGameState().currentTeamTid || '')
+        .trim()
+        .toUpperCase();
+      const isDifferentTeam = !prevTid || prevTid !== resolvedTid;
 
       let nextSessionId = sessionId;
       if (isDifferentTeam) {
@@ -1662,6 +1828,12 @@ const PokedexGameApp: React.FC = () => {
       const [regResult, catalogResult] = await Promise.all([regPromise, catalogPromise]);
 
       if (loginToken !== loginSyncTokenRef.current) return;
+      if (!regResult.synced) {
+        showToast(
+          'Cloud sync is pending. Progress stays on this device until it syncs; reconnect before switching devices.',
+          'error'
+        );
+      }
 
       // Finish the thin blue completion sweep strictly on Step 1 before leaving the login screen
       completeSyncBar();
@@ -1677,7 +1849,7 @@ const PokedexGameApp: React.FC = () => {
         wipeAllLocalGameStorage(catalogResult.epoch);
       }
 
-      const activeSummaries = catalogResult?.summaries || puzzleSummaries;
+      let activeSummaries = catalogResult?.summaries || puzzleSummaries;
       if (catalogResult) {
         setPuzzleSummaries(catalogResult.summaries);
         catalogVersionRef.current = catalogResult.catalogVersion;
@@ -1700,6 +1872,7 @@ const PokedexGameApp: React.FC = () => {
               new Set([
                 ...regResult.teamProgress.unlocked,
                 ...computeLocalUnlocked(activeSummaries, regResult.teamProgress.solved),
+                ...regResult.teamProgress.solved,
               ])
             ).sort((a, b) => a - b),
           };
@@ -1719,6 +1892,40 @@ const PokedexGameApp: React.FC = () => {
         unlocked: resolvedProgress.unlocked,
         hintsUsed: resolvedProgress.hintsUsed,
       });
+
+      if (
+        !epochBumpedMidLogin &&
+        (resolvedProgress.solved.length > 0 || resolvedProgress.unlocked.length > 0)
+      ) {
+        const hydrated = await hydrateMissingTrackPoolsForScan({
+          epoch: effectiveEpoch,
+          tid: resolvedTid,
+          sessionId: nextSessionId,
+          catalogVersion: catalogResult?.catalogVersion ?? catalogVersionRef.current,
+          solvedIds: resolvedProgress.solved,
+          unlockedIds: resolvedProgress.unlocked,
+        }).catch(() => [] as PuzzleSummary[]);
+        if (loginToken !== loginSyncTokenRef.current) return;
+        if (hydrated.length > 0) {
+          activeSummaries = hydrated;
+          setPuzzleSummaries(hydrated);
+          const recomputedUnlocked = Array.from(
+            new Set([
+              ...resolvedProgress.unlocked,
+              ...computeLocalUnlocked(activeSummaries, resolvedProgress.solved),
+              ...resolvedProgress.solved,
+            ])
+          ).sort((a, b) => a - b);
+          resolvedProgress.unlocked = recomputedUnlocked;
+          setUnlockedIds(recomputedUnlocked);
+          saveTeamScoreStateLocal(resolvedTid, {
+            score: resolvedProgress.score,
+            solved: resolvedProgress.solved,
+            unlocked: recomputedUnlocked,
+            hintsUsed: resolvedProgress.hintsUsed,
+          });
+        }
+      }
 
       cleanupHintSystem();
       clearPenalty();
@@ -1748,7 +1955,7 @@ const PokedexGameApp: React.FC = () => {
             const solvedS = new Set<number>(resolvedProgress.solved.map(Number));
             const unlockedS = new Set<number>([
               ...resolvedProgress.unlocked.map(Number),
-              ...Array.from(getLeadPuzzleIds(activeSummaries)),
+              ...computeLocalUnlocked(activeSummaries, resolvedProgress.solved),
             ]);
             if (isPuzzleAllowed(deepPuzzle, solvedS, unlockedS, activeSummaries)) {
               if (isStartingPuzzle(deepPuzzle)) {
@@ -1805,12 +2012,15 @@ const PokedexGameApp: React.FC = () => {
         }
         if (saved.currentStep === 3 && saved.currentPuzzleId) {
           const restored = await getCachedPuzzleById(effectiveEpoch, Number(saved.currentPuzzleId));
-          const solvedS = new Set<number>(resolvedProgress.solved.map(Number));
-          const unlockedS = new Set<number>(resolvedProgress.unlocked.map(Number));
           const summariesForCheck =
             activeSummaries.length > 0
               ? activeSummaries
               : (await readCachedCatalogSummaries(effectiveEpoch))?.summaries || activeSummaries;
+          const solvedS = new Set<number>(resolvedProgress.solved.map(Number));
+          const unlockedS = new Set<number>([
+            ...resolvedProgress.unlocked.map(Number),
+            ...computeLocalUnlocked(summariesForCheck, resolvedProgress.solved),
+          ]);
           if (restored && isPuzzleAllowed(restored, solvedS, unlockedS, summariesForCheck)) {
             await preparePuzzleAttackAssets(restored, formMissionLevel);
             activatePuzzle(restored, formMissionLevel, {
@@ -1925,8 +2135,21 @@ const PokedexGameApp: React.FC = () => {
           // 3. Enforce unlock graph progression using lightweight summaries
           const effectiveUnlocked = new Set<number>([
             ...Array.from(unlockedSet),
-            ...Array.from(getLeadPuzzleIds(activeSummaries)),
+            ...computeLocalUnlocked(activeSummaries, solvedIds),
+            ...solvedIds.map(Number).filter((n) => n > 0 && !Number.isNaN(n)),
           ]);
+          if (effectiveUnlocked.size > unlockedSet.size) {
+            const syncedUnlocked = Array.from(effectiveUnlocked).sort((a, b) => a - b);
+            setUnlockedIds(syncedUnlocked);
+            if (teamKey) {
+              saveTeamScoreStateLocal(teamKey, {
+                score,
+                solved: solvedIds,
+                unlocked: syncedUnlocked,
+                hintsUsed: hintsUsedIds,
+              });
+            }
+          }
           if (!isPuzzleAllowed(matchedPuzzle, solvedSet, effectiveUnlocked, activeSummaries)) {
             if (teamKey) notepadBumpLocal(teamKey, 'scan', matchedPuzzle);
             const gateMsg = puzzleGateMessage(matchedPuzzle, activeSummaries, currentPuzzle);
@@ -2005,6 +2228,7 @@ const PokedexGameApp: React.FC = () => {
       unlockedIds,
       solvedSet,
       solvedIds,
+      hintsUsedIds,
       teamKey,
       currentPuzzle,
       showToast,
@@ -2077,7 +2301,7 @@ const PokedexGameApp: React.FC = () => {
   };
 
   // Step 3: Local Answer Verification (0 DB calls on wrong attempts) -> Capture exact timestamp on match & send full solve payload
-  const handleSubmitAnswer = (e: React.FormEvent) => {
+  const handleSubmitAnswer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (currentStep !== 3 || answerLockedRef.current || penaltyVisibleRef.current) return;
 
@@ -2182,7 +2406,16 @@ const PokedexGameApp: React.FC = () => {
         : pointsDelta;
     const newScore = Math.round((score + scoreAdjustment) * 100) / 100;
     const nextSolved = repeat ? solvedIds.slice() : [...solvedIds, pid];
-    const nextUnlocked = computeLocalUnlocked(puzzleSummaries, nextSolved);
+    const nextUnlocked = Array.from(
+      new Set([
+        ...unlockedIds,
+        ...computeLocalUnlocked(puzzleSummaries, nextSolved),
+        pid,
+        ...(currentPuzzle.nextPuzzleId || [])
+          .map(Number)
+          .filter((n) => n > 0 && !Number.isNaN(n)),
+      ])
+    ).sort((a, b) => a - b);
     const effectiveStartMs =
       puzzleStartMs > 0
         ? puzzleStartMs
@@ -2197,12 +2430,6 @@ const PokedexGameApp: React.FC = () => {
     setLastSolveExit(isExit);
 
     if (teamKey) {
-      saveTeamScoreStateLocal(teamKey, {
-        score: newScore,
-        solved: nextSolved,
-        unlocked: nextUnlocked,
-        hintsUsed: hintsUsedIds,
-      });
       deletePuzzleNotebookEntry(teamKey, pid);
     }
 
@@ -2226,27 +2453,35 @@ const PokedexGameApp: React.FC = () => {
       window.setTimeout(() => setScreenGlow(false), 2000);
     }
 
-    void recordPuzzleSolveToDb({
-      tid: currentTeamTid,
-      teamName: currentTeam,
-      mission: currentMissionLevel,
-      language: currentLanguage,
-      sessionId,
-      puzzle: currentPuzzle,
-      submittedAnswer: raw,
-      repeat,
-      isExit,
-      pointsDelta,
-      newScore,
-      solved: nextSolved,
-      unlocked: nextUnlocked,
-      hintsUsed: hintsUsedIds,
-      tabSwitchesTotal: tabSwitchCount,
-      notebook: nbEntry,
-      epoch,
-      solvedAt,
-      solveSeconds,
-    });
+    try {
+      await recordPuzzleSolveToDb({
+        tid: currentTeamTid,
+        teamName: currentTeam,
+        mission: currentMissionLevel,
+        language: currentLanguage,
+        sessionId,
+        puzzle: currentPuzzle,
+        submittedAnswer: raw,
+        repeat,
+        isExit,
+        pointsDelta,
+        newScore,
+        solved: nextSolved,
+        unlocked: nextUnlocked,
+        hintsUsed: hintsUsedIds,
+        tabSwitchesTotal: tabSwitchCount,
+        notebook: nbEntry,
+        epoch,
+        solvedAt,
+        solveSeconds,
+      });
+    } catch (error) {
+      console.error('[Progress] Failed to save puzzle solve locally:', error);
+      showToast(
+        'Puzzle solved, but the save could not be queued. Keep this device open and check cloud sync.',
+        'error'
+      );
+    }
 
     setRevealKey((k) => k + 1);
     setCurrentStep(4);
@@ -2258,7 +2493,7 @@ const PokedexGameApp: React.FC = () => {
     if (!currentPuzzle) return;
     const pid = Number(currentPuzzle.id);
     const alreadyPaid =
-      hintsUsedSet.has(pid) || (currentTeam ? getHintUsedLocal(currentTeam, pid) : false);
+      hintsUsedSet.has(pid) || (teamKey ? getHintUsedLocal(teamKey, pid) : false);
     if (alreadyPaid) {
       setHintDisplayOpen(true);
       return;
@@ -2464,10 +2699,11 @@ const PokedexGameApp: React.FC = () => {
     isLoggedIn && currentMissionLevel
       ? currentMissionLevel.split('_')[1] || 'NORMAL'
       : 'SYS';
+  const hudTeamLabel = currentTeam || teamKey;
   const hudTeamName = isLoggedIn
-    ? currentTeam.length > 20
-      ? `${currentTeam.substring(0, 20)}...`
-      : currentTeam
+    ? hudTeamLabel.length > 20
+      ? `${hudTeamLabel.substring(0, 20)}...`
+      : hudTeamLabel
     : 'NO TEAM';
 
   return (
@@ -2804,7 +3040,7 @@ const PokedexGameApp: React.FC = () => {
           </div>
 
           <div className="flex items-center justify-center gap-1.5 min-w-0">
-            <OfflineIndicator />
+            <OfflineIndicator isLoggedIn={isLoggedIn} syncSummary={syncSummary} />
             <PWAInstallButton />
           </div>
 

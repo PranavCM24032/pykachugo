@@ -20,7 +20,7 @@ A Pokédex-styled interactive Python & C++ coding puzzle hunt built with **React
 
 ## Setup & Commands
 
-1. **Database Setup**: Run `/supabase/schema.sql` and `/supabase/seed.sql` in your Supabase SQL Editor.
+1. **Database Setup**: Run `/supabase/schema.sql`, then `/supabase/seed.sql`, in your Supabase SQL Editor. The seed generates random team security keys for new teams and prints them in its final query; rerunning the seed preserves existing keys. Admin accounts are intentionally not seeded—create one privately in Supabase with a unique password. New team sign-ins require Supabase; only previously verified sessions can resume offline.
 2. **Environment**: Copy `.env.example` to `.env` and set `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`.
 3. **Development & Verification**:
    ```bash
