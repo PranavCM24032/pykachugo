@@ -1,0 +1,3859 @@
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MotionConfig } from 'motion/react';
+import {
+  getMuted,
+  initAudio,
+  pauseBgmForLockdown,
+  playElementalErrorSound,
+  playSound,
+  prewarmCelebrationAudio,
+  resumeBgmAfterLockdown,
+  toggleBgm,
+  toggleMute,
+  stopAllCelebrationAudio,
+} from './services/audio';
+import { getGameConfig, getGameplayConfig } from './services/configService';
+import {
+  authenticateTeamCredentials,
+  awaitPendingLinkedPoolsForEpoch,
+  clearGameStateLocal,
+  computeLocalUnlocked,
+  deletePuzzleNotebookEntry,
+  extractUniversalScanCode,
+  fetchServerGameEpoch,
+  flushPendingGameplayState,
+  flushPendingSubmissions,
+  generateSessionId,
+  getCachedMemeById,
+  getCachedNextPuzzles,
+  getCachedPuzzleById,
+  getCachedPuzzleByLinkId,
+  getDeepLinkCodeFromLocation,
+  getHintUsedLocal,
+  getPokemonArtworkUrl,
+  getPuzzleNotebook,
+  getPuzzleQuestion,
+  getRememberedTeamInfo,
+  getSavedGameState,
+  getSyncStatusSnapshot,
+  getTeamScoreStateLocal,
+  hasRemoteBackend,
+  hydrateMissingTrackPoolsForScan,
+  hydrateSessionFromIndexedDb,
+  isBrowserOnline,
+  isExitAnswerInput,
+  isPuzzleAllowed,
+  isStartingPuzzle,
+  isValidEmail,
+  normalizeEmail,
+  notepadBumpLocal,
+  notepadStartLocal,
+  preloadLinkedPuzzlePool,
+  puzzleGateMessage,
+  puzzleHasHint,
+  readCachedCatalogSummaries,
+  recordPuzzleEventToDb,
+  recordPuzzleSolveToDb,
+  refreshSyncStatus,
+  restoreTeamGameplayStateFromDb,
+  retrieveAndCacheStarterPackOnLogin,
+  saveGameStateLocal,
+  saveHintUsedLocal,
+  saveRegistrationDraftLocal,
+  saveRememberedTeamInfo,
+  saveTeamGameplayStateToDb,
+  setActiveTeamSession,
+  saveTeamScoreStateLocal,
+  type SavedGameState,
+  standardizeString,
+  startOutboxSyncLoop,
+  submitAndSyncRegistration,
+  subscribeSyncStatus,
+  updateTeamCurrentPuzzleInDb,
+  verifyPuzzleAnswer,
+  verifyPuzzleStartCode,
+  wipeAllLocalGameStorage,
+} from './services/gameBackend';
+import { isEndRevealPuzzle, isExitAllowedForPuzzle, resolveEffectiveRevealMode } from './utils/revealMode';
+import {
+  preloadGameAssets,
+  preloadPuzzleFocusAssets,
+  preloadSingleImageAsync,
+} from './services/assetPreloader';
+import {
+  HINT_SETTINGS,
+  STORAGE_KEYS,
+  type LanguageCode,
+  type MemeEntry,
+  type Puzzle,
+  type PuzzleSummary,
+  type StepId,
+  type SyncStatusSummary,
+  type TeamProgressDoc,
+  type ToastMessage,
+} from './types/game';
+import { LoaderSplash } from './components/LoaderSplash';
+import { ToastContainer } from './components/ToastContainer';
+import { PenaltyOverlay } from './components/PenaltyOverlay';
+import { SignOutOverlay } from './components/SignOutOverlay';
+import { CameraGuideOverlay } from './components/CameraGuideOverlay';
+import { MemePlayerOverlay } from './components/MemePlayerOverlay';
+import { Step0Rules } from './components/Step0Rules';
+import { Step1Login } from './components/Step1Login';
+import { Step2Scanner } from './components/Step2Scanner';
+import { StartCodeStep } from './components/StartCodeStep';
+import { Step3Puzzle } from './components/Step3Puzzle';
+import { PortraitLockOverlay } from './components/PortraitLockOverlay';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { AppIcon } from './components/AppIcon';
+import { ScreenTransitionCanvas } from './components/ScreenTransitionCanvas';
+import {
+  WrongAnswerGlassFx,
+  preloadElementChunk,
+  resolveMissionElement,
+} from './attacks/WrongAnswerGlassFx';
+
+const loadStep4Success = () => import('./components/Step4Success');
+const Step4Success = lazy(() => loadStep4Success().then((m) => ({ default: m.Step4Success })));
+const AdminDashboard = lazy(() =>
+  import('./components/AdminDashboard').then((m) => ({ default: m.AdminDashboard }))
+);
+
+function checkIsAdminRoute(): boolean {
+  const path = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+  const hash = window.location.hash.toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+  return path.endsWith('/admin') || hash === '#admin' || params.get('admin') === '1';
+}
+
+export default function App() {
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(checkIsAdminRoute);
+
+  useEffect(() => {
+    const syncRoute = () => setIsAdminRoute(checkIsAdminRoute());
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
+    return () => {
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
+    };
+  }, []);
+
+  // Best-effort privacy blackout for screenshot shortcuts and app focus loss (player view only).
+  useEffect(() => {
+    if (isAdminRoute) {
+      document.documentElement.classList.remove('screenshot-blackout-active');
+      return;
+    }
+
+    let restoreTimer: number | null = null;
+    const blackout = (duration = 0) => {
+      document.documentElement.classList.add('screenshot-blackout-active');
+      if (restoreTimer !== null) window.clearTimeout(restoreTimer);
+      restoreTimer = duration > 0
+        ? window.setTimeout(() => {
+            document.documentElement.classList.remove('screenshot-blackout-active');
+            restoreTimer = null;
+          }, duration)
+        : null;
+    };
+    const restore = () => {
+      if (document.hidden) return;
+      if (restoreTimer !== null) window.clearTimeout(restoreTimer);
+      restoreTimer = window.setTimeout(() => {
+        document.documentElement.classList.remove('screenshot-blackout-active');
+        restoreTimer = null;
+      }, 350);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'PrintScreen' && event.code !== 'PrintScreen' && event.key !== 'Snapshot') return;
+      event.preventDefault();
+      blackout(1600);
+    };
+    const onBlur = () => blackout();
+    const onVisibilityChange = () => (document.hidden ? blackout() : restore());
+
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', restore);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', restore);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (restoreTimer !== null) window.clearTimeout(restoreTimer);
+      document.documentElement.classList.remove('screenshot-blackout-active');
+    };
+  }, [isAdminRoute]);
+
+  useEffect(() => {
+    if (window.location.protocol !== 'https:') return;
+    const currentUrl = window.location.origin + window.location.pathname;
+    const canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (canonical) canonical.href = currentUrl;
+    const ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+    if (ogUrl) ogUrl.content = currentUrl;
+  }, [isAdminRoute]);
+
+  if (isAdminRoute) {
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-[#030712]" />}>
+        <AdminDashboard />
+      </Suspense>
+    );
+  }
+
+  return <PokedexGameApp />;
+}
+
+const PokedexGameApp: React.FC = () => {
+  // Static config (never fetched from Supabase) & lightweight navigation index
+  const config = useMemo(() => getGameConfig(), []);
+  const gameplayConfig = useMemo(() => getGameplayConfig(), []);
+  const [puzzleSummaries, setPuzzleSummaries] = useState<PuzzleSummary[]>([]);
+  const puzzleSummariesRef = useRef<PuzzleSummary[]>([]);
+  puzzleSummariesRef.current = puzzleSummaries;
+  const catalogVersionRef = useRef<number>(1);
+  const [booted, setBooted] = useState(false);
+
+  // Sync status summary (for silent outbox flush, login progress bar & beforeunload guard)
+  const [syncSummary, setSyncSummary] = useState<SyncStatusSummary>(getSyncStatusSnapshot);
+  const [syncBarPhase, setSyncBarPhase] = useState<'idle' | 'syncing' | 'completing'>('idle');
+  const [syncBarProgress, setSyncBarProgress] = useState(0);
+  const loginSyncTokenRef = useRef(0);
+  const syncHideTimerRef = useRef<number | null>(null);
+  const signOutAttemptRef = useRef(0);
+  const lastRemoteSaveSigRef = useRef<string>('');
+
+  // UI & Flow State
+  const [currentStep, setCurrentStep] = useState<StepId>(0);
+  const [exitingStep, setExitingStep] = useState<StepId | null>(null);
+  const [hasStepTransition, setHasStepTransition] = useState(false);
+  const [transitionBurstKey, setTransitionBurstKey] = useState(0);
+  const prevStepRef = useRef<StepId>(0);
+  const stepExitTimerRef = useRef<number | null>(null);
+  const [isCrtOn, setIsCrtOn] = useState(true);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [signOutVisible, setSignOutVisible] = useState(false);
+  const [signOutSyncing, setSignOutSyncing] = useState(false);
+  const [signOutSyncError, setSignOutSyncError] = useState('');
+  const [signOutLocalSaveFailed, setSignOutLocalSaveFailed] = useState(false);
+  const [cameraGuideState, setCameraGuideState] = useState<{
+    visible: boolean;
+    reason: 'inapp' | 'permission';
+  }>({ visible: false, reason: 'permission' });
+  const [activeMeme, setActiveMeme] = useState<MemeEntry | null>(null);
+
+  // Team & Session State
+  const [currentTeam, setCurrentTeam] = useState('');
+  const [currentTeamTid, setCurrentTeamTid] = useState('');
+  const [currentMissionLevel, setCurrentMissionLevel] = useState('');
+  const [currentLanguage, setCurrentLanguage] = useState<LanguageCode>('PYTHON');
+  const [sessionId, setSessionId] = useState<string>(() => generateSessionId());
+  const [epoch, setEpoch] = useState<number>(() =>
+    Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1))
+  );
+
+  // Progress State
+  const [score, setScore] = useState(0);
+  const scoreRef = useRef(score);
+  scoreRef.current = score;
+  const [solvedIds, setSolvedIds] = useState<number[]>([]);
+  const [unlockedIds, setUnlockedIds] = useState<number[]>([]);
+  const [hintsUsedIds, setHintsUsedIds] = useState<number[]>([]);
+  const [tabSwitchCount, setTabSwitchCount] = useState(0);
+  const tabSwitchCountRef = useRef(0);
+
+  // Active Puzzle (only active puzzle + immediate next cards loaded into RAM from IndexedDB)
+  const [currentPuzzle, setCurrentPuzzle] = useState<Puzzle | null>(null);
+  const [nextPuzzles, setNextPuzzles] = useState<Puzzle[]>([]);
+  const [urlLockedPuzzle, setUrlLockedPuzzle] = useState<Puzzle | null>(null);
+  const [lastSolveExit, setLastSolveExit] = useState(false);
+  const [lastSolveRepeatPenaltyPoints, setLastSolveRepeatPenaltyPoints] = useState(0);
+  const pendingDeepLinkRef = useRef<{ linkId: string; memeId: string; rawSlug: string } | null>(null);
+  const scanPendingRef = useRef(false);
+  const starterRootIdRef = useRef<number>(0);
+  const starterKeyDigestRef = useRef<string>('');
+
+  // Form fields (Step 1) — initialized eagerly from static config so options are never uninitialized
+  const [formEmail, setFormEmail] = useState('');
+  const [formSecurityKey, setFormSecurityKey] = useState('');
+  const [formLanguage, setFormLanguage] = useState<LanguageCode>(
+    () => (config.languages?.[0]?.value as LanguageCode) || 'PYTHON'
+  );
+  const [formMissionLevel, setFormMissionLevel] = useState<string>(
+    () => config.missionGroups?.[0]?.missions?.[0]?.value || 'L1_GRASS'
+  );
+  const [regFeedback, setRegFeedback] = useState<{
+    message: string;
+    type: 'error' | 'success' | 'info';
+  } | null>(null);
+  const [regShakeField, setRegShakeField] = useState<'email' | 'teamSecurityKey' | null>(null);
+  const [isRegSubmitting, setIsRegSubmitting] = useState(false);
+
+  // Startcode form
+  const [unlockCode, setUnlockCode] = useState('');
+  const [unlockFeedback, setUnlockFeedback] = useState<{
+    message: string;
+    type: 'error' | 'success' | 'info';
+  } | null>(null);
+  const [unlockShake, setUnlockShake] = useState(false);
+
+  // Step 3 Puzzle Terminal
+  const [puzzleStartMs, setPuzzleStartMs] = useState<number>(Date.now());
+  const [answerValue, setAnswerValue] = useState('');
+  const [answerShake, setAnswerShake] = useState(false);
+  const pendingHintResumeRef = useRef(false);
+  const answerLockedRef = useRef(false);
+  const repeatEntryDeductedRef = useRef<{ puzzleId: number; amount: number } | null>(null);
+  const answerInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Step 4 Reveal
+  const [revealKey, setRevealKey] = useState(0);
+  const [screenGlow, setScreenGlow] = useState(false);
+  const [screenGlitch, setScreenGlitch] = useState(false);
+  const [wrongFxBurstKey, setWrongFxBurstKey] = useState(0);
+  const [glassImpact, setGlassImpact] = useState(false);
+  const [stoneTombWobble, setStoneTombWobble] = useState(false);
+
+  // Penalty (Officer Jenny)
+  const [penaltyVisible, setPenaltyVisible] = useState(false);
+  const [penaltySeconds, setPenaltySeconds] = useState(15);
+  const [penaltyTotalSeconds, setPenaltyTotalSeconds] = useState(15);
+  const [penaltyRingIteration, setPenaltyRingIteration] = useState(0);
+  const [penaltyScreenActive, setPenaltyScreenActive] = useState(true);
+  const [penaltyResetCount, setPenaltyResetCount] = useState(0);
+  const penaltyVisibleRef = useRef(false);
+  const penaltyRemainingMsRef = useRef<number>(15000);
+  const penaltyLastTickMsRef = useRef<number | null>(null);
+  const wasAwayRef = useRef<boolean>(false);
+  const penaltyOnFinishRef = useRef<(() => void) | null>(null);
+
+  // Hint System (Brock)
+  const [hintRequestOpen, setHintRequestOpen] = useState(false);
+  const [hintPenaltyOpen, setHintPenaltyOpen] = useState(false);
+  const [hintPenaltySeconds, setHintPenaltySeconds] = useState<number>(HINT_SETTINGS.defaultPenalty);
+  const [hintPenaltyRingIteration, setHintPenaltyRingIteration] = useState(0);
+  const [hintScreenActive, setHintScreenActive] = useState(true);
+  const [hintFocusLost, setHintFocusLost] = useState(false);
+  const [hintDisplayOpen, setHintDisplayOpen] = useState(false);
+
+  const hintRequestTimeoutRef = useRef<number | null>(null);
+  const hintPenaltyIntervalRef = useRef<number | null>(null);
+  const hintPenaltyActiveRef = useRef(false);
+  const hintMalpracticeRunningRef = useRef(false);
+  const hintSecondsRef = useRef<number>(HINT_SETTINGS.defaultPenalty);
+  const regShakeTimerRef = useRef<number | null>(null);
+  const unlockShakeTimerRef = useRef<number | null>(null);
+  const answerShakeTimerRef = useRef<number | null>(null);
+  const glitchTimerRef = useRef<number | null>(null);
+  const glassImpactDelayRef = useRef<number | null>(null);
+  const glassImpactTimerRef = useRef<number | null>(null);
+  const stoneTombWobbleDelayRef = useRef<number | null>(null);
+  const stoneTombWobbleTimerRef = useRef<number | null>(null);
+  const screenGlowTimerRef = useRef<number | null>(null);
+
+  // Hardware & DOM Refs
+  const screenRef = useRef<HTMLDivElement | null>(null);
+  const celebrationCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const powerTimerRef = useRef<number | null>(null);
+  const powerLongPressedRef = useRef(false);
+  const aux1Ref = useRef<HTMLDivElement | null>(null);
+  const aux2Ref = useRef<HTMLDivElement | null>(null);
+
+  const isLoggedIn = Boolean(currentTeamTid && currentTeamTid.trim() !== '');
+  const teamKey = currentTeamTid ? currentTeamTid.trim().toUpperCase() : '';
+  const currentTeamTidRef = useRef(currentTeamTid);
+  currentTeamTidRef.current = currentTeamTid;
+  const isRegSubmittingRef = useRef(isRegSubmitting);
+  isRegSubmittingRef.current = isRegSubmitting;
+  tabSwitchCountRef.current = tabSwitchCount;
+
+  const solvedSet = useMemo(() => new Set<number>(solvedIds.map(Number)), [solvedIds]);
+  const unlockedSet = useMemo(() => new Set<number>(unlockedIds.map(Number)), [unlockedIds]);
+  const hintsUsedSet = useMemo(() => new Set<number>(hintsUsedIds.map(Number)), [hintsUsedIds]);
+
+  const restorePenaltyFromSavedState = useCallback((savedState: Partial<SavedGameState>) => {
+    const savedRemainingMs = Number(savedState.penaltyRemainingMs);
+    if (
+      savedState.penaltyVisible !== true ||
+      !Number.isFinite(savedRemainingMs) ||
+      savedRemainingMs <= 0
+    ) {
+      return;
+    }
+
+    const savedTotalSeconds = Number(savedState.penaltyTotalSeconds);
+    const totalSeconds =
+      Number.isFinite(savedTotalSeconds) && savedTotalSeconds > 0
+        ? Math.max(1, Math.floor(savedTotalSeconds))
+        : Math.ceil(savedRemainingMs / 1000);
+    const remainingMs = Math.min(savedRemainingMs, totalSeconds * 1000);
+    const savedRingIteration = Number(savedState.penaltyRingIteration);
+    const savedResetCount = Number(savedState.penaltyResetCount);
+    const isScreenActive =
+      !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+
+    penaltyVisibleRef.current = true;
+    penaltyRemainingMsRef.current = remainingMs;
+    penaltyLastTickMsRef.current = null;
+    wasAwayRef.current = false;
+    penaltyOnFinishRef.current = () => {
+      window.requestAnimationFrame(() => answerInputRef.current?.focus());
+    };
+    setPenaltyVisible(true);
+    setPenaltySeconds(Math.ceil(remainingMs / 1000));
+    setPenaltyTotalSeconds(totalSeconds);
+    setPenaltyRingIteration(
+      Number.isFinite(savedRingIteration) ? Math.max(0, Math.floor(savedRingIteration)) : 0
+    );
+    setPenaltyResetCount(
+      Number.isFinite(savedResetCount) ? Math.max(0, Math.floor(savedResetCount)) : 0
+    );
+    setPenaltyScreenActive(isScreenActive);
+  }, []);
+
+  const showToast = useCallback(
+    (message: string, type: 'info' | 'success' | 'error' = 'info') => {
+      const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setToasts((prev) => [...prev, { id, message, type }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 3000);
+    },
+    []
+  );
+
+  // Subscribe to Tier 2 outbox state for safe unload guard
+  useEffect(() => {
+    return subscribeSyncStatus(setSyncSummary);
+  }, []);
+
+  // Surface offline-ready readiness once SW finishes precaching
+  useEffect(() => {
+    const onOfflineReady = () => {
+      showToast('App cached for offline play!', 'success');
+    };
+    window.addEventListener('pykachu:offline-ready', onOfflineReady);
+    return () => window.removeEventListener('pykachu:offline-ready', onOfflineReady);
+  }, [showToast]);
+
+  const clearSyncBarTimers = useCallback(() => {
+    if (syncHideTimerRef.current !== null) {
+      window.clearTimeout(syncHideTimerRef.current);
+      syncHideTimerRef.current = null;
+    }
+  }, []);
+
+  const startSyncBar = useCallback(
+    (initialProgress: number) => {
+      clearSyncBarTimers();
+      setSyncBarPhase('syncing');
+      setSyncBarProgress(Math.max(0.05, Math.min(0.95, initialProgress)));
+    },
+    [clearSyncBarTimers]
+  );
+
+  const advanceSyncBar = useCallback(
+    (nextProgress: number) => {
+      clearSyncBarTimers();
+      setSyncBarPhase('syncing');
+      setSyncBarProgress((prev) => Math.max(prev, Math.min(0.95, nextProgress)));
+    },
+    [clearSyncBarTimers]
+  );
+
+  const completeSyncBar = useCallback(() => {
+    clearSyncBarTimers();
+    setSyncBarPhase('completing');
+    setSyncBarProgress(1);
+    syncHideTimerRef.current = window.setTimeout(() => {
+      syncHideTimerRef.current = null;
+      setSyncBarPhase('idle');
+      setSyncBarProgress(0);
+    }, 340);
+  }, [clearSyncBarTimers]);
+
+  const resetSyncBar = useCallback(() => {
+    clearSyncBarTimers();
+    setSyncBarPhase('idle');
+    setSyncBarProgress(0);
+  }, [clearSyncBarTimers]);
+
+  useEffect(() => {
+    return () => clearSyncBarTimers();
+  }, [clearSyncBarTimers]);
+
+  useEffect(() => {
+    if (currentStep !== 1) {
+      resetSyncBar();
+    }
+  }, [currentStep, resetSyncBar]);
+
+  useEffect(() => {
+    if (!booted) return;
+    return startOutboxSyncLoop();
+  }, [booted]);
+
+  // Re-warm UI assets and celebration audio automatically if device reconnects online
+  useEffect(() => {
+    if (!booted) return;
+    const handleReconnect = () => {
+      preloadGameAssets([], config);
+      if (currentPuzzle) {
+        const nextTargets = (currentPuzzle.nextPuzzleId || [])
+          .map((nid) => puzzleSummaries.find((s) => Number(s.id) === Number(nid)))
+          .filter((s): s is PuzzleSummary => Boolean(s));
+        preloadPuzzleFocusAssets(currentPuzzle, nextTargets);
+      }
+      if (isLoggedIn) {
+        void hydrateMissingTrackPoolsForScan({
+          epoch,
+          tid: currentTeamTid || 'GUEST',
+          sessionId,
+          catalogVersion: catalogVersionRef.current,
+          solvedIds,
+          unlockedIds,
+        })
+          .then((updated) => {
+            if (updated.length > 0) setPuzzleSummaries(updated);
+          })
+          .catch(() => {});
+      }
+      prewarmCelebrationAudio();
+    };
+    window.addEventListener('online', handleReconnect);
+    return () => window.removeEventListener('online', handleReconnect);
+  }, [
+    booted,
+    puzzleSummaries,
+    currentPuzzle,
+    config,
+    isLoggedIn,
+    epoch,
+    currentTeamTid,
+    sessionId,
+    solvedIds,
+    unlockedIds,
+  ]);
+
+  // Pause active BGM cleanly while a blocking Officer Jenny penalty or YouTube meme overlay is showing
+  useEffect(() => {
+    if (penaltyVisible || Boolean(activeMeme)) {
+      pauseBgmForLockdown();
+    } else {
+      resumeBgmAfterLockdown();
+    }
+  }, [penaltyVisible, activeMeme]);
+
+  // Lightweight local-only snapshot builder (zero IDB/API calls — safe for 1s penalty ticks)
+  const writeLocalGameStateSnapshot = useCallback((): SavedGameState | null => {
+    if (!booted || !isLoggedIn) return null;
+    if (currentStep === 0 || currentStep === 1) return null;
+    const activeTid = String(currentTeamTid || '').trim().toUpperCase();
+    const snapshot: SavedGameState = {
+      currentStep,
+      currentTeam,
+      currentTeamTid: activeTid,
+      currentMissionLevel,
+      currentLanguage,
+      sessionId,
+      tabSwitchCount,
+      currentPuzzleId: currentPuzzle ? currentPuzzle.id : null,
+      lastSolveExit,
+      lastSolveRepeatPenaltyPoints,
+      revealKey,
+      penaltyVisible,
+      penaltyRemainingMs: penaltyVisible ? penaltyRemainingMsRef.current : 0,
+      penaltyTotalSeconds,
+      penaltyRingIteration,
+      penaltyResetCount,
+    };
+    saveGameStateLocal(snapshot);
+    return snapshot;
+  }, [
+    booted,
+    isLoggedIn,
+    currentStep,
+    currentTeam,
+    currentTeamTid,
+    currentMissionLevel,
+    currentLanguage,
+    sessionId,
+    tabSwitchCount,
+    currentPuzzle,
+    lastSolveExit,
+    lastSolveRepeatPenaltyPoints,
+    revealKey,
+    penaltyVisible,
+    penaltyTotalSeconds,
+    penaltyRingIteration,
+    penaltyResetCount,
+  ]);
+
+  // Persist active reveal, notebook, and penalty state locally + to backend (deduplicated so identical snapshots never double-call Supabase).
+  const persistGameStateSnapshot = useCallback((immediate = false) => {
+    const snapshot = writeLocalGameStateSnapshot();
+    if (!snapshot || !snapshot.currentTeamTid) return;
+    const activeTid = snapshot.currentTeamTid;
+    const pid = snapshot.currentPuzzleId ?? 0;
+    const penaltyBucketSec = penaltyVisible ? Math.ceil(penaltyRemainingMsRef.current / 1000) : 0;
+    const sig = [
+      activeTid,
+      epoch,
+      currentStep,
+      pid,
+      currentMissionLevel,
+      currentLanguage,
+      scoreRef.current,
+      solvedIds.length,
+      unlockedIds.length,
+      hintsUsedIds.length,
+      tabSwitchCount,
+      lastSolveExit ? 1 : 0,
+      lastSolveRepeatPenaltyPoints,
+      revealKey,
+      penaltyVisible ? 1 : 0,
+      penaltyRingIteration,
+      penaltyResetCount,
+      immediate ? penaltyBucketSec : penaltyVisible ? 'p' : '0',
+    ].join('|');
+
+    if (!immediate && sig === lastRemoteSaveSigRef.current) return;
+    lastRemoteSaveSigRef.current = sig;
+
+    const nb = getPuzzleNotebook(activeTid);
+    void saveTeamGameplayStateToDb({
+      tid: activeTid,
+      teamName: currentTeam,
+      mission: currentMissionLevel,
+      language: currentLanguage,
+      sessionId,
+      epoch,
+      currentStep,
+      currentPuzzleId: snapshot.currentPuzzleId,
+      starterRootId: starterRootIdRef.current,
+      starterKeyDigest: starterKeyDigestRef.current,
+      score: scoreRef.current,
+      solved: solvedIds,
+      unlocked: unlockedIds,
+      hintsUsed: hintsUsedIds,
+      tabSwitches: tabSwitchCount,
+      gameplayState: {
+        notebook: nb,
+        penalty: penaltyVisible
+          ? {
+              visible: true,
+              remainingMs: penaltyRemainingMsRef.current,
+              totalSeconds: penaltyTotalSeconds,
+              ringIteration: penaltyRingIteration,
+              resetCount: penaltyResetCount,
+              updatedAt: Date.now(),
+            }
+          : null,
+        lastSolveExit,
+        lastSolveRepeatPenaltyPoints,
+        revealKey,
+        updatedAtClient: Date.now(),
+      },
+      immediate,
+    }).catch(() => {});
+  }, [
+    writeLocalGameStateSnapshot,
+    currentTeam,
+    currentMissionLevel,
+    currentLanguage,
+    sessionId,
+    epoch,
+    currentStep,
+    tabSwitchCount,
+    solvedIds,
+    unlockedIds,
+    hintsUsedIds,
+    lastSolveExit,
+    lastSolveRepeatPenaltyPoints,
+    revealKey,
+    penaltyVisible,
+    penaltyTotalSeconds,
+    penaltyRingIteration,
+    penaltyResetCount,
+  ]);
+
+  useEffect(() => {
+    persistGameStateSnapshot(false);
+  }, [persistGameStateSnapshot]);
+
+  // Flush cached gameplay state & outbox immediately when user hides tab or leaves mid-game
+  useEffect(() => {
+    if (!booted || !isLoggedIn) return;
+    const flushNow = () => {
+      persistGameStateSnapshot(true);
+      void flushPendingGameplayState(currentTeamTid);
+      void flushPendingSubmissions(true);
+    };
+    const onVisibilityFlush = () => {
+      if (document.hidden) flushNow();
+    };
+    window.addEventListener('pagehide', flushNow);
+    document.addEventListener('visibilitychange', onVisibilityFlush);
+    return () => {
+      window.removeEventListener('pagehide', flushNow);
+      document.removeEventListener('visibilitychange', onVisibilityFlush);
+    };
+  }, [booted, isLoggedIn, currentTeamTid, persistGameStateSnapshot]);
+
+  // Coarse 1s localStorage-only persistence during active penalty countdown (zero IDB/API churn; tab-hide/pagehide flushes to DB)
+  useEffect(() => {
+    if (!booted || !isLoggedIn || !penaltyVisible) return;
+    const id = window.setInterval(() => {
+      writeLocalGameStateSnapshot();
+    }, 1000);
+    return () => {
+      window.clearInterval(id);
+    };
+  }, [booted, isLoggedIn, penaltyVisible, writeLocalGameStateSnapshot]);
+
+  // Ensure wrong-answer attack FX only exists on Step 3 when typing a wrong answer
+  useEffect(() => {
+    const clearImpactTimers = () => {
+      if (glassImpactDelayRef.current !== null) {
+        window.clearTimeout(glassImpactDelayRef.current);
+        glassImpactDelayRef.current = null;
+      }
+      if (glassImpactTimerRef.current !== null) {
+        window.clearTimeout(glassImpactTimerRef.current);
+        glassImpactTimerRef.current = null;
+      }
+      if (stoneTombWobbleDelayRef.current !== null) {
+        window.clearTimeout(stoneTombWobbleDelayRef.current);
+        stoneTombWobbleDelayRef.current = null;
+      }
+      if (stoneTombWobbleTimerRef.current !== null) {
+        window.clearTimeout(stoneTombWobbleTimerRef.current);
+        stoneTombWobbleTimerRef.current = null;
+      }
+    };
+    if (currentStep === 3) {
+      void loadStep4Success();
+    } else {
+      clearImpactTimers();
+      setGlassImpact(false);
+      setStoneTombWobble(false);
+      setWrongFxBurstKey(0);
+    }
+    return clearImpactTimers;
+  }, [currentStep]);
+
+  useEffect(() => {
+    const prevStep = prevStepRef.current;
+    if (prevStep === currentStep) return;
+    prevStepRef.current = currentStep;
+
+    if (!booted) {
+      if (stepExitTimerRef.current !== null) {
+        window.clearTimeout(stepExitTimerRef.current);
+        stepExitTimerRef.current = null;
+      }
+      setExitingStep(null);
+      setHasStepTransition(false);
+      return;
+    }
+
+    setExitingStep(prevStep);
+    setHasStepTransition(true);
+    setTransitionBurstKey((k) => k + 1);
+
+    if (stepExitTimerRef.current !== null) {
+      window.clearTimeout(stepExitTimerRef.current);
+    }
+    stepExitTimerRef.current = window.setTimeout(() => {
+      setExitingStep(null);
+      stepExitTimerRef.current = null;
+    }, 185);
+  }, [booted, currentStep]);
+
+  useEffect(() => {
+    return () => {
+      if (stepExitTimerRef.current !== null) {
+        window.clearTimeout(stepExitTimerRef.current);
+      }
+      if (screenGlowTimerRef.current !== null) {
+        window.clearTimeout(screenGlowTimerRef.current);
+        screenGlowTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Boot app: instant local hydration from static config + IndexedDB (zero Supabase puzzle queries until scan)
+  useEffect(() => {
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const localEpoch = Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
+        const [
+          { rememberedTeam, savedState, latestRegistration, restoredProgressEpoch },
+          cachedCatalog,
+        ] = await Promise.all([
+          hydrateSessionFromIndexedDb(localEpoch),
+          readCachedCatalogSummaries(localEpoch),
+        ]);
+        if (cancelled) return;
+
+        initAudio();
+
+        let loadedSummaries = cachedCatalog?.summaries || [];
+        let effectiveCatalog = cachedCatalog;
+
+        // Preload Start-Key entry puzzles + memes during LoaderSplash so Login is instant and light
+        let activeBootEpoch = effectiveCatalog?.epoch || localEpoch;
+        if ((!cachedCatalog || !cachedCatalog.isValid || loadedSummaries.length === 0) && isBrowserOnline()) {
+          const starterPrefetch = retrieveAndCacheStarterPackOnLogin({
+            tid: 'GUEST',
+            sessionId,
+            epoch: localEpoch,
+          })
+            .then((res) => {
+              if (!cancelled && res.summaries.length > 0) {
+                setPuzzleSummaries(res.summaries);
+                catalogVersionRef.current = res.catalogVersion;
+                if (res.epoch > localEpoch) {
+                  const highestLocalEpoch = Math.max(localEpoch, restoredProgressEpoch || 0);
+                  if (
+                    res.epoch > highestLocalEpoch &&
+                    !isRegSubmittingRef.current &&
+                    !currentTeamTidRef.current
+                  ) {
+                    wipeAllLocalGameStorage(res.epoch);
+                    setCurrentTeam('');
+                    setCurrentTeamTid('');
+                    setCurrentMissionLevel('');
+                    setScore(0);
+                    setSolvedIds([]);
+                    setUnlockedIds(computeLocalUnlocked(res.summaries, []));
+                    setHintsUsedIds([]);
+                    setTabSwitchCount(0);
+                    setCurrentPuzzle(null);
+                    setNextPuzzles([]);
+                    setUrlLockedPuzzle(null);
+                    setCurrentStep(0);
+                  } else {
+                    localStorage.setItem(STORAGE_KEYS.gameEpoch, String(res.epoch));
+                  }
+                  setEpoch(res.epoch);
+                }
+              }
+              return res;
+            })
+            .catch(() => null);
+
+          const earlyStarter = await Promise.race([
+            starterPrefetch,
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 900)),
+          ]);
+          if (cancelled) return;
+          if (earlyStarter && earlyStarter.summaries.length > 0) {
+            loadedSummaries = earlyStarter.summaries;
+            activeBootEpoch = earlyStarter.epoch;
+            effectiveCatalog = {
+              summaries: earlyStarter.summaries,
+              epoch: earlyStarter.epoch,
+              catalogVersion: earlyStarter.catalogVersion,
+              isValid: true,
+            };
+          }
+        }
+
+        if (effectiveCatalog && loadedSummaries.length > 0) {
+          setPuzzleSummaries(loadedSummaries);
+          catalogVersionRef.current = effectiveCatalog.catalogVersion;
+        }
+
+        const schedulePreload = () => {
+          void loadStep4Success();
+          preloadGameAssets(effectiveCatalog && loadedSummaries.length > 0 ? loadedSummaries : [], config);
+        };
+        if (typeof window.requestIdleCallback === 'function') {
+          window.requestIdleCallback(schedulePreload, { timeout: 1000 });
+        } else {
+          window.setTimeout(schedulePreload, 0);
+        }
+
+        const deepLink = getDeepLinkCodeFromLocation();
+        if (deepLink.linkId || deepLink.memeId || deepLink.rawSlug) {
+          pendingDeepLinkRef.current = deepLink;
+          if (effectiveCatalog && (deepLink.memeId || deepLink.rawSlug)) {
+            const memeId = deepLink.memeId || deepLink.rawSlug;
+            const cachedMeme = await getCachedMemeById(activeBootEpoch, memeId);
+            if (cachedMeme && !cancelled) {
+              pendingDeepLinkRef.current = null;
+              window.setTimeout(() => {
+                if (!cancelled) setActiveMeme(cachedMeme);
+              }, 50);
+            }
+          }
+          if (effectiveCatalog && (deepLink.linkId || deepLink.rawSlug)) {
+            const linkCode = deepLink.linkId || deepLink.rawSlug;
+            const cachedDeepPuzzle = await getCachedPuzzleByLinkId(activeBootEpoch, linkCode);
+            if (cachedDeepPuzzle && isStartingPuzzle(cachedDeepPuzzle) && !cancelled) {
+              setUrlLockedPuzzle(cachedDeepPuzzle);
+            }
+          }
+        }
+
+        const defaultLang = (config.languages?.[0]?.value as LanguageCode) || 'PYTHON';
+        const defaultMission = config.missionGroups?.[0]?.missions?.[0]?.value || 'L1_GRASS';
+        const legacyMappings: Record<string, string> = {
+          L2_CHARIZARD: 'L2_GHOST',
+          L2_GRENINJA: 'L2_FAIRY',
+        };
+
+        if (latestRegistration) {
+          setFormEmail(latestRegistration.email || '');
+          setFormLanguage(latestRegistration.language || defaultLang);
+          const mappedMission =
+            legacyMappings[latestRegistration.mission] || latestRegistration.mission;
+          setFormMissionLevel(mappedMission || defaultMission);
+        } else if (rememberedTeam) {
+          setFormEmail(rememberedTeam.email || '');
+          setFormLanguage(rememberedTeam.language || defaultLang);
+          const mappedMission =
+            legacyMappings[rememberedTeam.mission] || rememberedTeam.mission;
+          setFormMissionLevel(mappedMission || defaultMission);
+        } else {
+          setFormLanguage(defaultLang);
+          setFormMissionLevel(defaultMission);
+        }
+
+        // If the trainer explicitly signed out, always open on Step 1 (registration/password screen)
+        // after loading until they authenticate again, then restore their persisted screen.
+        let isExplicitlySignedOut = false;
+        try {
+          isExplicitlySignedOut = localStorage.getItem(STORAGE_KEYS.signedOutLock) === '1';
+        } catch {
+          isExplicitlySignedOut = false;
+        }
+        if (isExplicitlySignedOut) {
+          clearGameStateLocal();
+          if (!cancelled) {
+            setFormSecurityKey('');
+            setCurrentStep(1);
+          }
+        }
+
+        // Seamless cache-first session recovery across browser refresh (only if epoch did not advance past saved progress)
+        const savedTid = String(savedState.currentTeamTid || '').trim().toUpperCase();
+        if (
+          !isExplicitlySignedOut &&
+          (activeBootEpoch <= localEpoch || restoredProgressEpoch === activeBootEpoch) &&
+          savedTid &&
+          (savedState.currentStep === 2 ||
+            savedState.currentStep === 3 ||
+            savedState.currentStep === 4 ||
+            savedState.currentStep === 'startcode')
+        ) {
+          const tid = savedTid;
+          const restoredMission =
+            legacyMappings[savedState.currentMissionLevel || ''] ||
+            savedState.currentMissionLevel ||
+            defaultMission;
+          const restoredLanguage = (savedState.currentLanguage as LanguageCode) || defaultLang;
+          const restoredSessionId = savedState.sessionId || sessionId;
+          const localScoreState = getTeamScoreStateLocal(tid);
+          const remoteRestore = isBrowserOnline()
+            ? await Promise.race([
+                restoreTeamGameplayStateFromDb({
+                  tid,
+                  sessionId: restoredSessionId,
+                  epoch: activeBootEpoch,
+                }).catch(() => null),
+                new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1800)),
+              ])
+            : null;
+          if (cancelled) return;
+
+          const remoteProg =
+            remoteRestore?.found && remoteRestore.teamProgress && remoteRestore.epoch === activeBootEpoch
+              ? remoteRestore.teamProgress
+              : null;
+
+          const restoredSolved = remoteProg
+            ? Array.from(new Set([...localScoreState.solved, ...remoteProg.solved])).sort((a, b) => a - b)
+            : localScoreState.solved;
+          const restoredHints = remoteProg
+            ? Array.from(new Set([...localScoreState.hintsUsed, ...remoteProg.hintsUsed])).sort((a, b) => a - b)
+            : localScoreState.hintsUsed;
+          const restoredScore = remoteProg ? remoteProg.score : localScoreState.score;
+          const restoredTabSwitches = Math.max(
+            Number(savedState.tabSwitchCount || 0),
+            Number(remoteProg?.tabSwitches || 0)
+          );
+
+          if (remoteProg?.starterRootId && remoteProg.starterRootId > 0) {
+            starterRootIdRef.current = remoteProg.starterRootId;
+          }
+          if (remoteProg?.starterKeyDigest) {
+            starterKeyDigestRef.current = remoteProg.starterKeyDigest;
+          }
+
+          let bootSummaries = loadedSummaries;
+          let restoredUnlocked = Array.from(
+            new Set([
+              ...localScoreState.unlocked,
+              ...(remoteProg?.unlocked || []),
+              ...computeLocalUnlocked(bootSummaries, restoredSolved),
+              ...restoredSolved,
+            ])
+          ).sort((a, b) => a - b);
+
+          const localBootStep: StepId | undefined =
+            savedState.currentStep === 2 ||
+            savedState.currentStep === 3 ||
+            savedState.currentStep === 4 ||
+            savedState.currentStep === 'startcode'
+              ? savedState.currentStep
+              : undefined;
+          const effectiveStep: StepId = localBootStep ?? remoteProg?.currentStep ?? 2;
+          const effectivePuzzleId =
+            localBootStep === 3 && savedState.currentPuzzleId
+              ? Number(savedState.currentPuzzleId)
+              : remoteProg?.currentPuzzle && remoteProg.currentPuzzle > 0
+                ? remoteProg.currentPuzzle
+                : savedState.currentPuzzleId
+                  ? Number(savedState.currentPuzzleId)
+                  : null;
+          const remoteGameplay = remoteProg?.gameplayState;
+          const effectiveLastSolveExit =
+            effectiveStep === 4 &&
+            (remoteGameplay?.lastSolveExit === true || savedState.lastSolveExit === true);
+          const effectiveRepeatPenalty = Number(
+            remoteGameplay?.lastSolveRepeatPenaltyPoints ?? savedState.lastSolveRepeatPenaltyPoints ?? 0
+          );
+          const effectiveRevealKey = Number(
+            remoteGameplay?.revealKey ?? savedState.revealKey ?? 0
+          );
+          const effectiveSavedForPenalty: Partial<SavedGameState> = remoteGameplay?.penalty?.visible
+            ? {
+                ...savedState,
+                penaltyVisible: true,
+                penaltyRemainingMs: remoteGameplay.penalty.remainingMs,
+                penaltyTotalSeconds: remoteGameplay.penalty.totalSeconds,
+                penaltyRingIteration: remoteGameplay.penalty.ringIteration,
+                penaltyResetCount: remoteGameplay.penalty.resetCount,
+              }
+            : savedState;
+
+          if (restoredProgressEpoch === activeBootEpoch && activeBootEpoch > localEpoch) {
+            localStorage.setItem(STORAGE_KEYS.gameEpoch, String(activeBootEpoch));
+            setEpoch(activeBootEpoch);
+          }
+
+          setCurrentTeam(remoteProg?.teamName || savedState.currentTeam || tid);
+          setCurrentTeamTid(tid);
+          setCurrentMissionLevel(restoredMission);
+          setCurrentLanguage(restoredLanguage);
+          if (savedState.sessionId) setSessionId(savedState.sessionId);
+          setTabSwitchCount(restoredTabSwitches);
+          setScore(restoredScore);
+          setSolvedIds(restoredSolved);
+          setUnlockedIds(restoredUnlocked);
+          setHintsUsedIds(restoredHints);
+          saveTeamScoreStateLocal(tid, {
+            score: restoredScore,
+            solved: restoredSolved,
+            unlocked: restoredUnlocked,
+            hintsUsed: restoredHints,
+          });
+          setLastSolveExit(effectiveLastSolveExit);
+          setLastSolveRepeatPenaltyPoints(
+            effectiveStep === 4 && Number.isFinite(effectiveRepeatPenalty)
+              ? Math.max(0, effectiveRepeatPenalty)
+              : 0
+          );
+          setRevealKey(
+            Number.isFinite(effectiveRevealKey) ? Math.max(0, Math.floor(effectiveRevealKey)) : 0
+          );
+
+          if (starterRootIdRef.current > 0 && starterKeyDigestRef.current && isBrowserOnline()) {
+            void preloadLinkedPuzzlePool({
+              rootPuzzleId: starterRootIdRef.current,
+              startCodeDigest: starterKeyDigestRef.current,
+              tid,
+              sessionId: restoredSessionId,
+              epoch: activeBootEpoch,
+              catalogVersion: effectiveCatalog?.catalogVersion,
+            })
+              .then((poolRes) => {
+                if (poolRes && poolRes.summaries.length > 0 && !cancelled) {
+                  setPuzzleSummaries(poolRes.summaries);
+                  catalogVersionRef.current = poolRes.catalogVersion;
+                }
+              })
+              .catch(() => {});
+          }
+
+          const syncHydratedBootState = (updated: PuzzleSummary[]) => {
+            if (cancelled || updated.length === 0) return;
+            bootSummaries = updated;
+            setPuzzleSummaries(updated);
+            restoredUnlocked = Array.from(
+              new Set([
+                ...restoredUnlocked,
+                ...computeLocalUnlocked(updated, restoredSolved),
+                ...restoredSolved,
+              ])
+            ).sort((a, b) => a - b);
+            setUnlockedIds(restoredUnlocked);
+            saveTeamScoreStateLocal(tid, {
+              score: restoredScore,
+              solved: restoredSolved,
+              unlocked: restoredUnlocked,
+              hintsUsed: restoredHints,
+            });
+          };
+
+          const bootDeepLink = pendingDeepLinkRef.current;
+          const hasPuzzleDeepLink = Boolean(
+            bootDeepLink && (bootDeepLink.linkId || bootDeepLink.rawSlug)
+          );
+
+          if (
+            hasPuzzleDeepLink &&
+            (restoredSolved.length > 0 || restoredUnlocked.length > 0) &&
+            isBrowserOnline()
+          ) {
+            const updated = await hydrateMissingTrackPoolsForScan({
+              epoch: activeBootEpoch,
+              tid,
+              sessionId: restoredSessionId,
+              catalogVersion: effectiveCatalog?.catalogVersion,
+              solvedIds: restoredSolved,
+              unlockedIds: restoredUnlocked,
+            }).catch(() => [] as PuzzleSummary[]);
+            syncHydratedBootState(updated);
+            if (cancelled) return;
+          }
+
+          if (hasPuzzleDeepLink && bootDeepLink) {
+            const linkCode = bootDeepLink.linkId || bootDeepLink.rawSlug;
+            let deepPuzzle = linkCode
+              ? await getCachedPuzzleByLinkId(activeBootEpoch, linkCode)
+              : null;
+            if (!deepPuzzle && isBrowserOnline()) {
+              const updated = await hydrateMissingTrackPoolsForScan({
+                epoch: activeBootEpoch,
+                tid,
+                sessionId: restoredSessionId,
+                catalogVersion: effectiveCatalog?.catalogVersion,
+                solvedIds: restoredSolved,
+                unlockedIds: restoredUnlocked,
+              }).catch(() => [] as PuzzleSummary[]);
+              syncHydratedBootState(updated);
+              if (linkCode) {
+                deepPuzzle = await getCachedPuzzleByLinkId(activeBootEpoch, linkCode);
+              }
+            }
+            if (cancelled) return;
+            pendingDeepLinkRef.current = null;
+            if (deepPuzzle) {
+              const solvedS = new Set<number>(restoredSolved.map(Number));
+              const unlockedS = new Set<number>([
+                ...restoredUnlocked.map(Number),
+                ...computeLocalUnlocked(bootSummaries, restoredSolved),
+              ]);
+              if (isPuzzleAllowed(deepPuzzle, solvedS, unlockedS, bootSummaries)) {
+                if (isStartingPuzzle(deepPuzzle)) {
+                  setUrlLockedPuzzle(deepPuzzle);
+                  setCurrentStep('startcode');
+                } else {
+                  const fxElement = resolveMissionElement(
+                    restoredMission,
+                    deepPuzzle.pokemonId,
+                    deepPuzzle.level,
+                    deepPuzzle.attackId
+                  );
+                  await Promise.race([
+                    Promise.all([
+                      preloadElementChunk(fxElement, deepPuzzle.pokemonId),
+                      deepPuzzle.pokemonId
+                        ? preloadSingleImageAsync(getPokemonArtworkUrl(deepPuzzle.pokemonId), 1800)
+                        : Promise.resolve(null),
+                    ]),
+                    new Promise<void>((resolve) => window.setTimeout(resolve, 1800)),
+                  ]);
+                  if (cancelled) return;
+                  const nbEntry = getPuzzleNotebook(tid)[String(deepPuzzle.id)];
+                  setPuzzleStartMs(
+                    nbEntry?.startedAt && nbEntry.startedAt > 0 ? nbEntry.startedAt : Date.now()
+                  );
+                  setCurrentPuzzle(deepPuzzle);
+                  setAnswerValue('');
+                  setLastSolveExit(false);
+                  setLastSolveRepeatPenaltyPoints(0);
+                  answerLockedRef.current = false;
+                  repeatEntryDeductedRef.current = null;
+                  setCurrentStep(3);
+                }
+                return;
+              }
+              showToast(puzzleGateMessage(deepPuzzle, bootSummaries, null), 'error');
+              setCurrentStep(2);
+              return;
+            }
+          }
+
+          // Persistence restores ONLY when the trainer left while in the Terminal (Step 3),
+          // always returning to Terminal WITH the Officer Jenny penalty screen.
+          // Leaving from QR (Step 2), startcode, or Pokémon Reveal (Step 4) always returns cleanly to QR (Step 2).
+          if (effectiveStep === 3 && effectivePuzzleId) {
+            let restoredPuzzle = await getCachedPuzzleById(
+              activeBootEpoch,
+              Number(effectivePuzzleId)
+            );
+            if (!restoredPuzzle && isBrowserOnline()) {
+              const updated = await Promise.race([
+                hydrateMissingTrackPoolsForScan({
+                  epoch: activeBootEpoch,
+                  tid,
+                  sessionId: restoredSessionId,
+                  catalogVersion: effectiveCatalog?.catalogVersion,
+                  solvedIds: restoredSolved,
+                  unlockedIds: restoredUnlocked,
+                }).catch(() => [] as PuzzleSummary[]),
+                new Promise<PuzzleSummary[]>((resolve) => window.setTimeout(() => resolve([]), 2500)),
+              ]);
+              syncHydratedBootState(updated);
+              if (cancelled) return;
+              restoredPuzzle = await getCachedPuzzleById(
+                activeBootEpoch,
+                Number(effectivePuzzleId)
+              );
+            }
+            if (restoredPuzzle && !cancelled) {
+              const fxElement = resolveMissionElement(
+                restoredMission,
+                restoredPuzzle.pokemonId,
+                restoredPuzzle.level,
+                restoredPuzzle.attackId
+              );
+              await Promise.race([
+                Promise.all([
+                  preloadElementChunk(fxElement, restoredPuzzle.pokemonId),
+                  restoredPuzzle.pokemonId
+                    ? preloadSingleImageAsync(getPokemonArtworkUrl(restoredPuzzle.pokemonId), 1400)
+                    : Promise.resolve(null),
+                ]),
+                new Promise<void>((resolve) => window.setTimeout(resolve, 1400)),
+              ]);
+              if (cancelled) return;
+              const nbEntry = getPuzzleNotebook(tid)[String(restoredPuzzle.id)];
+              setPuzzleStartMs(
+                nbEntry?.startedAt && nbEntry.startedAt > 0 ? nbEntry.startedAt : Date.now()
+              );
+              setCurrentPuzzle(restoredPuzzle);
+
+              const hasExistingPenalty =
+                effectiveSavedForPenalty.penaltyVisible === true &&
+                Number(effectiveSavedForPenalty.penaltyRemainingMs) > 0;
+              if (hasExistingPenalty) {
+                restorePenaltyFromSavedState(effectiveSavedForPenalty);
+              } else {
+                const defaultPenSec = Math.max(
+                  0,
+                  Math.floor(Number(restoredPuzzle.tabSwitchPenaltySeconds ?? 15))
+                );
+                if (defaultPenSec > 0) {
+                  restorePenaltyFromSavedState({
+                    penaltyVisible: true,
+                    penaltyRemainingMs: defaultPenSec * 1000,
+                    penaltyTotalSeconds: defaultPenSec,
+                    penaltyRingIteration: 1,
+                    penaltyResetCount: 0,
+                  });
+                  playSound('penalty');
+                }
+              }
+
+              setCurrentStep(3);
+              void hydrateMissingTrackPoolsForScan({
+                epoch: activeBootEpoch,
+                tid,
+                sessionId: restoredSessionId,
+                catalogVersion: effectiveCatalog?.catalogVersion,
+                solvedIds: restoredSolved,
+                unlockedIds: restoredUnlocked,
+              })
+                .then((updated) => syncHydratedBootState(updated))
+                .catch(() => {});
+            } else if (!cancelled) {
+              setCurrentPuzzle(null);
+              setNextPuzzles([]);
+              setUrlLockedPuzzle(null);
+              setLastSolveExit(false);
+              setLastSolveRepeatPenaltyPoints(0);
+              setCurrentStep(2);
+            }
+          } else if (!cancelled) {
+            setCurrentPuzzle(null);
+            setNextPuzzles([]);
+            setUrlLockedPuzzle(null);
+            setLastSolveExit(false);
+            setLastSolveRepeatPenaltyPoints(0);
+            setCurrentStep(2);
+            if (restoredSolved.length > 0 || restoredUnlocked.length > 0) {
+              void hydrateMissingTrackPoolsForScan({
+                epoch: activeBootEpoch,
+                tid,
+                sessionId: restoredSessionId,
+                catalogVersion: effectiveCatalog?.catalogVersion,
+                solvedIds: restoredSolved,
+                unlockedIds: restoredUnlocked,
+              })
+                .then((updated) => syncHydratedBootState(updated))
+                .catch(() => {});
+            }
+          }
+        }
+      } catch (err) {
+        console.error('[Startup] Failed to hydrate IndexedDB session:', err);
+      } finally {
+        if (!cancelled) setBooted(true);
+      }
+    })();
+
+    const onVisChange = () => {
+      document.documentElement.classList.toggle('page-hidden', document.hidden);
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+
+    try {
+      const orientation = screen.orientation as ScreenOrientation & {
+        lock?: (o: string) => Promise<void>;
+      };
+      if (orientation && typeof orientation.lock === 'function') {
+        orientation.lock('portrait-primary').catch(() => {});
+      }
+    } catch {
+      // ignore unsupported orientation lock
+    }
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
+  }, [config, restorePenaltyFromSavedState]);
+
+  // Save valid registration draft into IndexedDB without calling Supabase on input changes
+  useEffect(() => {
+    if (!booted || currentStep !== 1) return;
+    const timer = window.setTimeout(() => {
+      void saveRegistrationDraftLocal({
+        email: formEmail,
+        language: formLanguage,
+        mission: formMissionLevel,
+        sessionId,
+        epoch,
+        hasSecurityKey: Boolean(formSecurityKey.trim()),
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [booted, currentStep, formEmail, formLanguage, formMissionLevel, formSecurityKey, sessionId, epoch]);
+
+  // Keep unlockedIds synced with current lead puzzles whenever summaries/solvedIds update
+  useEffect(() => {
+    if (!booted || puzzleSummaries.length === 0) return;
+    setUnlockedIds((prev) => {
+      const computed = computeLocalUnlocked(puzzleSummaries, solvedIds);
+      const merged = Array.from(new Set([...prev, ...computed])).sort((a, b) => a - b);
+      if (merged.length === prev.length && merged.every((v, i) => v === prev[i])) return prev;
+      return merged;
+    });
+  }, [booted, puzzleSummaries, solvedIds]);
+
+  // Load ONLY the 1-3 immediate next destination cards from IndexedDB when active puzzle changes
+  useEffect(() => {
+    if (!currentPuzzle) {
+      setNextPuzzles([]);
+      return;
+    }
+    let cancelled = false;
+    void getCachedNextPuzzles(epoch, currentPuzzle).then((cards) => {
+      if (!cancelled) setNextPuzzles(cards);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [epoch, currentPuzzle, puzzleSummaries]);
+
+  // Warm Step 4 Three.js chunk gently while player is on Step 3 (confetti celebration audio only for end_celebration)
+  useEffect(() => {
+    if (currentStep !== 3) return;
+    const isFinalConfettiPuzzle =
+      Boolean(currentPuzzle) &&
+      resolveEffectiveRevealMode(currentPuzzle) === 'end_celebration';
+    const schedule =
+      typeof window.requestIdleCallback === 'function'
+        ? (cb: () => void) => window.requestIdleCallback(cb, { timeout: 1200 })
+        : (cb: () => void) => window.setTimeout(cb, 350);
+    const id = schedule(() => {
+      void loadStep4Success();
+      if (isFinalConfettiPuzzle) prewarmCelebrationAudio();
+    });
+    return () => {
+      if (typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(id as number);
+      } else {
+        window.clearTimeout(id as number);
+      }
+    };
+  }, [currentStep, currentPuzzle]);
+
+  // Cleanup helpers for Hint + Penalty
+  const clearPenalty = useCallback(() => {
+    penaltyVisibleRef.current = false;
+    wasAwayRef.current = false;
+    penaltyRemainingMsRef.current = 15000;
+    penaltyLastTickMsRef.current = null;
+    setPenaltyVisible(false);
+    setPenaltySeconds(15);
+    setPenaltyTotalSeconds(15);
+    setPenaltyResetCount(0);
+    setPenaltyScreenActive(true);
+    penaltyOnFinishRef.current = null;
+  }, []);
+
+  const cleanupHintSystem = useCallback(() => {
+    if (hintPenaltyIntervalRef.current !== null) {
+      window.clearInterval(hintPenaltyIntervalRef.current);
+      hintPenaltyIntervalRef.current = null;
+    }
+    if (hintRequestTimeoutRef.current !== null) {
+      window.clearTimeout(hintRequestTimeoutRef.current);
+      hintRequestTimeoutRef.current = null;
+    }
+    hintPenaltyActiveRef.current = false;
+    hintMalpracticeRunningRef.current = false;
+    pendingHintResumeRef.current = false;
+    setHintRequestOpen(false);
+    setHintPenaltyOpen(false);
+    setHintDisplayOpen(false);
+    setHintFocusLost(false);
+    setHintScreenActive(true);
+  }, []);
+
+  // Stop hint/penalty timers whenever leaving Step 3
+  useEffect(() => {
+    if (currentStep !== 3) {
+      cleanupHintSystem();
+      clearPenalty();
+    }
+  }, [currentStep, cleanupHintSystem, clearPenalty]);
+
+  const recordTabSwitchPenalty = useCallback(() => {
+    const nextTabs = tabSwitchCountRef.current + 1;
+    tabSwitchCountRef.current = nextTabs;
+    setTabSwitchCount(nextTabs);
+
+    if (teamKey && currentPuzzle) {
+      const nb = notepadBumpLocal(teamKey, 'tabswitch', currentPuzzle);
+      void recordPuzzleEventToDb({
+        tid: currentTeamTid,
+        teamName: currentTeam,
+        mission: currentMissionLevel,
+        language: currentLanguage,
+        sessionId,
+        action: 'PENALTY_TRIGGERED',
+        status: 'ACTIVE',
+        puzzleId: currentPuzzle.id,
+        linkid: currentPuzzle.linkid,
+        level: currentPuzzle.level,
+        wrongAttempts: nb?.wrongAttempts ?? 0,
+        tabSwitches: nb?.tabSwitches ?? nextTabs,
+        hintUsed: hintsUsedSet.has(currentPuzzle.id),
+        scanCount: nb?.scanCount ?? 0,
+        totalScore: scoreRef.current,
+        unlocked: unlockedIds,
+        epoch,
+        updateProgressFields: { tabSwitches: nextTabs },
+      });
+    }
+  }, [
+    teamKey,
+    currentPuzzle,
+    currentTeamTid,
+    currentTeam,
+    currentMissionLevel,
+    currentLanguage,
+    sessionId,
+    hintsUsedSet,
+    unlockedIds,
+    epoch,
+  ]);
+
+  // Blocking Officer Jenny Penalty (ticks ONLY on active screen; resets + re-penalizes on repeat switch)
+  const triggerJennyPenalty = useCallback(
+    (onFinish?: () => void) => {
+      const activeNow =
+        !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+
+      const penaltyDurationSeconds = Math.max(
+        0,
+        Math.floor(Number(currentPuzzle?.tabSwitchPenaltySeconds ?? 15))
+      );
+
+      if (penaltyDurationSeconds === 0) {
+        recordTabSwitchPenalty();
+        playSound('penalty');
+        if (onFinish) onFinish();
+        return;
+      }
+
+      penaltyRemainingMsRef.current = penaltyDurationSeconds * 1000;
+      penaltyLastTickMsRef.current = null;
+      setPenaltySeconds(penaltyDurationSeconds);
+      setPenaltyTotalSeconds(penaltyDurationSeconds);
+      setPenaltyRingIteration((n) => n + 1);
+      setPenaltyScreenActive(activeNow);
+
+      if (penaltyVisibleRef.current) {
+        if (!penaltyOnFinishRef.current && onFinish) {
+          penaltyOnFinishRef.current = onFinish;
+        }
+        setPenaltyResetCount((c) => c + 1);
+        playSound('penalty');
+        recordTabSwitchPenalty();
+        showToast('Tab switch during penalty! Penalty added & timer reset.', 'error');
+        return;
+      }
+
+      penaltyVisibleRef.current = true;
+      penaltyOnFinishRef.current = onFinish || null;
+      setPenaltyResetCount(0);
+      setPenaltyVisible(true);
+      playSound('penalty');
+      recordTabSwitchPenalty();
+    },
+    [currentPuzzle, recordTabSwitchPenalty, showToast]
+  );
+
+  // Active-screen-only countdown tick for Officer Jenny Penalty
+  useEffect(() => {
+    if (!penaltyVisible || !penaltyScreenActive) {
+      penaltyLastTickMsRef.current = null;
+      return;
+    }
+
+    penaltyLastTickMsRef.current = Date.now();
+    const id = window.setInterval(() => {
+      if (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) {
+        penaltyLastTickMsRef.current = null;
+        setPenaltyScreenActive(false);
+        return;
+      }
+
+      const now = Date.now();
+      const last = penaltyLastTickMsRef.current ?? now;
+      const delta = Math.max(0, now - last);
+      penaltyLastTickMsRef.current = now;
+
+      const nextMs = Math.max(0, penaltyRemainingMsRef.current - delta);
+      penaltyRemainingMsRef.current = nextMs;
+      const nextSec = Math.ceil(nextMs / 1000);
+      setPenaltySeconds(nextSec);
+
+      if (nextMs <= 0) {
+        window.clearInterval(id);
+        penaltyVisibleRef.current = false;
+        penaltyLastTickMsRef.current = null;
+        wasAwayRef.current = false;
+        setPenaltyVisible(false);
+        setPenaltyResetCount(0);
+        playSound('penaltyComplete');
+        const cb = penaltyOnFinishRef.current;
+        penaltyOnFinishRef.current = null;
+        if (cb) cb();
+      }
+    }, 200);
+
+    return () => {
+      window.clearInterval(id);
+      penaltyLastTickMsRef.current = null;
+    };
+  }, [penaltyVisible, penaltyScreenActive]);
+
+  // Complete Brock Hint Countdown -> Reveal Hint
+  const completeHintCountdown = useCallback(() => {
+    if (hintPenaltyIntervalRef.current !== null) {
+      window.clearInterval(hintPenaltyIntervalRef.current);
+      hintPenaltyIntervalRef.current = null;
+    }
+    hintPenaltyActiveRef.current = false;
+    setHintPenaltyOpen(false);
+    setHintDisplayOpen(true);
+    playSound('hintReveal');
+    showToast('Hint unlocked!', 'success');
+
+    if (currentPuzzle) {
+      const pid = Number(currentPuzzle.id);
+      const nextHints = Array.from(new Set([...hintsUsedIds, pid]));
+      const firstUse = !hintsUsedIds.includes(pid);
+      setHintsUsedIds(nextHints);
+      if (teamKey) {
+        const latestScore = scoreRef.current;
+        saveHintUsedLocal(teamKey, pid);
+        saveTeamScoreStateLocal(teamKey, {
+          score: latestScore,
+          solved: solvedIds,
+          unlocked: unlockedIds,
+          hintsUsed: nextHints,
+        });
+        if (firstUse) {
+          notepadBumpLocal(teamKey, 'hint', currentPuzzle);
+        }
+        const nb = getPuzzleNotebook(teamKey)[String(pid)];
+        void recordPuzzleEventToDb({
+          tid: currentTeamTid,
+          teamName: currentTeam,
+          mission: currentMissionLevel,
+          language: currentLanguage,
+          sessionId,
+          action: 'HINT_USED',
+          status: 'ACTIVE',
+          puzzleId: pid,
+          linkid: currentPuzzle.linkid,
+          level: currentPuzzle.level,
+          wrongAttempts: nb?.wrongAttempts ?? 0,
+          tabSwitches: nb?.tabSwitches ?? 0,
+          hintUsed: true,
+          scanCount: nb?.scanCount ?? 0,
+          totalScore: latestScore,
+          unlocked: unlockedIds,
+          epoch,
+          updateProgressFields: { hintsUsed: nextHints },
+        });
+      }
+    }
+  }, [
+    currentPuzzle,
+    hintsUsedIds,
+    currentTeam,
+    teamKey,
+    solvedIds,
+    unlockedIds,
+    currentTeamTid,
+    currentMissionLevel,
+    currentLanguage,
+    sessionId,
+    epoch,
+    showToast,
+  ]);
+
+  const startBrockCountdown = useCallback(
+    (isReset = false) => {
+      if (!currentPuzzle) return;
+      const total =
+        currentPuzzle.hintPenalty && currentPuzzle.hintPenalty > 0
+          ? currentPuzzle.hintPenalty
+          : HINT_SETTINGS.defaultPenalty;
+
+      const activeNow =
+        !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+      hintPenaltyActiveRef.current = true;
+      hintSecondsRef.current = total;
+      setHintPenaltySeconds(total);
+      setHintPenaltyRingIteration((n) => n + 1);
+      setHintPenaltyOpen(true);
+      setHintFocusLost(isReset);
+      setHintScreenActive(activeNow);
+
+      if (hintPenaltyIntervalRef.current !== null) {
+        window.clearInterval(hintPenaltyIntervalRef.current);
+      }
+      hintPenaltyIntervalRef.current = window.setInterval(() => {
+        if (!hintPenaltyActiveRef.current) return;
+        if (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())) {
+          setHintScreenActive(false);
+          return;
+        }
+        setHintScreenActive(true);
+        hintSecondsRef.current -= 1;
+        setHintPenaltySeconds(hintSecondsRef.current);
+        if (hintSecondsRef.current <= 0) {
+          completeHintCountdown();
+        }
+      }, 1000);
+
+      playSound(isReset ? 'penaltyReset' : 'hintStart');
+    },
+    [currentPuzzle, completeHintCountdown]
+  );
+
+  // Tab monitoring on Step 3 (triggers Officer Jenny penalty, re-penalizes on repeat switch, & coordinates Brock)
+  useEffect(() => {
+    if (currentStep !== 3 || !isLoggedIn) return;
+
+    let blurTimer: number | null = null;
+
+    const handleViolation = () => {
+      if (penaltyVisibleRef.current) {
+        triggerJennyPenalty();
+        return;
+      }
+
+      if (hintPenaltyActiveRef.current) {
+        if (hintMalpracticeRunningRef.current) return;
+        hintMalpracticeRunningRef.current = true;
+        pendingHintResumeRef.current = true;
+        if (hintPenaltyIntervalRef.current !== null) {
+          window.clearInterval(hintPenaltyIntervalRef.current);
+          hintPenaltyIntervalRef.current = null;
+        }
+        triggerJennyPenalty(() => {
+          hintMalpracticeRunningRef.current = false;
+          if (pendingHintResumeRef.current && hintPenaltyActiveRef.current) {
+            pendingHintResumeRef.current = false;
+            startBrockCountdown(true);
+          }
+        });
+      } else {
+        triggerJennyPenalty(() => {
+          window.requestAnimationFrame(() => {
+            answerInputRef.current?.focus();
+          });
+        });
+      }
+    };
+
+    const markReturned = () => {
+      if (blurTimer !== null) {
+        window.clearTimeout(blurTimer);
+        blurTimer = null;
+      }
+      if (!document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
+        wasAwayRef.current = false;
+        setPenaltyScreenActive(true);
+        setHintScreenActive(true);
+      }
+    };
+
+    const handleLeave = () => {
+      setPenaltyScreenActive(false);
+      setHintScreenActive(false);
+      if (wasAwayRef.current) return;
+      wasAwayRef.current = true;
+      handleViolation();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        handleLeave();
+      } else {
+        markReturned();
+      }
+    };
+
+    const onBlur = () => {
+      setPenaltyScreenActive(false);
+      setHintScreenActive(false);
+      if (blurTimer !== null) window.clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        blurTimer = null;
+        if (document.hidden || !document.hasFocus()) {
+          handleLeave();
+        } else {
+          markReturned();
+        }
+      }, 90);
+    };
+
+    const onFocus = () => {
+      markReturned();
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      if (blurTimer !== null) window.clearTimeout(blurTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [currentStep, isLoggedIn, startBrockCountdown, triggerJennyPenalty]);
+
+  // Idle Notebook Watchdog (uses static gameplay policy timings from config.json)
+  useEffect(() => {
+    if (!isLoggedIn || !teamKey) return;
+    const id = window.setInterval(() => {
+      const nb = getPuzzleNotebook(teamKey);
+      const now = Date.now();
+      Object.values(nb).forEach((entry) => {
+        if (!entry.dirty || entry.solvedAt) return;
+        if (currentStep === 3 && currentPuzzle && Number(entry.puzzleId) === Number(currentPuzzle.id)) {
+          return;
+        }
+        if (now - entry.lastActivityAt >= gameplayConfig.idleAbandonMs) {
+          void recordPuzzleEventToDb({
+            tid: currentTeamTid,
+            teamName: currentTeam,
+            mission: currentMissionLevel,
+            language: currentLanguage,
+            sessionId,
+            action: 'PUZZLE_ABANDONED',
+            status: 'ABANDONED',
+            puzzleId: entry.puzzleId,
+            linkid: entry.linkid,
+            level: entry.level,
+            wrongAttempts: entry.wrongAttempts,
+            tabSwitches: entry.tabSwitches,
+            hintUsed: entry.hintsUsed > 0,
+            scanCount: entry.scanCount,
+            totalScore: score,
+            unlocked: unlockedIds,
+            epoch,
+          });
+          deletePuzzleNotebookEntry(teamKey, entry.puzzleId);
+        }
+      });
+    }, gameplayConfig.idleWatchdogMs);
+    return () => window.clearInterval(id);
+  }, [
+    isLoggedIn,
+    teamKey,
+    currentStep,
+    currentPuzzle,
+    currentTeamTid,
+    currentTeam,
+    currentMissionLevel,
+    currentLanguage,
+    sessionId,
+    score,
+    unlockedIds,
+    epoch,
+    gameplayConfig.idleAbandonMs,
+    gameplayConfig.idleWatchdogMs,
+  ]);
+
+  // Warn before unload if serving a penalty or if pending IndexedDB submissions remain unsynced
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      const hasUnsynced = syncSummary.pendingCount + syncSummary.failedCount > 0;
+      if (penaltyVisible || hintPenaltyOpen || hasUnsynced) {
+        e.preventDefault();
+        e.returnValue =
+          hasUnsynced
+            ? 'You have unsynchronized puzzle submissions saved locally. Stay or sync before closing?'
+            : 'You are currently serving a penalty. Are you sure you want to leave?';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [penaltyVisible, hintPenaltyOpen, syncSummary.pendingCount, syncSummary.failedCount]);
+
+  const unlockPendingRef = useRef(false);
+
+  // Preload resolved attack FX chunk + decoded puzzle Pokémon sprite just before entering Step 3
+  // Resolves in ~0ms when already warmed during startcode/Step 2; caps cold network wait at 1800ms.
+  const preparePuzzleAttackAssets = useCallback(
+    async (puzzle: Puzzle, missionOverride?: string): Promise<void> => {
+      const fxElement = resolveMissionElement(
+        missionOverride ?? currentMissionLevel,
+        puzzle.pokemonId,
+        puzzle.level,
+        puzzle.attackId
+      );
+      await Promise.race([
+        Promise.all([
+          preloadElementChunk(fxElement, puzzle.pokemonId),
+          puzzle.pokemonId
+            ? preloadSingleImageAsync(getPokemonArtworkUrl(puzzle.pokemonId), 1800)
+            : Promise.resolve(null),
+        ]),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+      ]);
+    },
+    [currentMissionLevel]
+  );
+
+  // Warm the exact locked puzzle's attack animation while the player enters their start key
+  useEffect(() => {
+    if (currentStep !== 'startcode' || !urlLockedPuzzle) return;
+    preloadPuzzleFocusAssets(urlLockedPuzzle, []);
+    const fxElement = resolveMissionElement(
+      currentMissionLevel,
+      urlLockedPuzzle.pokemonId,
+      urlLockedPuzzle.level,
+      urlLockedPuzzle.attackId
+    );
+    void preloadElementChunk(fxElement, urlLockedPuzzle.pokemonId);
+  }, [currentStep, urlLockedPuzzle, currentMissionLevel]);
+
+  // On Step 2 (scanner), quietly warm only the next 1-2 unlocked unsolved puzzles during idle time
+  useEffect(() => {
+    if (currentStep !== 2 || puzzleSummaries.length === 0) return;
+    const candidates = puzzleSummaries
+      .filter((s) => unlockedSet.has(Number(s.id)) && !solvedSet.has(Number(s.id)))
+      .slice(0, 2);
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    const runWarm = () => {
+      if (cancelled) return;
+      preloadPuzzleFocusAssets(null, candidates);
+      candidates.forEach((target) => {
+        const fx = resolveMissionElement(
+          currentMissionLevel,
+          target.pokemonId,
+          target.level,
+          target.attackId
+        );
+        void preloadElementChunk(fx, target.pokemonId);
+      });
+    };
+
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(runWarm, { timeout: 1200 });
+      return () => {
+        cancelled = true;
+        window.cancelIdleCallback(id);
+      };
+    }
+    const timer = window.setTimeout(runWarm, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [currentStep, puzzleSummaries, unlockedSet, solvedSet, currentMissionLevel]);
+
+  // Activate a puzzle and preload active immediately, deferring next targets to idle time
+  const activatePuzzle = useCallback(
+    (
+      puzzle: Puzzle,
+      missionOverride?: string,
+      opts?: {
+        isRestore?: boolean;
+        tidOverride?: string;
+        teamNameOverride?: string;
+        languageOverride?: LanguageCode;
+        sessionIdOverride?: string;
+        epochOverride?: number;
+        scoreOverride?: number;
+        solvedOverride?: number[];
+        unlockedOverride?: number[];
+        hintsUsedOverride?: number[];
+      }
+    ) => {
+      setCurrentPuzzle(puzzle);
+      setPuzzleStartMs(Date.now());
+      setAnswerValue('');
+      setLastSolveExit(false);
+      setLastSolveRepeatPenaltyPoints(0);
+      answerLockedRef.current = false;
+      repeatEntryDeductedRef.current = null;
+
+      const nextTargets = (puzzle.nextPuzzleId || [])
+        .map((nid) => puzzleSummaries.find((s) => Number(s.id) === Number(nid)))
+        .filter((s): s is PuzzleSummary => Boolean(s));
+      preloadPuzzleFocusAssets(puzzle, nextTargets);
+
+      // Ensure active attack chunk & sprite are warm immediately (cached -> 0ms no-op)
+      const missionForPreload = missionOverride ?? currentMissionLevel;
+      const activeFx = resolveMissionElement(
+        missionForPreload,
+        puzzle.pokemonId,
+        puzzle.level,
+        puzzle.attackId
+      );
+      void preloadElementChunk(activeFx, puzzle.pokemonId);
+
+      // Defer downstream target attack chunks so they never compete with Step 3's initial render
+      const upcoming = nextTargets.slice(0, 2);
+      if (upcoming.length > 0) {
+        const warmNext = () => {
+          upcoming.forEach((nextTarget) => {
+            const nextFx = resolveMissionElement(
+              missionForPreload,
+              nextTarget.pokemonId,
+              nextTarget.level,
+              nextTarget.attackId
+            );
+            void preloadElementChunk(nextFx, nextTarget.pokemonId);
+          });
+        };
+        if (typeof window.requestIdleCallback === 'function') {
+          window.requestIdleCallback(warmNext, { timeout: 2200 });
+        } else {
+          window.setTimeout(warmNext, 1200);
+        }
+      }
+
+      const activeTid = String(opts?.tidOverride ?? currentTeamTid ?? '')
+        .trim()
+        .toUpperCase();
+      const activeTeamName = opts?.teamNameOverride ?? currentTeam;
+      const activeKey = activeTid;
+      const effSolved = opts?.solvedOverride ?? solvedIds;
+      const effUnlocked = opts?.unlockedOverride ?? unlockedIds;
+      const effHintsUsed = opts?.hintsUsedOverride ?? hintsUsedIds;
+      const effScore = opts?.scoreOverride ?? scoreRef.current;
+      const effLanguage = opts?.languageOverride ?? currentLanguage;
+      const effSessionId = opts?.sessionIdOverride ?? sessionId;
+      const effEpoch = opts?.epochOverride ?? epoch;
+
+      const pid = Number(puzzle.id);
+      const isAlreadySolved = effSolved.some((s) => Number(s) === pid);
+      const repeatPenalty = Math.round(Math.max(0, Number(puzzle.points || 0)) * 100) / 100;
+
+      if (isAlreadySolved && repeatPenalty > 0) {
+        if (opts?.isRestore) {
+          // Restoring an already-active repeat puzzle session: avoid double-charging
+          repeatEntryDeductedRef.current = { puzzleId: pid, amount: repeatPenalty };
+        } else {
+          // Entering an already-solved puzzle immediately counts & deducts as Repeat Solve (-1x)
+          const entryNewScore = Math.round((effScore - repeatPenalty) * 100) / 100;
+          repeatEntryDeductedRef.current = { puzzleId: pid, amount: repeatPenalty };
+          setScore(entryNewScore);
+          if (activeKey) {
+            saveTeamScoreStateLocal(activeKey, {
+              score: entryNewScore,
+              solved: effSolved,
+              unlocked: effUnlocked,
+              hintsUsed: effHintsUsed,
+            });
+          }
+          if (activeTid) {
+            void recordPuzzleEventToDb({
+              tid: activeTid,
+              teamName: activeTeamName,
+              mission: missionForPreload,
+              language: effLanguage,
+              sessionId: effSessionId,
+              action: 'QR_SCANNED',
+              status: 'REPEAT_SOLVE',
+              puzzleId: pid,
+              linkid: puzzle.linkid,
+              level: puzzle.level,
+              pointsLost: repeatPenalty,
+              totalScore: entryNewScore,
+              unlocked: effUnlocked,
+              hintsUsedList: effHintsUsed,
+              epoch: effEpoch,
+              updateProgressFields: {
+                score: entryNewScore,
+                currentPuzzle: pid,
+              },
+            });
+          }
+        }
+      }
+
+      const alreadyUpdatedCurrentPuzzle = Boolean(isAlreadySolved && repeatPenalty > 0 && !opts?.isRestore && activeTid);
+      if (activeKey) {
+        notepadStartLocal(activeKey, puzzle);
+        if (!alreadyUpdatedCurrentPuzzle) {
+          void updateTeamCurrentPuzzleInDb(activeKey, puzzle.id);
+        }
+      }
+
+      window.requestAnimationFrame(() => {
+        answerInputRef.current?.focus();
+      });
+    },
+    [
+      puzzleSummaries,
+      currentTeamTid,
+      currentTeam,
+      currentMissionLevel,
+      currentLanguage,
+      sessionId,
+      epoch,
+      solvedIds,
+      unlockedIds,
+      hintsUsedIds,
+    ]
+  );
+
+  // Step 1: Explicit Registration Submit & Supabase Sync
+  const performRegistrationLogin = async () => {
+    const emailInput = normalizeEmail(formEmail);
+    const secKey = formSecurityKey.trim();
+
+    if (!formMissionLevel || !formLanguage) {
+      setRegFeedback({
+        message: 'Game options are unavailable. Refresh and try again.',
+        type: 'error',
+      });
+      return;
+    }
+
+    if (!emailInput || !secKey) {
+      setRegFeedback({
+        message: 'Email ID and security key are required!',
+        type: 'error',
+      });
+      if (regShakeTimerRef.current !== null) window.clearTimeout(regShakeTimerRef.current);
+      setRegShakeField(!emailInput ? 'email' : 'teamSecurityKey');
+      regShakeTimerRef.current = window.setTimeout(() => {
+        regShakeTimerRef.current = null;
+        setRegShakeField(null);
+      }, 500);
+      playSound('error');
+      return;
+    }
+
+    if (!isValidEmail(emailInput)) {
+      setRegFeedback({
+        message: 'Please enter a valid Email ID.',
+        type: 'error',
+      });
+      if (regShakeTimerRef.current !== null) window.clearTimeout(regShakeTimerRef.current);
+      setRegShakeField('email');
+      regShakeTimerRef.current = window.setTimeout(() => {
+        regShakeTimerRef.current = null;
+        setRegShakeField(null);
+      }, 500);
+      playSound('error');
+      return;
+    }
+
+    setRegFeedback(null);
+    setIsRegSubmitting(true);
+    const loginToken = ++loginSyncTokenRef.current;
+    startSyncBar(0.22);
+
+    try {
+      const auth = await authenticateTeamCredentials(emailInput, secKey, sessionId);
+      if (loginToken !== loginSyncTokenRef.current) return;
+      if (!auth.ok || !auth.team) {
+        resetSyncBar();
+        const isInvalidKey = auth.reason === 'INVALID_KEY';
+        const isRateLimited = auth.reason === 'RATE_LIMITED';
+        const isAuthUnavailable = auth.reason === 'UNAVAILABLE';
+        setRegFeedback({
+          message: isRateLimited
+            ? `Too many login attempts. Please wait ${auth.retryAfterSeconds || 5}s and try again.`
+            : isAuthUnavailable
+              ? 'Sign-in server is busy right now. Please tap START GO again.'
+              : isInvalidKey
+                ? 'Invalid email ID or security key!'
+                : 'Email ID not registered. Check your email and try again.',
+          type: 'error',
+        });
+        if (regShakeTimerRef.current !== null) window.clearTimeout(regShakeTimerRef.current);
+        setRegShakeField(
+          isAuthUnavailable || isRateLimited ? null : isInvalidKey ? 'teamSecurityKey' : 'email'
+        );
+        regShakeTimerRef.current = window.setTimeout(() => {
+          regShakeTimerRef.current = null;
+          setRegShakeField(null);
+        }, 500);
+        playSound('error');
+        return;
+      }
+
+      const resolvedTid = String(auth.team.tid || '').trim().toUpperCase();
+      const resolvedTeamName = String(auth.team.team || '').trim() || resolvedTid;
+      const resolvedSessionId =
+        String(auth.team.sessionId || '').trim() || sessionId;
+      const resolvedSessionToken =
+        String(auth.team.sessionToken || '').trim();
+      setSessionId(resolvedSessionId);
+      if (resolvedTid && resolvedSessionToken) {
+        setActiveTeamSession(resolvedTid, resolvedSessionToken);
+      }
+      const prevRemembered = getRememberedTeamInfo();
+      const prevTid = String(prevRemembered?.tid || getSavedGameState().currentTeamTid || '')
+        .trim()
+        .toUpperCase();
+      const isDifferentTeam = !prevTid || prevTid !== resolvedTid;
+
+      let nextSessionId = resolvedSessionId;
+      if (isDifferentTeam) {
+        if (!nextSessionId) nextSessionId = generateSessionId();
+        setSessionId(nextSessionId);
+        clearGameStateLocal();
+      }
+
+      advanceSyncBar(0.52);
+
+      let settledTasks = 0;
+      const bumpLoginTask = () => {
+        if (loginToken !== loginSyncTokenRef.current) return;
+        settledTasks += 1;
+        if (settledTasks === 1) {
+          advanceSyncBar(0.8);
+        }
+      };
+
+      const applyTeamSession = (
+        targetEpoch: number,
+        progress: {
+          score: number;
+          solved: number[];
+          unlocked: number[];
+          hintsUsed: number[];
+          tabSwitches: number;
+        }
+      ) => {
+        try {
+          localStorage.removeItem(STORAGE_KEYS.signedOutLock);
+        } catch {
+          // ignore storage errors
+        }
+        setEpoch(targetEpoch);
+        setCurrentTeam(resolvedTeamName);
+        setCurrentTeamTid(resolvedTid);
+        setCurrentMissionLevel(formMissionLevel);
+        setCurrentLanguage(formLanguage);
+        setScore(progress.score);
+        setSolvedIds(progress.solved);
+        setUnlockedIds(progress.unlocked);
+        setHintsUsedIds(progress.hintsUsed);
+        setTabSwitchCount(progress.tabSwitches);
+      };
+
+      const regPromise = submitAndSyncRegistration({
+        tid: resolvedTid,
+        teamName: resolvedTeamName,
+        email: emailInput,
+        mission: formMissionLevel,
+        language: formLanguage,
+        sessionId: nextSessionId,
+        sessionToken: resolvedSessionToken,
+        puzzles: puzzleSummaries,
+        epoch,
+      }).finally(bumpLoginTask);
+
+      const catalogPromise = retrieveAndCacheStarterPackOnLogin({
+        tid: resolvedTid,
+        sessionId: nextSessionId,
+        epoch,
+      })
+        .catch(() => null)
+        .finally(bumpLoginTask);
+
+      const [regResult, catalogResult] = await Promise.all([regPromise, catalogPromise]);
+
+      if (loginToken !== loginSyncTokenRef.current) return;
+      if (!regResult.synced) {
+        showToast(
+          'Cloud sync is pending. Progress stays on this device until it syncs; reconnect before switching devices.',
+          'error'
+        );
+      }
+
+      // Finish the thin blue completion sweep strictly on Step 1 before leaving the login screen
+      completeSyncBar();
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 340);
+      });
+      if (loginToken !== loginSyncTokenRef.current) return;
+      resetSyncBar();
+
+      const effectiveEpoch = Math.max(regResult.epoch, catalogResult?.epoch || regResult.epoch);
+      const epochBumpedMidLogin = Boolean(catalogResult && catalogResult.epoch > regResult.epoch);
+      if (epochBumpedMidLogin && catalogResult) {
+        wipeAllLocalGameStorage(catalogResult.epoch);
+      }
+
+      let activeSummaries = catalogResult?.summaries || puzzleSummaries;
+      if (catalogResult) {
+        setPuzzleSummaries(catalogResult.summaries);
+        catalogVersionRef.current = catalogResult.catalogVersion;
+        if (catalogResult.source !== 'indexeddb') {
+          preloadGameAssets(catalogResult.summaries, config);
+        }
+      }
+
+      const resolvedProgress: Partial<TeamProgressDoc> & {
+        score: number;
+        solved: number[];
+        unlocked: number[];
+        hintsUsed: number[];
+        tabSwitches: number;
+      } = epochBumpedMidLogin
+        ? {
+            score: 0,
+            solved: [] as number[],
+            unlocked: computeLocalUnlocked(activeSummaries, []),
+            hintsUsed: [] as number[],
+            tabSwitches: 0,
+            currentPuzzle: 0,
+            currentStep: undefined,
+            starterRootId: 0,
+            starterKeyDigest: '',
+            gameplayState: undefined,
+          }
+        : {
+            ...regResult.teamProgress,
+            unlocked: Array.from(
+              new Set([
+                ...regResult.teamProgress.unlocked,
+                ...computeLocalUnlocked(activeSummaries, regResult.teamProgress.solved),
+                ...regResult.teamProgress.solved,
+              ])
+            ).sort((a, b) => a - b),
+          };
+
+      applyTeamSession(effectiveEpoch, resolvedProgress);
+      if (resolvedProgress.starterRootId && resolvedProgress.starterRootId > 0) {
+        starterRootIdRef.current = resolvedProgress.starterRootId;
+      }
+      if (resolvedProgress.starterKeyDigest) {
+        starterKeyDigestRef.current = resolvedProgress.starterKeyDigest;
+      }
+
+      saveRememberedTeamInfo({
+        email: emailInput,
+        teamName: resolvedTeamName,
+        tid: resolvedTid,
+        mission: formMissionLevel,
+        language: formLanguage,
+      });
+      saveTeamScoreStateLocal(resolvedTid, {
+        score: resolvedProgress.score,
+        solved: resolvedProgress.solved,
+        unlocked: resolvedProgress.unlocked,
+        hintsUsed: resolvedProgress.hintsUsed,
+      });
+
+      if (
+        !epochBumpedMidLogin &&
+        starterRootIdRef.current > 0 &&
+        starterKeyDigestRef.current &&
+        isBrowserOnline()
+      ) {
+        const poolRes = await Promise.race([
+          preloadLinkedPuzzlePool({
+            rootPuzzleId: starterRootIdRef.current,
+            startCodeDigest: starterKeyDigestRef.current,
+            tid: resolvedTid,
+            sessionId: nextSessionId,
+            epoch: effectiveEpoch,
+            catalogVersion: catalogResult?.catalogVersion ?? catalogVersionRef.current,
+          }).catch(() => null),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 4500)),
+        ]);
+        if (loginToken !== loginSyncTokenRef.current) return;
+        if (poolRes && poolRes.summaries.length > 0) {
+          activeSummaries = poolRes.summaries;
+          setPuzzleSummaries(poolRes.summaries);
+          catalogVersionRef.current = poolRes.catalogVersion;
+        }
+      }
+
+      if (
+        !epochBumpedMidLogin &&
+        (resolvedProgress.solved.length > 0 || resolvedProgress.unlocked.length > 0)
+      ) {
+        const hydrated = await Promise.race([
+          hydrateMissingTrackPoolsForScan({
+            epoch: effectiveEpoch,
+            tid: resolvedTid,
+            sessionId: nextSessionId,
+            catalogVersion: catalogResult?.catalogVersion ?? catalogVersionRef.current,
+            solvedIds: resolvedProgress.solved,
+            unlockedIds: resolvedProgress.unlocked,
+          }).catch(() => [] as PuzzleSummary[]),
+          new Promise<PuzzleSummary[]>((resolve) => window.setTimeout(() => resolve([]), 4500)),
+        ]);
+        if (loginToken !== loginSyncTokenRef.current) return;
+        if (hydrated.length > 0) {
+          activeSummaries = hydrated;
+          setPuzzleSummaries(hydrated);
+          const recomputedUnlocked = Array.from(
+            new Set([
+              ...resolvedProgress.unlocked,
+              ...computeLocalUnlocked(activeSummaries, resolvedProgress.solved),
+              ...resolvedProgress.solved,
+            ])
+          ).sort((a, b) => a - b);
+          resolvedProgress.unlocked = recomputedUnlocked;
+          setUnlockedIds(recomputedUnlocked);
+          saveTeamScoreStateLocal(resolvedTid, {
+            score: resolvedProgress.score,
+            solved: resolvedProgress.solved,
+            unlocked: recomputedUnlocked,
+            hintsUsed: resolvedProgress.hintsUsed,
+          });
+        }
+      }
+
+      cleanupHintSystem();
+      clearPenalty();
+      playSound('powerUp');
+
+      const deepLink = pendingDeepLinkRef.current;
+      if (deepLink && (deepLink.linkId || deepLink.memeId || deepLink.rawSlug)) {
+        try {
+          const targetMemeCode = deepLink.memeId || deepLink.rawSlug;
+          if (deepLink.memeId && targetMemeCode) {
+            const deepMeme = await getCachedMemeById(effectiveEpoch, targetMemeCode);
+            if (deepMeme) {
+              pendingDeepLinkRef.current = null;
+              setActiveMeme(deepMeme);
+              setCurrentStep(2);
+              return;
+            }
+          }
+
+          const targetCode = deepLink.linkId || deepLink.rawSlug;
+          const deepPuzzle = targetCode
+            ? await getCachedPuzzleByLinkId(effectiveEpoch, targetCode)
+            : null;
+          pendingDeepLinkRef.current = null;
+
+          if (deepPuzzle) {
+            const solvedS = new Set<number>(resolvedProgress.solved.map(Number));
+            const unlockedS = new Set<number>([
+              ...resolvedProgress.unlocked.map(Number),
+              ...computeLocalUnlocked(activeSummaries, resolvedProgress.solved),
+            ]);
+            if (isPuzzleAllowed(deepPuzzle, solvedS, unlockedS, activeSummaries)) {
+              if (isStartingPuzzle(deepPuzzle)) {
+                setUrlLockedPuzzle(deepPuzzle);
+                setCurrentStep('startcode');
+              } else {
+                await preparePuzzleAttackAssets(deepPuzzle, formMissionLevel);
+                activatePuzzle(deepPuzzle, formMissionLevel, {
+                  tidOverride: resolvedTid,
+                  teamNameOverride: resolvedTeamName,
+                  languageOverride: formLanguage,
+                  sessionIdOverride: nextSessionId,
+                  epochOverride: effectiveEpoch,
+                  scoreOverride: resolvedProgress.score,
+                  solvedOverride: resolvedProgress.solved,
+                  unlockedOverride: resolvedProgress.unlocked,
+                  hintsUsedOverride: resolvedProgress.hintsUsed,
+                });
+                setCurrentStep(3);
+              }
+              return;
+            }
+            showToast(puzzleGateMessage(deepPuzzle, activeSummaries, null), 'error');
+            setCurrentStep(2);
+            return;
+          }
+
+          if (deepLink.rawSlug) {
+            const fallbackMeme = await getCachedMemeById(effectiveEpoch, deepLink.rawSlug);
+            if (fallbackMeme) {
+              setActiveMeme(fallbackMeme);
+              setCurrentStep(2);
+              return;
+            }
+          }
+        } catch {
+          pendingDeepLinkRef.current = null;
+        }
+      }
+
+      try {
+        localStorage.removeItem(STORAGE_KEYS.signedOutResume);
+      } catch {
+        // ignore storage errors
+      }
+
+      // Explicit sign-in / re-registration always follows:
+      // Loader -> Registration (Step 1) -> QR Scanner (Step 2) -> Terminal (Step 3) -> Success (Step 4).
+      // Active-screen persistence (e.g. returning to Step 3 Terminal) runs on boot reload when NOT signed out.
+      setCurrentPuzzle(null);
+      setNextPuzzles([]);
+      setUrlLockedPuzzle(null);
+      setLastSolveExit(false);
+      setLastSolveRepeatPenaltyPoints(0);
+      saveGameStateLocal({
+        currentStep: 2,
+        currentTeam: resolvedTeamName,
+        currentTeamTid: resolvedTid,
+        currentMissionLevel: formMissionLevel,
+        currentLanguage: formLanguage,
+        sessionId: nextSessionId,
+        tabSwitchCount: resolvedProgress.tabSwitches,
+        currentPuzzleId: null,
+        lastSolveExit: false,
+        lastSolveRepeatPenaltyPoints: 0,
+        revealKey: 0,
+        penaltyVisible: false,
+        penaltyRemainingMs: 0,
+        penaltyTotalSeconds: 15,
+        penaltyRingIteration: 0,
+        penaltyResetCount: 0,
+      });
+      lastRemoteSaveSigRef.current = [
+        resolvedTid,
+        effectiveEpoch,
+        2,
+        0,
+        formMissionLevel,
+        formLanguage,
+        resolvedProgress.score,
+        resolvedProgress.solved.length,
+        resolvedProgress.unlocked.length,
+        resolvedProgress.hintsUsed.length,
+        resolvedProgress.tabSwitches,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        '0',
+      ].join('|');
+      void saveTeamGameplayStateToDb({
+        tid: resolvedTid,
+        teamName: resolvedTeamName,
+        mission: formMissionLevel,
+        language: formLanguage,
+        sessionId: nextSessionId,
+        epoch: effectiveEpoch,
+        currentStep: 2,
+        currentPuzzleId: null,
+        starterRootId: starterRootIdRef.current,
+        starterKeyDigest: starterKeyDigestRef.current,
+        score: resolvedProgress.score,
+        solved: resolvedProgress.solved,
+        unlocked: resolvedProgress.unlocked,
+        hintsUsed: resolvedProgress.hintsUsed,
+        tabSwitches: resolvedProgress.tabSwitches,
+        gameplayState: {
+          notebook: getPuzzleNotebook(resolvedTid),
+          penalty: null,
+          lastSolveExit: false,
+          lastSolveRepeatPenaltyPoints: 0,
+          revealKey: 0,
+          updatedAtClient: Date.now(),
+        },
+        immediate: true,
+      }).catch(() => {});
+      setCurrentStep(2);
+    } catch (err) {
+      resetSyncBar();
+      const msg = err instanceof Error ? err.message : 'Authentication failed.';
+      setRegFeedback({ message: msg, type: 'error' });
+      playSound('error');
+    } finally {
+      setIsRegSubmitting(false);
+    }
+  };
+
+  const handleStep1Submit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void performRegistrationLogin();
+  };
+
+  // Step 2: QR Scan / Manual Entry Handler (Cache-first IndexedDB + Single Bulk Retrieval on Miss/Expiry)
+  const handleScanResult = useCallback(
+    (rawCode: string) => {
+      if (scanPendingRef.current) return;
+      const code = extractUniversalScanCode(rawCode);
+      if (!code) {
+        showToast('❌ Invalid Signal - Access Denied', 'error');
+        playSound('error');
+        return;
+      }
+
+      scanPendingRef.current = true;
+      void (async () => {
+        try {
+          const catalog = await retrieveAndCacheStarterPackOnLogin({
+            tid: currentTeamTid || 'GUEST',
+            sessionId,
+            epoch,
+          });
+
+          if (catalog.epoch > epoch) {
+            wipeAllLocalGameStorage(catalog.epoch);
+            setEpoch(catalog.epoch);
+            setScore(0);
+            setSolvedIds([]);
+            setUnlockedIds(computeLocalUnlocked(catalog.summaries, []));
+            setHintsUsedIds([]);
+            setTabSwitchCount(0);
+            setCurrentPuzzle(null);
+            setNextPuzzles([]);
+            setUrlLockedPuzzle(null);
+          }
+          let activeSummaries = catalog.summaries;
+          setPuzzleSummaries(activeSummaries);
+          catalogVersionRef.current = catalog.catalogVersion;
+          if (catalog.source !== 'indexeddb') {
+            preloadGameAssets(activeSummaries, config);
+          }
+
+          // 1. Check meme library directly from IndexedDB
+          const matchedMeme = await getCachedMemeById(catalog.epoch, code);
+          if (matchedMeme) {
+            playSound('success');
+            setActiveMeme(matchedMeme);
+            return;
+          }
+
+          // 2. Check puzzle catalog directly from IndexedDB (by_epoch_linkid index)
+          let matchedPuzzle = await getCachedPuzzleByLinkId(catalog.epoch, code);
+
+          // 2b. If player scanned next QR before background track preload finished, await in-flight/missing pools cleanly
+          if (!matchedPuzzle) {
+            await awaitPendingLinkedPoolsForEpoch(catalog.epoch);
+            matchedPuzzle = await getCachedPuzzleByLinkId(catalog.epoch, code);
+            if (!matchedPuzzle) {
+              const refreshed = await hydrateMissingTrackPoolsForScan({
+                epoch: catalog.epoch,
+                tid: currentTeamTid || 'GUEST',
+                sessionId,
+                catalogVersion: catalog.catalogVersion,
+                solvedIds,
+                unlockedIds,
+              });
+              if (refreshed.length > 0) {
+                activeSummaries = refreshed;
+                setPuzzleSummaries(refreshed);
+              }
+              matchedPuzzle = await getCachedPuzzleByLinkId(catalog.epoch, code);
+            }
+          }
+
+          if (!matchedPuzzle) {
+            showToast('Wrong QR, Don\'t jump', 'error');
+            playSound('error');
+            return;
+          }
+
+          // 3. Enforce unlock graph progression using lightweight summaries
+          const effectiveUnlocked = new Set<number>([
+            ...Array.from(unlockedSet),
+            ...computeLocalUnlocked(activeSummaries, solvedIds),
+            ...solvedIds.map(Number).filter((n) => n > 0 && !Number.isNaN(n)),
+          ]);
+          if (effectiveUnlocked.size > unlockedSet.size) {
+            const syncedUnlocked = Array.from(effectiveUnlocked).sort((a, b) => a - b);
+            setUnlockedIds(syncedUnlocked);
+            if (teamKey) {
+              saveTeamScoreStateLocal(teamKey, {
+                score,
+                solved: solvedIds,
+                unlocked: syncedUnlocked,
+                hintsUsed: hintsUsedIds,
+              });
+            }
+          }
+          if (!isPuzzleAllowed(matchedPuzzle, solvedSet, effectiveUnlocked, activeSummaries)) {
+            if (teamKey) notepadBumpLocal(teamKey, 'scan', matchedPuzzle);
+            const gateMsg = puzzleGateMessage(matchedPuzzle, activeSummaries, currentPuzzle);
+            showToast(gateMsg, 'error');
+            playSound('error');
+            void recordPuzzleEventToDb({
+              tid: currentTeamTid,
+              teamName: currentTeam,
+              mission: currentMissionLevel,
+              language: currentLanguage,
+              sessionId,
+              action: 'QR_BLOCKED',
+              status: 'BLOCKED',
+              puzzleId: matchedPuzzle.id,
+              linkid: matchedPuzzle.linkid,
+              level: matchedPuzzle.level,
+              totalScore: score,
+              unlocked: Array.from(effectiveUnlocked).sort((a, b) => a - b),
+              epoch: catalog.epoch,
+            });
+            return;
+          }
+
+          if (teamKey) notepadBumpLocal(teamKey, 'scan', matchedPuzzle);
+
+          if (isStartingPuzzle(matchedPuzzle)) {
+            setUrlLockedPuzzle(matchedPuzzle);
+            setUnlockCode('');
+            setUnlockFeedback(null);
+            playSound('success');
+            setCurrentStep('startcode');
+          } else {
+            // Ensure un-gated root puzzles also preload any missing downstream chain quietly
+            const knownIds = new Set(activeSummaries.map((s) => Number(s.id)));
+            const hasMissingChild = (matchedPuzzle.nextPuzzleId || []).some(
+              (childId) => !knownIds.has(Number(childId))
+            );
+            if (hasMissingChild) {
+              void preloadLinkedPuzzlePool({
+                rootPuzzleId: matchedPuzzle.id,
+                startCodeDigest: matchedPuzzle.startCodeDigest,
+                tid: currentTeamTid || 'GUEST',
+                sessionId,
+                epoch: catalog.epoch,
+                catalogVersion: catalog.catalogVersion,
+              })
+                .then((poolRes) => {
+                  if (poolRes && poolRes.summaries.length > 0) {
+                    setPuzzleSummaries(poolRes.summaries);
+                    catalogVersionRef.current = poolRes.catalogVersion;
+                  }
+                })
+                .catch(() => {});
+            }
+            await preparePuzzleAttackAssets(matchedPuzzle);
+            activatePuzzle(matchedPuzzle);
+            playSound('success');
+            setCurrentStep(3);
+          }
+        } catch (err) {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Unable to retrieve puzzles while offline without cache.';
+          showToast(msg, 'error');
+          playSound('error');
+        } finally {
+          scanPendingRef.current = false;
+        }
+      })();
+    },
+    [
+      currentTeamTid,
+      sessionId,
+      epoch,
+      config,
+      unlockedSet,
+      unlockedIds,
+      solvedSet,
+      solvedIds,
+      hintsUsedIds,
+      teamKey,
+      currentPuzzle,
+      showToast,
+      currentTeam,
+      currentMissionLevel,
+      currentLanguage,
+      score,
+      activatePuzzle,
+      preparePuzzleAttackAssets,
+    ]
+  );
+
+  // Startcode verification (100% local via SHA-256 digest in IndexedDB, 0 DB calls on failure)
+  // On match: preloads attack chunk + Pokémon sprite, opens Puzzle 1 immediately & preloads linked pool in background
+  const handleUnlockSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (unlockPendingRef.current) return;
+    const code = standardizeString(unlockCode);
+    if (!code) {
+      setUnlockFeedback({ message: 'Enter start key', type: 'error' });
+      return;
+    }
+
+    const requestedPuzzle =
+      urlLockedPuzzle && isStartingPuzzle(urlLockedPuzzle) ? urlLockedPuzzle : null;
+
+    if (requestedPuzzle && verifyPuzzleStartCode(requestedPuzzle, code)) {
+      unlockPendingRef.current = true;
+      setUnlockFeedback(null);
+
+      void (async () => {
+        try {
+          await preparePuzzleAttackAssets(requestedPuzzle);
+        } finally {
+          unlockPendingRef.current = false;
+        }
+        activatePuzzle(requestedPuzzle);
+        setCurrentStep(3);
+        playSound('success');
+
+        starterRootIdRef.current = requestedPuzzle.id;
+        if (requestedPuzzle.startCodeDigest) {
+          starterKeyDigestRef.current = requestedPuzzle.startCodeDigest;
+        }
+        if (currentTeamTid) {
+          const cleanTid = currentTeamTid.trim().toUpperCase();
+          const nextUnlockedStart = Array.from(new Set([...unlockedIds, requestedPuzzle.id])).sort(
+            (a, b) => a - b
+          );
+          lastRemoteSaveSigRef.current = [
+            cleanTid,
+            epoch,
+            3,
+            requestedPuzzle.id,
+            currentMissionLevel,
+            currentLanguage,
+            scoreRef.current,
+            solvedIds.length,
+            nextUnlockedStart.length,
+            hintsUsedIds.length,
+            tabSwitchCount,
+            0,
+            0,
+            revealKey,
+            0,
+            0,
+            0,
+            '0',
+          ].join('|');
+          void saveTeamGameplayStateToDb({
+            tid: cleanTid,
+            teamName: currentTeam,
+            mission: currentMissionLevel,
+            language: currentLanguage,
+            sessionId,
+            epoch,
+            currentStep: 3,
+            currentPuzzleId: requestedPuzzle.id,
+            starterRootId: requestedPuzzle.id,
+            starterKeyDigest: requestedPuzzle.startCodeDigest || '',
+            score: scoreRef.current,
+            solved: solvedIds,
+            unlocked: nextUnlockedStart,
+            hintsUsed: hintsUsedIds,
+            tabSwitches: tabSwitchCount,
+            gameplayState: {
+              notebook: getPuzzleNotebook(cleanTid),
+              updatedAtClient: Date.now(),
+            },
+            immediate: true,
+          }).catch(() => {});
+        }
+
+        void preloadLinkedPuzzlePool({
+          rootPuzzleId: requestedPuzzle.id,
+          startCode: code,
+          startCodeDigest: requestedPuzzle.startCodeDigest,
+          tid: currentTeamTid || 'GUEST',
+          sessionId,
+          epoch,
+          catalogVersion: catalogVersionRef.current,
+        })
+          .then((poolRes) => {
+            if (poolRes && poolRes.summaries.length > 0) {
+              setPuzzleSummaries(poolRes.summaries);
+              catalogVersionRef.current = poolRes.catalogVersion;
+              preloadGameAssets(poolRes.summaries, config);
+            }
+          })
+          .catch(() => {});
+      })();
+      return;
+    }
+
+    setUnlockFeedback({ message: 'Incorrect key', type: 'error' });
+    if (unlockShakeTimerRef.current !== null) window.clearTimeout(unlockShakeTimerRef.current);
+    setUnlockShake(true);
+    unlockShakeTimerRef.current = window.setTimeout(() => {
+      unlockShakeTimerRef.current = null;
+      setUnlockShake(false);
+    }, 500);
+    playSound('error');
+  };
+
+  // Step 3: Local Answer Verification (0 DB calls on wrong attempts) -> Capture exact timestamp on match & send full solve payload
+  const handleSubmitAnswer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (currentStep !== 3 || answerLockedRef.current || penaltyVisibleRef.current) return;
+
+    const raw = answerValue.trim();
+    if (!raw) {
+      showToast('INPUT REQUIRED', 'error');
+      return;
+    }
+    if (!currentPuzzle) {
+      showToast('NO PUZZLE LOADED', 'error');
+      return;
+    }
+
+    const isExit = isExitAnswerInput(raw);
+    if (isExit && !isExitAllowedForPuzzle(currentPuzzle)) {
+      showToast('EXITT IS NOT AVAILABLE FOR MINI OR END CELEBRATION PUZZLES', 'error');
+      setAnswerValue('');
+      return;
+    }
+
+    if (!isExit && !verifyPuzzleAnswer(currentPuzzle, raw)) {
+      const fxElement = resolveMissionElement(
+        currentMissionLevel,
+        currentPuzzle?.pokemonId,
+        currentPuzzle?.level,
+        currentPuzzle?.attackId
+      );
+      playElementalErrorSound(fxElement);
+      showToast('DECRYPTION FAILED', 'error');
+      setWrongFxBurstKey((k) => k + 1);
+      if (glassImpactDelayRef.current !== null) window.clearTimeout(glassImpactDelayRef.current);
+      if (glassImpactTimerRef.current !== null) window.clearTimeout(glassImpactTimerRef.current);
+      if (stoneTombWobbleDelayRef.current !== null) window.clearTimeout(stoneTombWobbleDelayRef.current);
+      if (stoneTombWobbleTimerRef.current !== null) window.clearTimeout(stoneTombWobbleTimerRef.current);
+      if (fxElement === 'STONE_TOMB' || fxElement === 'DRACO_METEOR') {
+        setGlassImpact(false);
+        setStoneTombWobble(false);
+        const delayMs = fxElement === 'DRACO_METEOR' ? 640 : 330;
+        const durMs = fxElement === 'DRACO_METEOR' ? 410 : 660;
+        stoneTombWobbleDelayRef.current = window.setTimeout(() => {
+          stoneTombWobbleDelayRef.current = null;
+          setStoneTombWobble(true);
+          stoneTombWobbleTimerRef.current = window.setTimeout(() => {
+            stoneTombWobbleTimerRef.current = null;
+            setStoneTombWobble(false);
+          }, durMs);
+        }, delayMs);
+      } else {
+        setStoneTombWobble(false);
+        const impactDelayMs =
+          fxElement === 'ONE_M_VOLT'
+            ? 840
+            : fxElement === 'WATER_PULSE'
+              ? 620
+              : fxElement === 'GMAX_WILDFIRE'
+                ? 530
+                : fxElement === 'DAZZLING_GLEAM'
+                  ? 500
+                  : fxElement === 'SOLAR_BEAM' || fxElement === 'SHADOW_BALL'
+                    ? 445
+                    : fxElement === 'PIKACHU'
+                      ? 305
+                      : fxElement === 'FLAMETHROWER'
+                        ? 230
+                        : fxElement === 'FAIRY' || fxElement === 'AURORA_BEAM'
+                          ? 165
+                          : fxElement === 'WATER_GUN' || fxElement === 'ICE_SHARD'
+                            ? 140
+                            : fxElement === 'ROCK' || fxElement === 'LIGHTNING' || fxElement === 'GROUND'
+                              ? 90
+                              : 105;
+        glassImpactDelayRef.current = window.setTimeout(() => {
+          glassImpactDelayRef.current = null;
+          setGlassImpact(true);
+          glassImpactTimerRef.current = window.setTimeout(() => {
+            glassImpactTimerRef.current = null;
+            setGlassImpact(false);
+          }, 240);
+        }, impactDelayMs);
+      }
+      if (glitchTimerRef.current !== null) window.clearTimeout(glitchTimerRef.current);
+      setScreenGlitch(true);
+      glitchTimerRef.current = window.setTimeout(() => {
+        glitchTimerRef.current = null;
+        setScreenGlitch(false);
+      }, 400);
+      setAnswerValue('');
+      if (answerShakeTimerRef.current !== null) window.clearTimeout(answerShakeTimerRef.current);
+      setAnswerShake(true);
+      answerShakeTimerRef.current = window.setTimeout(() => {
+        answerShakeTimerRef.current = null;
+        setAnswerShake(false);
+      }, 500);
+      if (teamKey) {
+        notepadBumpLocal(teamKey, 'wrong', currentPuzzle);
+      }
+      return;
+    }
+
+    const solvedAt = Date.now();
+    answerLockedRef.current = true;
+    const pid = Number(currentPuzzle.id);
+    const repeat = solvedSet.has(pid);
+    const isEnd = isEndRevealPuzzle(currentPuzzle);
+    const basePoints = Math.max(0, Number(currentPuzzle.points || 0));
+    const nbEntry = teamKey ? getPuzzleNotebook(teamKey)[String(pid)] || null : null;
+    const wrongAttempts = Math.max(0, Math.floor(nbEntry?.wrongAttempts ?? 0));
+    const wrongPenalty = Math.round(wrongAttempts * (basePoints / 20) * 100) / 100;
+    const repeatPenalty = Math.round(basePoints * 100) / 100;
+    const exitPenalty = Math.round(basePoints * 3 * 100) / 100;
+    const alreadyDeductedOnEntry =
+      repeat && repeatEntryDeductedRef.current?.puzzleId === pid
+        ? repeatEntryDeductedRef.current.amount
+        : 0;
+    repeatEntryDeductedRef.current = null;
+
+    // Strict precedence (only ONE penalty applies — no stacking):
+    // 1. Exit Bypass (-3x) overrides Repeat Solve & Wrong Answer
+    // 2. Repeat Solve (-1x, deducted on puzzle entry) overrides Wrong Answer
+    // 3. Wrong Answer (-5% per wrong attempt) applies only on first-time normal solve
+    const pointsDelta = isExit
+      ? -exitPenalty
+      : repeat
+        ? -repeatPenalty
+        : Math.round((basePoints - wrongPenalty) * 100) / 100;
+    const scoreAdjustment = isExit
+      ? Math.round((-exitPenalty + alreadyDeductedOnEntry) * 100) / 100
+      : repeat
+        ? Math.round((-repeatPenalty + alreadyDeductedOnEntry) * 100) / 100
+        : pointsDelta;
+    const newScore = Math.round((score + scoreAdjustment) * 100) / 100;
+    const nextSolved = repeat ? solvedIds.slice() : [...solvedIds, pid];
+    const nextUnlocked = Array.from(
+      new Set([
+        ...unlockedIds,
+        ...computeLocalUnlocked(puzzleSummaries, nextSolved),
+        pid,
+        ...(currentPuzzle.nextPuzzleId || [])
+          .map(Number)
+          .filter((n) => n > 0 && !Number.isNaN(n)),
+      ])
+    ).sort((a, b) => a - b);
+    const effectiveStartMs =
+      puzzleStartMs > 0
+        ? puzzleStartMs
+        : nbEntry?.startedAt && nbEntry.startedAt > 0
+          ? nbEntry.startedAt
+          : solvedAt;
+    const solveSeconds = Math.max(0, Math.floor((solvedAt - effectiveStartMs) / 1000));
+
+    setScore(newScore);
+    setSolvedIds(nextSolved);
+    setUnlockedIds(nextUnlocked);
+    setLastSolveExit(isExit);
+    setLastSolveRepeatPenaltyPoints(repeat && !isExit ? repeatPenalty : 0);
+
+    if (teamKey) {
+      deletePuzzleNotebookEntry(teamKey, pid);
+    }
+
+    if (isExit) {
+      playSound('penalty', 0.3);
+      showToast(`PUZZLE EXITED: ${pointsDelta} pts`, 'error');
+    } else {
+      playSound('victory');
+      if (!repeat) {
+        showToast(
+          wrongPenalty > 0
+            ? `SIGNAL DECRYPTED! +${pointsDelta} pts (-${wrongPenalty} wrong)`
+            : `SIGNAL DECRYPTED! +${pointsDelta} pts`,
+          'success'
+        );
+      }
+    }
+
+    if (!isEnd) {
+      if (screenGlowTimerRef.current !== null) {
+        window.clearTimeout(screenGlowTimerRef.current);
+      }
+      setScreenGlow(true);
+      screenGlowTimerRef.current = window.setTimeout(() => {
+        screenGlowTimerRef.current = null;
+        setScreenGlow(false);
+      }, 2000);
+    }
+
+    try {
+      await recordPuzzleSolveToDb({
+        tid: currentTeamTid,
+        teamName: currentTeam,
+        mission: currentMissionLevel,
+        language: currentLanguage,
+        sessionId,
+        puzzle: currentPuzzle,
+        submittedAnswer: raw,
+        repeat,
+        isExit,
+        pointsDelta,
+        newScore,
+        solved: nextSolved,
+        unlocked: nextUnlocked,
+        hintsUsed: hintsUsedIds,
+        tabSwitchesTotal: tabSwitchCount,
+        notebook: nbEntry,
+        epoch,
+        solvedAt,
+        solveSeconds,
+      });
+    } catch (error) {
+      console.error('[Progress] Failed to save puzzle solve locally:', error);
+      showToast(
+        'Puzzle solved, but the save could not be queued. Keep this device open and check cloud sync.',
+        'error'
+      );
+    }
+
+    const nextRevealKey = revealKey + 1;
+    setRevealKey(nextRevealKey);
+    setCurrentStep(4);
+    playSound('hologram');
+
+    if (currentTeamTid) {
+      const cleanTid = currentTeamTid.trim().toUpperCase();
+      const repeatPenVal = repeat && !isExit ? repeatPenalty : 0;
+      lastRemoteSaveSigRef.current = [
+        cleanTid,
+        epoch,
+        4,
+        pid,
+        currentMissionLevel,
+        currentLanguage,
+        newScore,
+        nextSolved.length,
+        nextUnlocked.length,
+        hintsUsedIds.length,
+        tabSwitchCount,
+        isExit ? 1 : 0,
+        repeatPenVal,
+        nextRevealKey,
+        0,
+        0,
+        0,
+        '0',
+      ].join('|');
+      void saveTeamGameplayStateToDb({
+        tid: cleanTid,
+        teamName: currentTeam,
+        mission: currentMissionLevel,
+        language: currentLanguage,
+        sessionId,
+        epoch,
+        currentStep: 4,
+        currentPuzzleId: pid,
+        starterRootId: starterRootIdRef.current,
+        starterKeyDigest: starterKeyDigestRef.current,
+        score: newScore,
+        solved: nextSolved,
+        unlocked: nextUnlocked,
+        hintsUsed: hintsUsedIds,
+        tabSwitches: tabSwitchCount,
+        gameplayState: {
+          notebook: getPuzzleNotebook(cleanTid),
+          penalty: null,
+          lastSolveExit: isExit,
+          lastSolveRepeatPenaltyPoints: repeatPenVal,
+          revealKey: nextRevealKey,
+          updatedAtClient: Date.now(),
+        },
+        immediate: true,
+      }).catch(() => {});
+    }
+  };
+
+  // Hint Request Handlers
+  const handleRequestHint = () => {
+    if (!currentPuzzle) return;
+    const pid = Number(currentPuzzle.id);
+    const alreadyPaid =
+      hintsUsedSet.has(pid) || (teamKey ? getHintUsedLocal(teamKey, pid) : false);
+    if (alreadyPaid) {
+      setHintDisplayOpen(true);
+      return;
+    }
+    if (!puzzleHasHint(currentPuzzle)) {
+      showToast('No hint available for this puzzle.', 'info');
+      return;
+    }
+    setHintRequestOpen(true);
+    if (hintRequestTimeoutRef.current !== null) {
+      window.clearTimeout(hintRequestTimeoutRef.current);
+    }
+    hintRequestTimeoutRef.current = window.setTimeout(() => {
+      setHintRequestOpen(false);
+      showToast('Hint request timed out', 'error');
+    }, HINT_SETTINGS.hintRequestTimeout * 1000);
+  };
+
+  const handleConfirmHintRequest = () => {
+    if (hintRequestTimeoutRef.current !== null) {
+      window.clearTimeout(hintRequestTimeoutRef.current);
+      hintRequestTimeoutRef.current = null;
+    }
+    setHintRequestOpen(false);
+    startBrockCountdown(false);
+  };
+
+  const handleCancelHintRequest = () => {
+    if (hintRequestTimeoutRef.current !== null) {
+      window.clearTimeout(hintRequestTimeoutRef.current);
+      hintRequestTimeoutRef.current = null;
+    }
+    cleanupHintSystem();
+    playSound('error');
+  };
+
+  // Step 4 -> Scan Next Signal (uses cached IndexedDB dataset)
+  const handleContinueToQRScan = () => {
+    stopAllCelebrationAudio();
+    if (screenGlowTimerRef.current !== null) {
+      window.clearTimeout(screenGlowTimerRef.current);
+      screenGlowTimerRef.current = null;
+    }
+    setScreenGlow(false);
+    setUnlockCode('');
+    setUrlLockedPuzzle(null);
+    setCurrentPuzzle(null);
+    setNextPuzzles([]);
+    setLastSolveExit(false);
+    setLastSolveRepeatPenaltyPoints(0);
+    setCurrentStep(2);
+  };
+
+  const finishSignOut = (withLocalSaveWarning: boolean) => {
+    signOutAttemptRef.current += 1;
+    scanPendingRef.current = false;
+    lastRemoteSaveSigRef.current = '';
+    if (screenGlowTimerRef.current !== null) {
+      window.clearTimeout(screenGlowTimerRef.current);
+      screenGlowTimerRef.current = null;
+    }
+    setScreenGlow(false);
+    setSignOutVisible(false);
+    setSignOutSyncing(false);
+    setSignOutSyncError('');
+    setSignOutLocalSaveFailed(false);
+    playSound('click');
+    if ('vibrate' in navigator) navigator.vibrate(40);
+    void flushPendingGameplayState(currentTeamTid);
+    void flushPendingSubmissions(true);
+    starterRootIdRef.current = 0;
+    starterKeyDigestRef.current = '';
+
+    stopAllCelebrationAudio();
+    loginSyncTokenRef.current += 1;
+    resetSyncBar();
+    cleanupHintSystem();
+    clearPenalty();
+    answerLockedRef.current = false;
+    repeatEntryDeductedRef.current = null;
+
+    try {
+      localStorage.setItem(STORAGE_KEYS.signedOutLock, '1');
+      localStorage.removeItem(STORAGE_KEYS.signedOutResume);
+    } catch {
+      // ignore storage errors
+    }
+
+    setCurrentTeam('');
+    setCurrentTeamTid('');
+    setCurrentMissionLevel('');
+    setFormSecurityKey('');
+    setRegFeedback(null);
+    setIsRegSubmitting(false);
+    setSessionId(generateSessionId());
+    setCurrentPuzzle(null);
+    setNextPuzzles([]);
+    setUrlLockedPuzzle(null);
+    setLastSolveExit(false);
+    setLastSolveRepeatPenaltyPoints(0);
+    setActiveMeme(null);
+    setTabSwitchCount(0);
+    setScore(0);
+    setSolvedIds([]);
+    setUnlockedIds([]);
+    setHintsUsedIds([]);
+    clearGameStateLocal();
+
+    showToast(
+      withLocalSaveWarning
+        ? syncSummary.storageBackend === 'indexeddb'
+          ? 'Signed out. Progress is saved on this device and will sync when possible.'
+          : 'Signed out. Unsynced progress could not be saved on this device.'
+        : 'Trainer signed out.',
+      withLocalSaveWarning ? 'info' : 'success'
+    );
+    setCurrentStep(1);
+  };
+
+  const handleConfirmSignOut = async () => {
+    if (signOutSyncing) return;
+
+    const attemptId = ++signOutAttemptRef.current;
+    setSignOutSyncing(true);
+    setSignOutSyncError('');
+    setSignOutLocalSaveFailed(false);
+
+    const getUnsentDataMessage = (status: SyncStatusSummary): string => {
+      if (status.storageBackend === 'memory-fallback') {
+        return 'IndexedDB is unavailable. Unsynced progress is only in memory and may be lost if this page closes; retry sync or stay signed in.';
+      }
+      if (!status.online || !hasRemoteBackend()) {
+        return 'Cloud sync is unavailable. Your progress is saved on this device; sign out anyway or stay until you are online.';
+      }
+      if (status.failedCount > 0 || status.registrationStatus === 'failed') {
+        return 'Some progress could not be synced. It is still saved on this device; retry or sign out anyway.';
+      }
+      return 'Cloud sync is taking longer than expected. Your progress is saved on this device; retry or sign out anyway.';
+    };
+
+    let activePuzzleSaveFailed = false;
+    try {
+      if (teamKey && currentPuzzle && !solvedSet.has(Number(currentPuzzle.id))) {
+        activePuzzleSaveFailed = true;
+        const nb = getPuzzleNotebook(teamKey)[String(currentPuzzle.id)];
+        if (nb && nb.dirty) {
+          await recordPuzzleEventToDb({
+            tid: currentTeamTid,
+            teamName: currentTeam,
+            mission: currentMissionLevel,
+            language: currentLanguage,
+            sessionId,
+            action: 'PUZZLE_ABANDONED',
+            status: 'ABANDONED',
+            puzzleId: currentPuzzle.id,
+            linkid: currentPuzzle.linkid,
+            level: currentPuzzle.level,
+            wrongAttempts: nb.wrongAttempts,
+            tabSwitches: nb.tabSwitches,
+            hintUsed: nb.hintsUsed > 0,
+            scanCount: nb.scanCount,
+            totalScore: score,
+            unlocked: unlockedIds,
+            epoch,
+          });
+          deletePuzzleNotebookEntry(teamKey, currentPuzzle.id);
+        }
+        activePuzzleSaveFailed = false;
+      }
+
+      if (attemptId !== signOutAttemptRef.current) return;
+
+      const deadline = Date.now() + 30_000;
+      let attemptedSync = false;
+      while (true) {
+        const status = await refreshSyncStatus();
+        if (attemptId !== signOutAttemptRef.current) return;
+
+        const hasPendingRegistration =
+          status.registrationStatus === 'pending' || status.registrationStatus === 'syncing';
+        const hasFailedData = status.failedCount > 0 || status.registrationStatus === 'failed';
+        const hasUnsentData =
+          status.pendingCount > 0 ||
+          status.syncingCount > 0 ||
+          hasPendingRegistration ||
+          hasFailedData;
+
+        if (!status.online || !hasRemoteBackend()) {
+          if (hasUnsentData) {
+            setSignOutSyncError(getUnsentDataMessage(status));
+            return;
+          }
+          break;
+        }
+
+        if (hasFailedData && attemptedSync) {
+          setSignOutSyncError(getUnsentDataMessage(status));
+          return;
+        }
+
+        if (
+          status.pendingCount === 0 &&
+          status.syncingCount === 0 &&
+          !hasPendingRegistration &&
+          !hasFailedData
+        ) {
+          break;
+        }
+
+        if (Date.now() >= deadline) {
+          setSignOutSyncError(getUnsentDataMessage(status));
+          return;
+        }
+
+        await flushPendingSubmissions(true);
+        attemptedSync = true;
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+      }
+
+      if (attemptId === signOutAttemptRef.current) finishSignOut(false);
+    } catch (error) {
+      if (attemptId === signOutAttemptRef.current) {
+        const detail = error instanceof Error ? error.message : 'Unknown local save error';
+        setSignOutLocalSaveFailed(activePuzzleSaveFailed);
+        setSignOutSyncError(
+          activePuzzleSaveFailed
+            ? `Could not save your active puzzle before signing out: ${detail}`
+            : `Could not confirm cloud sync: ${detail}. ${
+                syncSummary.storageBackend === 'indexeddb'
+                  ? 'Your progress remains saved locally.'
+                  : 'Unsynced progress is only in memory and may be lost if this page closes.'
+              } Retry or sign out anyway.`
+        );
+      }
+    } finally {
+      if (attemptId === signOutAttemptRef.current) setSignOutSyncing(false);
+    }
+  };
+
+  const handleSignOutAnyway = () => {
+    if (!signOutLocalSaveFailed) finishSignOut(true);
+  };
+
+  const handleCancelSignOut = () => {
+    signOutAttemptRef.current += 1;
+    setSignOutVisible(false);
+    setSignOutSyncing(false);
+    setSignOutSyncError('');
+    setSignOutLocalSaveFailed(false);
+    showToast('Stay in battle, trainer!', 'info');
+  };
+
+  // Hardware Aux & Power Button Controls
+  const handleAuxClick = (btnId: 1 | 2) => {
+    if ('vibrate' in navigator) navigator.vibrate(20);
+
+    const el = btnId === 1 ? aux1Ref.current : aux2Ref.current;
+    if (el) {
+      el.style.background = 'white';
+      window.setTimeout(() => {
+        if (el) el.style.background = '';
+      }, 60);
+    }
+
+    if (btnId === 1) {
+      const muted = toggleMute();
+      if (!muted) playSound('ok', 0.25);
+      showToast(muted ? 'Audio Suspended' : 'Audio Active', muted ? 'error' : 'success');
+    } else {
+      const playing = toggleBgm();
+      playSound(playing ? 'ok' : 'cancel', 0.24);
+      showToast(playing ? 'BGM Active' : 'BGM Suspended', playing ? 'success' : 'info');
+    }
+  };
+
+  const toggleCrtPower = () => {
+    setIsCrtOn((prev) => {
+      const next = !prev;
+      playSound(next ? 'powerUp' : 'cancel', 0.28);
+      return next;
+    });
+  };
+
+  const handlePowerTap = () => {
+    if (isLoggedIn) {
+      if (!signOutVisible) {
+        setSignOutSyncing(false);
+        setSignOutSyncError('');
+        setSignOutLocalSaveFailed(false);
+        setSignOutVisible(true);
+        playSound('toggle', 0.25);
+      }
+    } else {
+      playSound('toggle', 0.25);
+      showToast('Trainer sign-in required', 'info');
+      setCurrentStep(1);
+    }
+  };
+
+  const clearPowerPress = () => {
+    if (powerTimerRef.current !== null) {
+      window.clearTimeout(powerTimerRef.current);
+      powerTimerRef.current = null;
+    }
+  };
+
+  // Re-check server epoch gently whenever logged in & returning to Step 2
+  useEffect(() => {
+    if (!isLoggedIn || currentStep !== 2) return;
+    fetchServerGameEpoch()
+      .then((serverEpoch) => {
+        if (serverEpoch > epoch) {
+          wipeAllLocalGameStorage(serverEpoch);
+          setEpoch(serverEpoch);
+          setScore(0);
+          setSolvedIds([]);
+          setUnlockedIds(computeLocalUnlocked(puzzleSummariesRef.current, []));
+          setHintsUsedIds([]);
+          setTabSwitchCount(0);
+          setCurrentPuzzle(null);
+          setNextPuzzles([]);
+          setUrlLockedPuzzle(null);
+          showToast('New game epoch started by admin!', 'info');
+          void retrieveAndCacheStarterPackOnLogin({
+            tid: currentTeamTid || 'GUEST',
+            sessionId,
+            epoch: serverEpoch,
+            forceRefresh: true,
+          })
+            .then((res) => {
+              if (res.summaries.length > 0) {
+                setPuzzleSummaries(res.summaries);
+                catalogVersionRef.current = res.catalogVersion;
+                setUnlockedIds(computeLocalUnlocked(res.summaries, []));
+              }
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }, [isLoggedIn, currentStep, epoch, currentTeamTid, sessionId, showToast]);
+
+  // Derived HUD strings
+  const hudLevel =
+    isLoggedIn && currentMissionLevel
+      ? (currentMissionLevel.split('_')[0] || 'L1').replace('L', '').padStart(2, '0')
+      : '00';
+  const hudType =
+    isLoggedIn && currentMissionLevel
+      ? currentMissionLevel.split('_')[1] || 'NORMAL'
+      : 'SYS';
+  const hudTeamLabel = currentTeam || teamKey;
+  const hudTeamName = isLoggedIn
+    ? hudTeamLabel.length > 20
+      ? `${hudTeamLabel.substring(0, 20)}...`
+      : hudTeamLabel
+    : 'NO TEAM';
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="pokedex-viewport bg-[#050810] font-mono overflow-x-hidden touch-manipulation">
+      <div className="pokedex-shell flex flex-col">
+        {/* Top Header Section */}
+        <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-1.5 sm:gap-3 mb-1.5 sm:mb-3 px-1 sm:px-2 pt-0.5 sm:pt-1 flex-shrink-0">
+          {/* Blue Camera Orb */}
+          <div className="justify-self-start w-[clamp(38px,9.5vmin,60px)] h-[clamp(38px,9.5vmin,60px)] rounded-full flex items-center justify-center relative flex-shrink-0">
+            <div className="absolute -inset-1 bg-blue-400/30 rounded-full blur-sm"></div>
+            <div className="absolute inset-0 rounded-full bg-gradient-to-br from-blue-400 via-blue-500 to-blue-600 border-2 sm:border-[3px] md:border-4 border-white shadow-[inset_0_-4px_8px_rgba(0,0,0,0.3),inset_0_4px_8px_rgba(255,255,255,0.2),0_4px_12px_rgba(0,0,0,0.4)] overflow-hidden">
+              <div className="absolute inset-0 rounded-full bg-gradient-to-br from-transparent via-blue-300/20 to-transparent"></div>
+              <div className="absolute top-[12%] left-[12%] w-[22%] h-[22%] bg-gradient-to-br from-white to-blue-100 rounded-full opacity-70"></div>
+              <div className="absolute top-[8%] right-[14%] w-[16%] h-[16%] bg-gradient-to-br from-white/60 to-transparent rounded-full blur-[1px]"></div>
+              <div className="absolute inset-[16%] border border-white/30 rounded-full"></div>
+              <div className="absolute inset-0 flex items-center justify-center">
+                <div className="w-[14%] h-[14%] bg-white/40 rounded-full blur-[1px]"></div>
+              </div>
+            </div>
+          </div>
+
+          {/* Center Brand Lockup */}
+          <div className="brand-lockup justify-self-center flex-shrink-0 text-center flex flex-col justify-center items-center">
+            <div className="brand-mark-row">
+              <img
+                src="/assets/img/pykachu.png"
+                alt="Pykachu"
+                className="brand-pykachu select-none pointer-events-none"
+              />
+              <img
+                src="/assets/img/go.png"
+                alt="Go"
+                className="brand-go select-none pointer-events-none"
+              />
+            </div>
+            <p className="brand-tagline text-[10px] sm:text-xs md:text-sm text-slate-200 font-medium text-center">
+              Decode Code. Capture Pikachu.
+            </p>
+          </div>
+
+          {/* Red/Yellow/Green Status LEDs: Red = Offline, Yellow = Syncing/Fetching, Green = Online */}
+          <div className="justify-self-end self-center pr-0.5 flex-shrink-0">
+            <OfflineIndicator
+              isLoggedIn={isLoggedIn}
+              syncSummary={syncSummary}
+              isFetching={syncBarPhase === 'syncing' || isRegSubmitting || signOutSyncing}
+            />
+          </div>
+        </div>
+
+        {/* Main CRT Display Area */}
+        <div
+          className={`crt-container flex-1 min-h-0${glassImpact ? ' is-glass-impact' : ''}${
+            stoneTombWobble ? ' is-stone-tomb-wobble' : ''
+          }`}
+        >
+          <div
+            ref={screenRef}
+            id="screen"
+            className={`crt-screen overflow-hidden relative${
+              currentStep === 0 || currentStep === 1 || currentStep === 2 ? ' is-white-glow' : ''
+            }${currentStep === 4 ? ' is-step4' : ''}${
+              screenGlow ? ' premium-glow' : ''
+            }${screenGlitch ? ' glitch-active' : ''}`}
+            style={
+              isCrtOn
+                ? { opacity: 1 }
+                : { filter: 'brightness(0) contrast(2)', opacity: 0.1 }
+            }
+          >
+            <ToastContainer toasts={toasts} />
+
+            <canvas
+              ref={celebrationCanvasRef}
+              id="celebrationCanvas"
+              className="absolute inset-0 w-full h-full pointer-events-none z-[100]"
+            ></canvas>
+
+            <LoaderSplash booted={booted} />
+
+            {/* Full-Width Minimal Internal Status HUD */}
+            <div className="internal-status-bar">
+              <div
+                id="statusLvl"
+                className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'} !p-0 !gap-1`}
+              >
+                <AppIcon name="analytics" className="text-xs sm:text-sm" />
+                <span id="teamLevelDisplay" className="status-val text-[10px] sm:text-[11px]">
+                  {hudLevel}
+                </span>
+              </div>
+
+              <div className="status-divider"></div>
+
+              <div
+                id="statusTeam"
+                className={`status-item min-w-0 ${isLoggedIn ? 'is-filled' : 'is-empty'} !p-0 !gap-1`}
+              >
+                <AppIcon name={isLoggedIn ? 'verified_user' : 'shield_person'} className="text-sm sm:text-base shrink-0" />
+                <span id="teamNameInput" className="team-val font-bold text-[10px] sm:text-[11px]">
+                  {hudTeamName}
+                </span>
+              </div>
+
+              <div className="status-divider"></div>
+
+              <div
+                id="statusType"
+                className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'} !p-0 !gap-1`}
+              >
+                <span id="teamTypeDisplay" className="status-val text-[10px] sm:text-[11px]">
+                  {hudType}
+                </span>
+                <AppIcon name="dynamic_form" className="text-xs sm:text-sm" />
+              </div>
+
+              {currentStep === 1 && (
+                <div className="hud-sync-track" aria-hidden="true">
+                  <div
+                    className={`hud-sync-bar${
+                      syncBarPhase === 'syncing'
+                        ? ' is-syncing'
+                        : syncBarPhase === 'completing'
+                          ? ' is-completing'
+                          : ''
+                    }`}
+                    style={{
+                      transform: `scaleX(${syncBarPhase === 'idle' ? 0 : syncBarProgress})`,
+                      opacity: syncBarPhase === 'idle' ? 0 : 1,
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className={`flow-stage${hasStepTransition ? ' has-transition' : ''}`}>
+              <ScreenTransitionCanvas burstKey={transitionBurstKey} step={currentStep} />
+              <Step0Rules
+                active={currentStep === 0}
+                exiting={exitingStep === 0}
+                onAccept={() => setCurrentStep(1)}
+              />
+
+              <Step1Login
+                active={currentStep === 1}
+                exiting={exitingStep === 1}
+                email={formEmail}
+                onEmailChange={setFormEmail}
+                securityKey={formSecurityKey}
+                onSecurityKeyChange={setFormSecurityKey}
+                language={formLanguage}
+                onLanguageChange={setFormLanguage}
+                missionLevel={formMissionLevel}
+                onMissionLevelChange={setFormMissionLevel}
+                config={config}
+                feedback={regFeedback}
+                shakeField={regShakeField}
+                isSubmitting={isRegSubmitting}
+                onSubmit={handleStep1Submit}
+              />
+
+              <Step2Scanner
+                active={currentStep === 2}
+                exiting={exitingStep === 2}
+                onScanResult={handleScanResult}
+                onShowToast={showToast}
+                onOpenCameraGuide={(reason) =>
+                  setCameraGuideState({ visible: true, reason })
+                }
+              />
+
+              <StartCodeStep
+                active={currentStep === 'startcode'}
+                exiting={exitingStep === 'startcode'}
+                lockedPuzzle={urlLockedPuzzle}
+                unlockCode={unlockCode}
+                onUnlockCodeChange={setUnlockCode}
+                feedback={unlockFeedback}
+                shakeInput={unlockShake}
+                onSubmit={handleUnlockSubmit}
+                onBack={() => setCurrentStep(2)}
+              />
+
+              <Step3Puzzle
+                active={currentStep === 3}
+                exiting={exitingStep === 3}
+                puzzle={currentPuzzle}
+                language={currentLanguage}
+                questionText={getPuzzleQuestion(currentPuzzle, currentLanguage)}
+                puzzleStartMs={puzzleStartMs}
+                answerValue={answerValue}
+                onAnswerChange={setAnswerValue}
+                onSubmitAnswer={handleSubmitAnswer}
+                shakeAnswer={answerShake}
+                answerInputRef={answerInputRef}
+                hasHint={puzzleHasHint(currentPuzzle)}
+                hintRequestOpen={hintRequestOpen}
+                hintPenaltyOpen={hintPenaltyOpen}
+                hintPenaltySeconds={hintPenaltySeconds}
+                hintPenaltyRingIteration={hintPenaltyRingIteration}
+                hintScreenActive={hintScreenActive}
+                hintFocusLost={hintFocusLost}
+                hintDisplayOpen={hintDisplayOpen}
+                hintText={
+                  currentPuzzle && typeof currentPuzzle.hint === 'string'
+                    ? currentPuzzle.hint
+                    : ''
+                }
+                onRequestHint={handleRequestHint}
+                onConfirmHintRequest={handleConfirmHintRequest}
+                onCancelHintRequest={handleCancelHintRequest}
+                onCloseHintPopup={() => setHintDisplayOpen(false)}
+              />
+
+              <Suspense fallback={null}>
+                {(currentStep === 4 || exitingStep === 4) && (
+                  <Step4Success
+                    active={currentStep === 4}
+                    exiting={exitingStep === 4}
+                    puzzle={currentPuzzle}
+                    nextPuzzles={nextPuzzles}
+                    missionLevel={currentMissionLevel}
+                    revealKey={revealKey}
+                    isLoggedIn={isLoggedIn}
+                    isExit={lastSolveExit}
+                    repeatPenaltyPoints={lastSolveRepeatPenaltyPoints}
+                    onShowToast={showToast}
+                    celebrationCanvasRef={celebrationCanvasRef}
+                    screenRef={screenRef}
+                    onContinueToQRScan={handleContinueToQRScan}
+                  />
+                )}
+              </Suspense>
+            </div>
+
+            <PenaltyOverlay
+              visible={penaltyVisible}
+              seconds={penaltySeconds}
+              totalSeconds={penaltyTotalSeconds}
+              ringIteration={penaltyRingIteration}
+              screenActive={penaltyScreenActive}
+              resetCount={penaltyResetCount}
+              onInteract={() => {
+                if (!document.hidden) {
+                  wasAwayRef.current = false;
+                  setPenaltyScreenActive(true);
+                  setHintScreenActive(true);
+                }
+              }}
+            />
+
+            <MemePlayerOverlay
+              meme={activeMeme}
+              onClose={() => setActiveMeme(null)}
+              onShowToast={showToast}
+            />
+
+            <SignOutOverlay
+              visible={signOutVisible}
+              teamName={currentTeam}
+              syncing={signOutSyncing}
+              syncError={signOutSyncError}
+              canSignOutAnyway={!signOutLocalSaveFailed}
+              onConfirm={handleConfirmSignOut}
+              onSignOutAnyway={handleSignOutAnyway}
+              onCancel={handleCancelSignOut}
+            />
+
+            <CameraGuideOverlay
+              visible={cameraGuideState.visible}
+              reason={cameraGuideState.reason}
+              onClose={() =>
+                setCameraGuideState((prev) => ({ ...prev, visible: false }))
+              }
+              onShowToast={showToast}
+            />
+          </div>
+          <WrongAnswerGlassFx
+            active={currentStep === 3}
+            burstKey={wrongFxBurstKey}
+            element={resolveMissionElement(
+              currentMissionLevel,
+              currentPuzzle?.pokemonId,
+              currentPuzzle?.level,
+              currentPuzzle?.attackId
+            )}
+            pokemonId={currentPuzzle?.pokemonId}
+          />
+        </div>
+
+        {/* Compact Auxiliary Interface */}
+        <div
+          className="flex justify-between items-center mt-1 sm:mt-1.5 px-1 sm:px-1.5 flex-shrink-0 gap-2"
+          style={{ paddingBottom: 'max(2px, env(safe-area-inset-bottom, 2px))' }}
+        >
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              id="aux-btn-1"
+              onClick={() => handleAuxClick(1)}
+              aria-label={`Audio toggle button (${getMuted() ? 'muted' : 'active'})`}
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center bg-transparent border-0 p-0 cursor-pointer focus:outline-none group"
+            >
+              <span
+                ref={aux1Ref}
+                className="pokedex-button-bar block w-10 h-3.5 sm:w-12 sm:h-4 bg-slate-800 rounded-full shadow-lg group-hover:bg-slate-700 transition-colors"
+              />
+            </button>
+            <button
+              type="button"
+              id="aux-btn-2"
+              onClick={() => handleAuxClick(2)}
+              aria-label="BGM toggle button"
+              className="min-w-[44px] min-h-[44px] flex items-center justify-center bg-transparent border-0 p-0 cursor-pointer focus:outline-none group"
+            >
+              <span
+                ref={aux2Ref}
+                className="pokedex-button-bar block w-10 h-3.5 sm:w-12 sm:h-4 bg-slate-800 rounded-full shadow-lg group-hover:bg-slate-700 transition-colors"
+              />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-center gap-1.5 min-w-0">
+            <PWAInstallButton />
+          </div>
+
+          <button
+            type="button"
+            id="power-button"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center bg-transparent border-0 p-0 group focus:outline-none cursor-pointer"
+            aria-label="Sign in/out status (hold for power)"
+            onPointerDown={(e) => {
+              if (e.pointerType === 'mouse' && e.button !== 0) return;
+              powerLongPressedRef.current = false;
+              clearPowerPress();
+              powerTimerRef.current = window.setTimeout(() => {
+                powerLongPressedRef.current = true;
+                toggleCrtPower();
+              }, 650);
+            }}
+            onPointerUp={() => {
+              clearPowerPress();
+              if (powerLongPressedRef.current) {
+                powerLongPressedRef.current = false;
+                return;
+              }
+              handlePowerTap();
+            }}
+            onPointerCancel={clearPowerPress}
+            onPointerLeave={clearPowerPress}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
+              handlePowerTap();
+            }}
+          >
+            <span className="pokedex-button-alt w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center">
+              <span className="w-5 h-5 sm:w-6 sm:h-6 rounded-full bg-slate-900 shadow-inner flex items-center justify-center group-active:scale-95 transition-transform">
+                <span
+                  id="power-led"
+                  className={`block w-2 h-2 sm:w-2.5 sm:h-2.5 rounded-full ${
+                    isLoggedIn ? 'session-on' : 'session-idle'
+                  } transition-all`}
+                />
+              </span>
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <PortraitLockOverlay />
+      </div>
+    </MotionConfig>
+  );
+};

@@ -1,0 +1,2532 @@
+-- ============================================================================
+-- Pykachu Go — Tier 3: Supabase PostgreSQL Schema, Constraints, Indexes,
+-- Security RPCs & RLS Policies
+-- Run this in Supabase Dashboard -> SQL Editor -> New Query
+-- Existing data in existing tables is preserved cleanly.
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. Game Metadata (Epoch & Catalog Version)
+CREATE TABLE IF NOT EXISTS public.game_meta (
+  id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  epoch INTEGER NOT NULL DEFAULT 1 CHECK (epoch >= 1),
+  catalog_version INTEGER NOT NULL DEFAULT 1 CHECK (catalog_version >= 1),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. Admins Credentials (Verified server-side via verify_admin_login RPC)
+CREATE TABLE IF NOT EXISTS public.admins (
+  email TEXT PRIMARY KEY,
+  password TEXT,
+  password_hash TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.admins
+  ADD COLUMN IF NOT EXISTS password_hash TEXT;
+
+CREATE OR REPLACE FUNCTION public.hash_admin_password(p_password TEXT)
+RETURNS TEXT
+LANGUAGE SQL
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+  SELECT crypt(TRIM(COALESCE(p_password, '')), gen_salt('bf', 10));
+$$;
+
+REVOKE ALL ON FUNCTION public.hash_admin_password(TEXT)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'admins'
+      AND column_name = 'password'
+  ) THEN
+    UPDATE public.admins
+    SET password_hash = public.hash_admin_password(password)
+    WHERE password_hash IS NULL AND password IS NOT NULL;
+    ALTER TABLE public.admins DROP COLUMN password;
+  END IF;
+END $$;
+
+ALTER TABLE public.admins
+  ALTER COLUMN password_hash SET NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_admins_email_normalized ON public.admins (LOWER(TRIM(email)));
+
+-- 3. Game Runtime Config (Legacy admin sync compatibility; player static config is local)
+CREATE TABLE IF NOT EXISTS public.game_config (
+  id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  config JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 4. Teams Roster (Email ID(s) -> Backend Team Name + TID + Security Key)
+CREATE TABLE IF NOT EXISTS public.teams (
+  tid TEXT PRIMARY KEY,
+  team TEXT NOT NULL,
+  email TEXT,
+  emails TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
+  security_key TEXT NOT NULL,
+  team_members TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.teams
+  ALTER COLUMN security_key DROP DEFAULT;
+
+CREATE INDEX IF NOT EXISTS idx_teams_tid_upper ON public.teams (UPPER(tid));
+CREATE INDEX IF NOT EXISTS idx_teams_email_lower ON public.teams (LOWER(email));
+CREATE INDEX IF NOT EXISTS idx_teams_emails_gin ON public.teams USING GIN (emails);
+
+-- Short-lived opaque team sessions. The bearer token is returned once and only
+-- its SHA-256 digest is stored; gameplay writes validate both the TID and session.
+CREATE TABLE IF NOT EXISTS public.team_sessions (
+  tid TEXT NOT NULL REFERENCES public.teams(tid) ON UPDATE CASCADE ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  token_digest TEXT NOT NULL,
+  issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '12 hours'),
+  PRIMARY KEY (tid, session_id)
+);
+
+-- 5. Puzzles Catalog
+CREATE TABLE IF NOT EXISTS public.puzzles (
+  id INTEGER PRIMARY KEY CHECK (id >= 1),
+  linkid TEXT NOT NULL UNIQUE,
+  badge_id INTEGER,
+  question_python TEXT NOT NULL DEFAULT '',
+  question_cpp TEXT NOT NULL DEFAULT '',
+  answer TEXT NOT NULL,
+  next_puzzle_id INTEGER[] NOT NULL DEFAULT '{}'::INTEGER[],
+  start_code TEXT,
+  requires_start_code BOOLEAN NOT NULL DEFAULT FALSE,
+  location_clue TEXT NOT NULL DEFAULT '',
+  level INTEGER NOT NULL DEFAULT 1 CHECK (level >= 1),
+  points INTEGER NOT NULL DEFAULT 10 CHECK (points >= 0),
+  hint TEXT,
+  has_hint BOOLEAN NOT NULL DEFAULT FALSE,
+  hint_penalty INTEGER NOT NULL DEFAULT 60 CHECK (hint_penalty >= 0),
+  tab_switch_penalty_seconds INTEGER NOT NULL DEFAULT 15 CHECK (tab_switch_penalty_seconds >= 0),
+  pokemon_id INTEGER NOT NULL DEFAULT 25,
+  pokemon_name TEXT NOT NULL DEFAULT 'Pikachu',
+  attack_id INTEGER CHECK (attack_id IS NULL OR (attack_id >= 1 AND attack_id <= 32)),
+  reveal_mode TEXT CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'end_celebration')),
+  answer_digest TEXT,
+  start_code_digest TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.puzzles
+  ADD COLUMN IF NOT EXISTS tab_switch_penalty_seconds INTEGER NOT NULL DEFAULT 15
+  CHECK (tab_switch_penalty_seconds >= 0);
+
+ALTER TABLE public.puzzles
+  ADD COLUMN IF NOT EXISTS answer_digest TEXT;
+
+ALTER TABLE public.puzzles
+  ADD COLUMN IF NOT EXISTS start_code_digest TEXT;
+
+ALTER TABLE public.puzzles
+  ADD COLUMN IF NOT EXISTS attack_id INTEGER CHECK (attack_id IS NULL OR (attack_id >= 1 AND attack_id <= 32));
+
+ALTER TABLE public.puzzles
+  ADD COLUMN IF NOT EXISTS reveal_mode TEXT CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'end_celebration'));
+
+-- Precompute normalized SHA-256 digests on write so 300 concurrent catalog reads do 0 live hashing
+CREATE OR REPLACE FUNCTION public._puzzles_compute_digests()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+BEGIN
+  NEW.answer_digest := CASE
+    WHEN COALESCE(TRIM(NEW.answer), '') <> ''
+    THEN encode(digest(UPPER(TRIM(NEW.answer)), 'sha256'), 'hex')
+    ELSE NULL
+  END;
+  NEW.start_code_digest := CASE
+    WHEN COALESCE(TRIM(NEW.start_code), '') <> ''
+    THEN encode(digest(UPPER(TRIM(NEW.start_code)), 'sha256'), 'hex')
+    ELSE NULL
+  END;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_puzzles_compute_digests ON public.puzzles;
+CREATE TRIGGER trg_puzzles_compute_digests
+  BEFORE INSERT OR UPDATE OF answer, start_code ON public.puzzles
+  FOR EACH ROW
+  EXECUTE FUNCTION public._puzzles_compute_digests();
+
+UPDATE public.puzzles
+SET
+  answer_digest = CASE
+    WHEN COALESCE(TRIM(answer), '') <> ''
+    THEN encode(digest(UPPER(TRIM(answer)), 'sha256'), 'hex')
+    ELSE NULL
+  END,
+  start_code_digest = CASE
+    WHEN COALESCE(TRIM(start_code), '') <> ''
+    THEN encode(digest(UPPER(TRIM(start_code)), 'sha256'), 'hex')
+    ELSE NULL
+  END
+WHERE answer_digest IS DISTINCT FROM (
+    CASE WHEN COALESCE(TRIM(answer), '') <> '' THEN encode(digest(UPPER(TRIM(answer)), 'sha256'), 'hex') ELSE NULL END
+  )
+  OR start_code_digest IS DISTINCT FROM (
+    CASE WHEN COALESCE(TRIM(start_code), '') <> '' THEN encode(digest(UPPER(TRIM(start_code)), 'sha256'), 'hex') ELSE NULL END
+  );
+
+CREATE INDEX IF NOT EXISTS idx_puzzles_level_id ON public.puzzles (level, id);
+CREATE INDEX IF NOT EXISTS idx_puzzles_linkid_upper ON public.puzzles (UPPER(linkid));
+CREATE INDEX IF NOT EXISTS idx_puzzles_next_puzzle_gin ON public.puzzles USING GIN (next_puzzle_id);
+
+-- 6. Memes Catalog
+CREATE TABLE IF NOT EXISTS public.memes (
+  memeid TEXT PRIMARY KEY,
+  ytlink TEXT NOT NULL,
+  starttime INTEGER NOT NULL DEFAULT 0 CHECK (starttime >= 0),
+  endtime INTEGER NOT NULL DEFAULT 0 CHECK (endtime >= 0),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 7. Persistent Team Registrations (Unique per Team + Epoch, Duplicate Prevention)
+CREATE TABLE IF NOT EXISTS public.team_registrations (
+  registration_id TEXT PRIMARY KEY,
+  tid TEXT NOT NULL REFERENCES public.teams(tid) ON UPDATE CASCADE ON DELETE CASCADE,
+  epoch INTEGER NOT NULL DEFAULT 1 CHECK (epoch >= 1),
+  team_name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  mission TEXT NOT NULL DEFAULT '',
+  language TEXT NOT NULL DEFAULT 'PYTHON',
+  session_id TEXT NOT NULL DEFAULT '',
+  sync_status TEXT NOT NULL DEFAULT 'synced' CHECK (sync_status IN ('synced')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CONSTRAINT uq_team_registrations_tid_epoch UNIQUE (tid, epoch)
+);
+
+CREATE INDEX IF NOT EXISTS idx_team_registrations_tid_epoch
+  ON public.team_registrations (tid, epoch);
+CREATE INDEX IF NOT EXISTS idx_team_registrations_email_lower
+  ON public.team_registrations (LOWER(email));
+
+-- 8. Live Team Progress State
+CREATE TABLE IF NOT EXISTS public.team_progress (
+  tid TEXT PRIMARY KEY,
+  team_name TEXT NOT NULL,
+  email TEXT,
+  mission TEXT NOT NULL DEFAULT '',
+  language TEXT NOT NULL DEFAULT 'PYTHON',
+  session_id TEXT NOT NULL DEFAULT '',
+  score NUMERIC(10,2) NOT NULL DEFAULT 0,
+  solved INTEGER[] NOT NULL DEFAULT '{}'::INTEGER[],
+  unlocked INTEGER[] NOT NULL DEFAULT '{}'::INTEGER[],
+  hints_used INTEGER[] NOT NULL DEFAULT '{}'::INTEGER[],
+  current_puzzle INTEGER NOT NULL DEFAULT 0,
+  tab_switches INTEGER NOT NULL DEFAULT 0 CHECK (tab_switches >= 0),
+  total_solve_seconds INTEGER NOT NULL DEFAULT 0 CHECK (total_solve_seconds >= 0),
+  epoch INTEGER NOT NULL DEFAULT 1 CHECK (epoch >= 1),
+  registered_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.team_progress
+  ADD COLUMN IF NOT EXISTS total_solve_seconds INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE public.team_progress
+  ADD COLUMN IF NOT EXISTS state_version BIGINT NOT NULL DEFAULT 1;
+
+ALTER TABLE public.team_progress
+  ADD COLUMN IF NOT EXISTS current_step TEXT NOT NULL DEFAULT '2';
+
+ALTER TABLE public.team_progress
+  ADD COLUMN IF NOT EXISTS starter_root_id INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE public.team_progress
+  ADD COLUMN IF NOT EXISTS starter_key_digest TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE public.team_progress
+  ADD COLUMN IF NOT EXISTS gameplay_state JSONB NOT NULL DEFAULT '{}'::JSONB;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'team_progress'
+      AND column_name = 'score' AND data_type <> 'numeric'
+  ) THEN
+    ALTER TABLE public.team_progress
+      ALTER COLUMN score TYPE NUMERIC(10,2) USING COALESCE(score, 0)::NUMERIC(10,2);
+  END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_team_progress_epoch_updated
+  ON public.team_progress (epoch, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_team_progress_epoch_score
+  ON public.team_progress (epoch, score DESC, updated_at ASC);
+
+-- 9. Telemetry, Submissions & Summary Event Logs
+CREATE TABLE IF NOT EXISTS public.puzzle_logs (
+  id TEXT PRIMARY KEY,
+  submission_id TEXT,
+  action TEXT NOT NULL,
+  level TEXT NOT NULL DEFAULT 'L1',
+  tid TEXT NOT NULL,
+  team_name TEXT NOT NULL,
+  email TEXT,
+  mission TEXT NOT NULL DEFAULT '',
+  language TEXT NOT NULL DEFAULT 'PYTHON',
+  session_id TEXT NOT NULL DEFAULT '',
+  puzzle_id INTEGER NOT NULL DEFAULT 0,
+  linkid TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'ACTIVE',
+  wrong_attempts INTEGER NOT NULL DEFAULT 0,
+  tab_switches INTEGER NOT NULL DEFAULT 0,
+  hint_used BOOLEAN NOT NULL DEFAULT FALSE,
+  scan_count INTEGER NOT NULL DEFAULT 0,
+  points_earned NUMERIC(10,2) NOT NULL DEFAULT 0,
+  points_lost NUMERIC(10,2) NOT NULL DEFAULT 0,
+  points NUMERIC(10,2) NOT NULL DEFAULT 0,
+  total_score NUMERIC(10,2) NOT NULL DEFAULT 0,
+  solve_seconds INTEGER NOT NULL DEFAULT 0 CHECK (solve_seconds >= 0),
+  unlocked_puzzles TEXT NOT NULL DEFAULT '',
+  solved_puzzles TEXT NOT NULL DEFAULT '',
+  epoch INTEGER NOT NULL DEFAULT 1,
+  client_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_active TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  registered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.puzzle_logs
+  ADD COLUMN IF NOT EXISTS submission_id TEXT;
+
+ALTER TABLE public.puzzle_logs
+  ADD COLUMN IF NOT EXISTS solve_seconds INTEGER NOT NULL DEFAULT 0;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'puzzle_logs'
+      AND column_name = 'total_score' AND data_type <> 'numeric'
+  ) THEN
+    ALTER TABLE public.puzzle_logs
+      ALTER COLUMN points_earned TYPE NUMERIC(10,2) USING COALESCE(points_earned, 0)::NUMERIC(10,2),
+      ALTER COLUMN points_lost TYPE NUMERIC(10,2) USING COALESCE(points_lost, 0)::NUMERIC(10,2),
+      ALTER COLUMN points TYPE NUMERIC(10,2) USING COALESCE(points, 0)::NUMERIC(10,2),
+      ALTER COLUMN total_score TYPE NUMERIC(10,2) USING COALESCE(total_score, 0)::NUMERIC(10,2);
+  END IF;
+END $$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_puzzle_logs_submission_id
+  ON public.puzzle_logs (submission_id)
+  WHERE submission_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_puzzle_logs_tid ON public.puzzle_logs (tid);
+CREATE INDEX IF NOT EXISTS idx_puzzle_logs_tid_epoch_puzzle ON public.puzzle_logs (tid, epoch, puzzle_id);
+CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_created ON public.puzzle_logs (epoch, created_at);
+CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_last_active ON public.puzzle_logs (epoch, last_active);
+CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_last_active_id ON public.puzzle_logs (epoch, last_active ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_action ON public.puzzle_logs (epoch, action);
+
+-- 10. Sliding-Window Rate Limiter State (UNLOGGED = zero WAL overhead, microsecond checks)
+CREATE UNLOGGED TABLE IF NOT EXISTS public.rate_limit_windows (
+  bucket_key TEXT PRIMARY KEY,
+  hit_times TIMESTAMPTZ[] NOT NULL DEFAULT '{}'::TIMESTAMPTZ[],
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limit_windows_updated_at
+  ON public.rate_limit_windows (updated_at);
+
+-- ============================================================================
+-- Authoritative Server-Side Validation & Bulk RPCs (SECURITY DEFINER)
+-- ============================================================================
+
+-- Sliding-window rate limit check (per account / per TID so shared campus Wi-Fi NATs never collide)
+CREATE OR REPLACE FUNCTION public._check_sliding_rate_limit(
+  p_bucket_key TEXT,
+  p_window_seconds INTEGER DEFAULT 60,
+  p_max_hits INTEGER DEFAULT 15
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_now TIMESTAMPTZ := NOW();
+  v_win INTEGER := GREATEST(1, COALESCE(p_window_seconds, 60));
+  v_max INTEGER := GREATEST(1, COALESCE(p_max_hits, 15));
+  v_cutoff TIMESTAMPTZ := v_now - make_interval(secs => v_win);
+  v_existing TIMESTAMPTZ[];
+  v_pruned TIMESTAMPTZ[];
+  v_count INTEGER;
+  v_retry_after INTEGER := 0;
+BEGIN
+  IF COALESCE(TRIM(p_bucket_key), '') = '' THEN
+    RETURN jsonb_build_object('allowed', TRUE, 'retry_after_seconds', 0, 'remaining', v_max);
+  END IF;
+  IF LENGTH(p_bucket_key) > 256 THEN
+    RAISE EXCEPTION 'Invalid rate-limit bucket key';
+  END IF;
+
+  DELETE FROM public.rate_limit_windows
+  WHERE bucket_key IN (
+    SELECT bucket_key
+    FROM public.rate_limit_windows
+    WHERE updated_at < v_now - INTERVAL '1 day'
+      AND bucket_key <> p_bucket_key
+    ORDER BY updated_at
+    LIMIT 100
+  );
+
+  INSERT INTO public.rate_limit_windows (bucket_key, hit_times, updated_at)
+  VALUES (p_bucket_key, '{}'::TIMESTAMPTZ[], v_now)
+  ON CONFLICT (bucket_key) DO NOTHING;
+
+  SELECT hit_times INTO v_existing
+  FROM public.rate_limit_windows
+  WHERE bucket_key = p_bucket_key
+  FOR UPDATE;
+
+  SELECT COALESCE(ARRAY(
+    SELECT t
+    FROM UNNEST(COALESCE(v_existing, '{}'::TIMESTAMPTZ[])) AS t
+    WHERE t > v_cutoff
+    ORDER BY t ASC
+  ), '{}'::TIMESTAMPTZ[]) INTO v_pruned;
+
+  v_count := COALESCE(array_length(v_pruned, 1), 0);
+  IF v_count >= v_max THEN
+    v_retry_after := GREATEST(
+      1,
+      CEIL(EXTRACT(EPOCH FROM ((v_pruned[1] + make_interval(secs => v_win)) - v_now)))::INTEGER
+    );
+    UPDATE public.rate_limit_windows
+    SET hit_times = v_pruned, updated_at = v_now
+    WHERE bucket_key = p_bucket_key;
+
+    RETURN jsonb_build_object(
+      'allowed', FALSE,
+      'retry_after_seconds', v_retry_after,
+      'remaining', 0
+    );
+  END IF;
+
+  UPDATE public.rate_limit_windows
+  SET hit_times = v_pruned || v_now, updated_at = v_now
+  WHERE bucket_key = p_bucket_key;
+
+  RETURN jsonb_build_object(
+    'allowed', TRUE,
+    'retry_after_seconds', 0,
+    'remaining', GREATEST(0, v_max - v_count - 1)
+  );
+END;
+$$;
+
+-- A. Server-side Team Authentication (never exposes full roster security keys)
+CREATE OR REPLACE FUNCTION public.authenticate_team(
+  p_email TEXT,
+  p_security_key TEXT,
+  p_session_id TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_email TEXT := LOWER(TRIM(COALESCE(p_email, '')));
+  v_key TEXT := UPPER(TRIM(COALESCE(p_security_key, '')));
+  v_team RECORD;
+  v_rl JSONB;
+  v_team_found BOOLEAN;
+  v_session_id TEXT := LOWER(TRIM(COALESCE(p_session_id, '')));
+  v_token TEXT;
+BEGIN
+  IF v_email = '' OR v_key = '' THEN
+    RETURN jsonb_build_object('authorized', FALSE, 'reason', 'MISSING_CREDENTIALS');
+  END IF;
+
+  -- Index-backed fast path first (hits idx_teams_email_lower & idx_teams_emails_gin)
+  SELECT tid, team, email, emails, security_key
+  INTO v_team
+  FROM public.teams
+  WHERE LOWER(email) = v_email
+     OR emails @> ARRAY[v_email]
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    SELECT tid, team, email, emails, security_key
+    INTO v_team
+    FROM public.teams
+    WHERE LOWER(TRIM(COALESCE(email, ''))) = v_email
+       OR v_email = ANY (SELECT LOWER(TRIM(e)) FROM UNNEST(emails) AS e)
+    LIMIT 1;
+  END IF;
+
+  v_team_found := FOUND;
+  v_rl := public._check_sliding_rate_limit(
+    'auth:' || CASE WHEN v_team_found THEN UPPER(TRIM(v_team.tid)) ELSE 'unknown' END,
+    60,
+    30
+  );
+  IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+    RETURN jsonb_build_object(
+      'authorized', FALSE,
+      'reason', 'RATE_LIMITED',
+      'retryAfterSeconds', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5)
+    );
+  END IF;
+
+  IF NOT v_team_found THEN
+    RETURN jsonb_build_object('authorized', FALSE, 'reason', 'NOT_FOUND');
+  END IF;
+
+  IF UPPER(TRIM(COALESCE(v_team.security_key, ''))) <> v_key THEN
+    RETURN jsonb_build_object('authorized', FALSE, 'reason', 'INVALID_KEY');
+  END IF;
+
+  IF v_session_id = '' THEN
+    v_session_id := encode(gen_random_bytes(24), 'hex');
+  END IF;
+  v_token := encode(gen_random_bytes(32), 'hex');
+  DELETE FROM public.team_sessions
+  WHERE tid = UPPER(TRIM(v_team.tid))
+    AND (session_id = v_session_id OR expires_at <= NOW());
+  INSERT INTO public.team_sessions (tid, session_id, token_digest, issued_at, expires_at)
+  VALUES (
+    UPPER(TRIM(v_team.tid)),
+    v_session_id,
+    encode(digest(v_token, 'sha256'), 'hex'),
+    NOW(),
+    NOW() + INTERVAL '12 hours'
+  );
+
+  RETURN jsonb_build_object(
+    'authorized', TRUE,
+    'tid', UPPER(TRIM(v_team.tid)),
+    'team', TRIM(v_team.team),
+    'email', v_email,
+    'sessionId', v_session_id,
+    'sessionToken', v_token
+  );
+END;
+$$;
+
+-- B. Server-side Admin Credential Check (rate-limits FAILED attempts only so valid polling/bulk admin ops never self-lockout)
+CREATE OR REPLACE FUNCTION public.verify_admin_login(
+  p_email TEXT,
+  p_password TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_email TEXT := LOWER(TRIM(COALESCE(p_email, '')));
+  v_pass TEXT := TRIM(COALESCE(p_password, ''));
+  v_match BOOLEAN := FALSE;
+  v_rl JSONB;
+  v_fail_bucket TEXT;
+  v_password_hash TEXT;
+  v_admin_found BOOLEAN;
+  v_existing TIMESTAMPTZ[];
+  v_recent_fails INTEGER := 0;
+  v_retry_after INTEGER := 10;
+BEGIN
+  IF v_email = '' OR v_pass = '' THEN
+    RETURN FALSE;
+  END IF;
+
+  SELECT password_hash INTO v_password_hash
+  FROM public.admins
+  WHERE LOWER(TRIM(email)) = v_email
+  LIMIT 1;
+  v_admin_found := FOUND;
+  v_fail_bucket := 'admin_fail:' || CASE WHEN v_admin_found THEN v_email ELSE 'unknown' END;
+
+  SELECT hit_times INTO v_existing
+  FROM public.rate_limit_windows
+  WHERE bucket_key = v_fail_bucket;
+
+  IF v_existing IS NOT NULL THEN
+    SELECT COUNT(*)::INTEGER INTO v_recent_fails
+    FROM UNNEST(v_existing) AS t
+    WHERE t > (NOW() - INTERVAL '60 seconds');
+    IF v_recent_fails >= 10 THEN
+      RAISE EXCEPTION 'Too many failed admin sign-in attempts. Please wait % seconds.', v_retry_after;
+    END IF;
+  END IF;
+
+  IF v_admin_found THEN
+    v_match := crypt(v_pass, v_password_hash) = v_password_hash;
+  END IF;
+
+  IF NOT v_match THEN
+    v_rl := public._check_sliding_rate_limit(v_fail_bucket, 60, 10);
+    IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+      RAISE EXCEPTION 'Too many failed admin sign-in attempts. Please wait % seconds.', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 10);
+    END IF;
+  END IF;
+
+  RETURN v_match;
+END;
+$$;
+
+-- C. Idempotent Registration Sync RPC
+CREATE OR REPLACE FUNCTION public.sync_registration_record(
+  p_registration_id TEXT,
+  p_tid TEXT,
+  p_team_name TEXT,
+  p_email TEXT,
+  p_mission TEXT,
+  p_language TEXT,
+  p_session_id TEXT,
+  p_client_epoch INTEGER DEFAULT 1,
+  p_session_id TEXT DEFAULT '',
+  p_session_token TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_email TEXT := LOWER(TRIM(COALESCE(p_email, '')));
+  v_reg_id TEXT := TRIM(COALESCE(p_registration_id, ''));
+  v_remote_epoch INTEGER := 1;
+  v_team_exists BOOLEAN := FALSE;
+  v_prog RECORD;
+  v_starter_unlocked INTEGER[];
+BEGIN
+  IF v_tid = '' THEN
+    RAISE EXCEPTION 'Team ID is required';
+  END IF;
+
+  BEGIN
+    PERFORM public._assert_team_session(v_tid, v_sid, p_session_token);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Unauthorized team session';
+  END;
+
+  SELECT (
+    EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
+    OR EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid)
+  ) INTO v_team_exists;
+  IF NOT v_team_exists THEN
+    RAISE EXCEPTION 'Unauthorized team ID %', v_tid;
+  END IF;
+
+  BEGIN
+    PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Unauthorized team session';
+  END;
+
+  SELECT COALESCE(epoch, 1) INTO v_remote_epoch FROM public.game_meta WHERE id = 1;
+  v_remote_epoch := GREATEST(1, COALESCE(v_remote_epoch, 1));
+
+  IF v_reg_id = '' THEN
+    v_reg_id := 'reg_' || v_tid || '_ep' || v_remote_epoch::TEXT;
+  END IF;
+
+  INSERT INTO public.team_registrations (
+    registration_id, tid, epoch, team_name, email, mission, language, session_id, sync_status, updated_at
+  ) VALUES (
+    v_reg_id, v_tid, v_remote_epoch, TRIM(p_team_name), v_email, TRIM(p_mission),
+    UPPER(TRIM(COALESCE(p_language, 'PYTHON'))), TRIM(COALESCE(p_session_id, '')), 'synced', NOW()
+  )
+  ON CONFLICT (tid, epoch) DO UPDATE SET
+    team_name = EXCLUDED.team_name,
+    email = EXCLUDED.email,
+    mission = EXCLUDED.mission,
+    language = EXCLUDED.language,
+    session_id = EXCLUDED.session_id,
+    updated_at = NOW();
+
+  SELECT * INTO v_prog FROM public.team_progress WHERE tid = v_tid;
+
+  IF NOT FOUND OR COALESCE(v_prog.epoch, 1) <> v_remote_epoch THEN
+    SELECT ARRAY(
+      SELECT DISTINCT p.id
+      FROM public.puzzles p
+      WHERE p.requires_start_code = TRUE
+         OR NOT EXISTS (
+           SELECT 1
+           FROM public.puzzles parent
+           WHERE parent.id <> p.id
+             AND p.id = ANY(parent.next_puzzle_id)
+         )
+      ORDER BY p.id
+    ) INTO v_starter_unlocked;
+
+    INSERT INTO public.team_progress (
+      tid, team_name, email, mission, language, session_id,
+      score, solved, unlocked, hints_used, current_puzzle, tab_switches, total_solve_seconds,
+      epoch, registered_at, updated_at
+    ) VALUES (
+      v_tid, TRIM(p_team_name), NULLIF(v_email, ''), TRIM(p_mission),
+      CASE WHEN UPPER(TRIM(p_language)) IN ('CPP', 'C++') THEN 'C++' ELSE 'PYTHON' END,
+      TRIM(COALESCE(p_session_id, '')),
+      0, '{}'::INTEGER[], COALESCE(v_starter_unlocked, '{}'::INTEGER[]), '{}'::INTEGER[],
+      0, 0, 0, v_remote_epoch, NOW(), NOW()
+    )
+    ON CONFLICT (tid) DO UPDATE SET
+      team_name = EXCLUDED.team_name,
+      email = EXCLUDED.email,
+      mission = EXCLUDED.mission,
+      language = EXCLUDED.language,
+      session_id = EXCLUDED.session_id,
+      score = 0,
+      solved = '{}'::INTEGER[],
+      unlocked = EXCLUDED.unlocked,
+      hints_used = '{}'::INTEGER[],
+      current_puzzle = 0,
+      tab_switches = 0,
+      total_solve_seconds = 0,
+      state_version = 1,
+      current_step = '2',
+      starter_root_id = 0,
+      starter_key_digest = '',
+      gameplay_state = '{}'::JSONB,
+      epoch = EXCLUDED.epoch,
+      registered_at = COALESCE(public.team_progress.registered_at, NOW()),
+      updated_at = NOW();
+  ELSE
+    UPDATE public.team_progress SET
+      team_name = TRIM(p_team_name),
+      email = NULLIF(v_email, ''),
+      mission = TRIM(p_mission),
+      language = CASE WHEN UPPER(TRIM(p_language)) IN ('CPP', 'C++') THEN 'C++' ELSE 'PYTHON' END,
+      session_id = TRIM(COALESCE(p_session_id, '')),
+      updated_at = NOW()
+    WHERE tid = v_tid;
+  END IF;
+
+  SELECT * INTO v_prog FROM public.team_progress WHERE tid = v_tid;
+
+  INSERT INTO public.puzzle_logs (
+    id, submission_id, action, level, tid, team_name, email, mission, language,
+    session_id, puzzle_id, linkid, status, total_score, unlocked_puzzles, solved_puzzles,
+    epoch, client_timestamp, last_active, registered_at
+  ) VALUES (
+    'reg_' || v_tid,
+    v_reg_id,
+    'REGISTRATION',
+    'REG',
+    v_tid,
+    TRIM(p_team_name),
+    NULLIF(v_email, ''),
+    TRIM(p_mission),
+    CASE WHEN UPPER(TRIM(p_language)) IN ('CPP', 'C++') THEN 'C++' ELSE 'PYTHON' END,
+    TRIM(COALESCE(p_session_id, '')),
+    0,
+    '',
+    'REGISTERED',
+    COALESCE(v_prog.score, 0),
+    COALESCE(array_to_string(v_prog.unlocked, ','), ''),
+    COALESCE(array_to_string(v_prog.solved, ','), ''),
+    v_remote_epoch,
+    NOW(),
+    NOW(),
+    NOW()
+  )
+  ON CONFLICT (id) DO UPDATE SET
+    team_name = EXCLUDED.team_name,
+    email = EXCLUDED.email,
+    mission = EXCLUDED.mission,
+    language = EXCLUDED.language,
+    session_id = EXCLUDED.session_id,
+    epoch = EXCLUDED.epoch,
+    last_active = NOW();
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'registration_id', v_reg_id,
+    'epoch', v_remote_epoch,
+    'teamState', jsonb_build_object(
+      'score', v_prog.score,
+      'solved', v_prog.solved,
+      'unlocked', v_prog.unlocked,
+      'hintsUsed', v_prog.hints_used,
+      'tabSwitches', v_prog.tab_switches,
+      'currentPuzzle', v_prog.current_puzzle,
+      'totalSolveSeconds', COALESCE(v_prog.total_solve_seconds, 0),
+      'stateVersion', COALESCE(v_prog.state_version, 1),
+      'currentStep', COALESCE(NULLIF(v_prog.current_step, ''), '2'),
+      'starterRootId', COALESCE(v_prog.starter_root_id, 0),
+      'starterKeyDigest', COALESCE(v_prog.starter_key_digest, ''),
+      'gameplayState', COALESCE(v_prog.gameplay_state, '{}'::JSONB),
+      'updatedAt', v_prog.updated_at
+    )
+  );
+END;
+$$;
+
+-- D. Authorized Bulk Puzzle Catalog Retrieval (Selective Columns + Digests, No Plaintext Secrets)
+CREATE OR REPLACE FUNCTION public.get_authorized_puzzle_catalog(
+  p_tid TEXT,
+  p_session_id TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_rl_bucket TEXT;
+  v_meta RECORD;
+  v_puzzles JSONB;
+  v_memes JSONB;
+  v_rl JSONB;
+BEGIN
+  IF v_tid <> '' THEN
+    IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
+       AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
+      RAISE EXCEPTION 'Unauthorized team access';
+    END IF;
+  END IF;
+
+  v_rl_bucket := 'catalog:' || COALESCE(NULLIF(v_tid, ''), 'anon');
+  v_rl := public._check_sliding_rate_limit(v_rl_bucket, 60, 12);
+  IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+    RAISE EXCEPTION 'Catalog rate limit exceeded. Wait %s', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5);
+  END IF;
+
+  SELECT COALESCE(epoch, 1) AS epoch, COALESCE(catalog_version, 1) AS catalog_version
+  INTO v_meta
+  FROM public.game_meta
+  WHERE id = 1;
+
+  SELECT COALESCE(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', p.id,
+        'linkid', p.linkid,
+        'badgeId', p.badge_id,
+        'questionPython', p.question_python,
+        'questionCpp', p.question_cpp,
+        'nextPuzzleId', p.next_puzzle_id,
+        'requiresStartCode', p.requires_start_code OR (COALESCE(TRIM(p.start_code), '') <> ''),
+        'startCodeDigest', CASE
+          WHEN COALESCE(TRIM(p.start_code), '') <> ''
+          THEN COALESCE(NULLIF(p.start_code_digest, ''), encode(digest(UPPER(TRIM(p.start_code)), 'sha256'), 'hex'))
+          ELSE NULL
+        END,
+        'answerDigest', COALESCE(
+          NULLIF(p.answer_digest, ''),
+          encode(digest(UPPER(TRIM(p.answer)), 'sha256'), 'hex')
+        ),
+        'locationClue', p.location_clue,
+        'level', p.level,
+        'points', p.points,
+        'hint', p.hint,
+        'hasHint', p.has_hint,
+        'hintPenalty', p.hint_penalty,
+        'tabSwitchPenaltySeconds', p.tab_switch_penalty_seconds,
+        'pokemonId', p.pokemon_id,
+        'pokemonName', p.pokemon_name,
+        'attackId', p.attack_id,
+        'revealMode', p.reveal_mode
+      )
+      ORDER BY p.id ASC
+    ),
+    '[]'::JSONB
+  ) INTO v_puzzles
+  FROM public.puzzles p;
+
+  SELECT COALESCE(
+    jsonb_agg(
+      jsonb_build_object(
+        'memeid', m.memeid,
+        'ytlink', m.ytlink,
+        'starttime', m.starttime,
+        'endtime', m.endtime
+      )
+      ORDER BY m.memeid ASC
+    ),
+    '[]'::JSONB
+  ) INTO v_memes
+  FROM public.memes m;
+
+  RETURN jsonb_build_object(
+    'epoch', GREATEST(1, COALESCE(v_meta.epoch, 1)),
+    'catalogVersion', GREATEST(1, COALESCE(v_meta.catalog_version, 1)),
+    'puzzles', v_puzzles,
+    'memes', v_memes
+  );
+END;
+$$;
+
+-- D2. Starter Pack Retrieval (Entry/Start-Key Puzzles + Memes Only — No Linked Downstream Puzzles)
+CREATE OR REPLACE FUNCTION public.get_starter_puzzle_pack(
+  p_tid TEXT DEFAULT '',
+  p_session_id TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_rl_bucket TEXT;
+  v_meta RECORD;
+  v_puzzles JSONB;
+  v_memes JSONB;
+  v_rl JSONB;
+BEGIN
+  IF v_tid <> '' AND v_tid <> 'GUEST' AND v_tid <> 'EDGE_CACHE' THEN
+    IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
+       AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
+      RAISE EXCEPTION 'Unauthorized team access';
+    END IF;
+  END IF;
+
+  v_rl_bucket := 'starter:' || CASE
+    WHEN v_tid = 'EDGE_CACHE' THEN 'edge'
+    WHEN v_tid IN ('GUEST', '') THEN 'guest'
+    ELSE v_tid
+  END;
+  v_rl := public._check_sliding_rate_limit(
+    v_rl_bucket,
+    60,
+    CASE WHEN v_tid IN ('EDGE_CACHE', 'GUEST', '') THEN 120 ELSE 25 END
+  );
+  IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+    RAISE EXCEPTION 'Starter pack rate limit exceeded. Wait %s', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5);
+  END IF;
+
+  SELECT COALESCE(epoch, 1) AS epoch, COALESCE(catalog_version, 1) AS catalog_version
+  INTO v_meta
+  FROM public.game_meta
+  WHERE id = 1;
+
+  SELECT COALESCE(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', p.id,
+        'linkid', p.linkid,
+        'badgeId', p.badge_id,
+        'questionPython', p.question_python,
+        'questionCpp', p.question_cpp,
+        'nextPuzzleId', p.next_puzzle_id,
+        'requiresStartCode', p.requires_start_code OR (COALESCE(TRIM(p.start_code), '') <> ''),
+        'startCodeDigest', CASE
+          WHEN COALESCE(TRIM(p.start_code), '') <> ''
+          THEN COALESCE(NULLIF(p.start_code_digest, ''), encode(digest(UPPER(TRIM(p.start_code)), 'sha256'), 'hex'))
+          ELSE NULL
+        END,
+        'answerDigest', COALESCE(
+          NULLIF(p.answer_digest, ''),
+          encode(digest(UPPER(TRIM(p.answer)), 'sha256'), 'hex')
+        ),
+        'locationClue', p.location_clue,
+        'level', p.level,
+        'points', p.points,
+        'hint', p.hint,
+        'hasHint', p.has_hint,
+        'hintPenalty', p.hint_penalty,
+        'tabSwitchPenaltySeconds', p.tab_switch_penalty_seconds,
+        'pokemonId', p.pokemon_id,
+        'pokemonName', p.pokemon_name,
+        'attackId', p.attack_id,
+        'revealMode', p.reveal_mode
+      )
+      ORDER BY p.id ASC
+    ),
+    '[]'::JSONB
+  ) INTO v_puzzles
+  FROM public.puzzles p
+  WHERE p.requires_start_code = TRUE
+     OR COALESCE(TRIM(p.start_code), '') <> ''
+     OR NOT EXISTS (
+       SELECT 1
+       FROM public.puzzles parent
+       WHERE parent.id <> p.id
+         AND p.id = ANY(parent.next_puzzle_id)
+     );
+
+  SELECT COALESCE(
+    jsonb_agg(
+      jsonb_build_object(
+        'memeid', m.memeid,
+        'ytlink', m.ytlink,
+        'starttime', m.starttime,
+        'endtime', m.endtime
+      )
+      ORDER BY m.memeid ASC
+    ),
+    '[]'::JSONB
+  ) INTO v_memes
+  FROM public.memes m;
+
+  RETURN jsonb_build_object(
+    'epoch', GREATEST(1, COALESCE(v_meta.epoch, 1)),
+    'catalogVersion', GREATEST(1, COALESCE(v_meta.catalog_version, 1)),
+    'starterOnly', TRUE,
+    'puzzles', v_puzzles,
+    'memes', v_memes
+  );
+END;
+$$;
+
+-- D3. Linked Puzzle Pool Retrieval (Traverses next_puzzle_id Graph from Verified Start Root Only)
+CREATE OR REPLACE FUNCTION public.get_linked_puzzle_pool(
+  p_root_id INTEGER,
+  p_start_code_digest TEXT DEFAULT '',
+  p_tid TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_digest TEXT := LOWER(TRIM(COALESCE(p_start_code_digest, '')));
+  v_rl_bucket TEXT;
+  v_root RECORD;
+  v_expected_digest TEXT;
+  v_meta RECORD;
+  v_puzzles JSONB;
+  v_rl JSONB;
+BEGIN
+  IF p_root_id IS NULL OR p_root_id < 1 THEN
+    RAISE EXCEPTION 'Valid root puzzle ID is required';
+  END IF;
+
+  IF v_tid <> '' AND v_tid <> 'GUEST' AND v_tid <> 'EDGE_CACHE' THEN
+    IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
+       AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
+      RAISE EXCEPTION 'Unauthorized team access';
+    END IF;
+  END IF;
+
+  SELECT id, start_code, start_code_digest, requires_start_code
+  INTO v_root
+  FROM public.puzzles
+  WHERE id = p_root_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Root puzzle not found';
+  END IF;
+
+  v_rl_bucket := 'pool:' ||
+    CASE
+      WHEN v_tid = 'EDGE_CACHE' THEN 'edge'
+      WHEN v_tid IN ('GUEST', '') THEN 'guest'
+      ELSE v_tid
+    END || ':' || p_root_id::TEXT;
+  v_rl := public._check_sliding_rate_limit(
+    v_rl_bucket,
+    60,
+    CASE WHEN v_tid IN ('EDGE_CACHE', 'GUEST', '') THEN 120 ELSE 60 END
+  );
+  IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+    RAISE EXCEPTION 'Linked puzzle pool rate limit exceeded. Wait %s', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5);
+  END IF;
+
+  IF v_root.requires_start_code OR COALESCE(TRIM(v_root.start_code), '') <> '' THEN
+    v_expected_digest := LOWER(COALESCE(
+      NULLIF(v_root.start_code_digest, ''),
+      CASE
+        WHEN COALESCE(TRIM(v_root.start_code), '') <> ''
+        THEN encode(digest(UPPER(TRIM(v_root.start_code)), 'sha256'), 'hex')
+        ELSE ''
+      END
+    ));
+    IF v_expected_digest <> '' AND v_digest <> v_expected_digest THEN
+      RAISE EXCEPTION 'Invalid start key digest';
+    END IF;
+  END IF;
+
+  SELECT COALESCE(epoch, 1) AS epoch, COALESCE(catalog_version, 1) AS catalog_version
+  INTO v_meta
+  FROM public.game_meta
+  WHERE id = 1;
+
+  WITH RECURSIVE linked AS (
+    SELECT p.id
+    FROM public.puzzles p
+    WHERE p.id = p_root_id
+    UNION
+    SELECT child.id
+    FROM linked l
+    JOIN public.puzzles parent ON parent.id = l.id
+    JOIN public.puzzles child ON child.id = ANY(parent.next_puzzle_id)
+  )
+  SELECT COALESCE(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', p.id,
+        'linkid', p.linkid,
+        'badgeId', p.badge_id,
+        'questionPython', p.question_python,
+        'questionCpp', p.question_cpp,
+        'nextPuzzleId', p.next_puzzle_id,
+        'requiresStartCode', p.requires_start_code OR (COALESCE(TRIM(p.start_code), '') <> ''),
+        'startCodeDigest', CASE
+          WHEN COALESCE(TRIM(p.start_code), '') <> ''
+          THEN COALESCE(NULLIF(p.start_code_digest, ''), encode(digest(UPPER(TRIM(p.start_code)), 'sha256'), 'hex'))
+          ELSE NULL
+        END,
+        'answerDigest', COALESCE(
+          NULLIF(p.answer_digest, ''),
+          encode(digest(UPPER(TRIM(p.answer)), 'sha256'), 'hex')
+        ),
+        'locationClue', p.location_clue,
+        'level', p.level,
+        'points', p.points,
+        'hint', p.hint,
+        'hasHint', p.has_hint,
+        'hintPenalty', p.hint_penalty,
+        'tabSwitchPenaltySeconds', p.tab_switch_penalty_seconds,
+        'pokemonId', p.pokemon_id,
+        'pokemonName', p.pokemon_name,
+        'attackId', p.attack_id,
+        'revealMode', p.reveal_mode
+      )
+      ORDER BY p.id ASC
+    ),
+    '[]'::JSONB
+  ) INTO v_puzzles
+  FROM public.puzzles p
+  JOIN linked l ON l.id = p.id;
+
+  RETURN jsonb_build_object(
+    'epoch', GREATEST(1, COALESCE(v_meta.epoch, 1)),
+    'catalogVersion', GREATEST(1, COALESCE(v_meta.catalog_version, 1)),
+    'rootPuzzleId', p_root_id,
+    'puzzles', v_puzzles
+  );
+END;
+$$;
+
+-- E. Bulk Authoritative Submission Sync RPC (Idempotent + Partial Batch Failure Support)
+CREATE OR REPLACE FUNCTION public._assert_team_session(
+  p_tid TEXT,
+  p_session_id TEXT,
+  p_session_token TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_sid TEXT := LOWER(TRIM(COALESCE(p_session_id, '')));
+  v_token TEXT := LOWER(TRIM(COALESCE(p_session_token, '')));
+BEGIN
+  IF v_tid = '' OR v_sid = '' OR v_token = '' THEN
+    RAISE EXCEPTION 'Unauthorized team session';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.team_sessions s
+    WHERE s.tid = v_tid
+      AND s.session_id = v_sid
+      AND s.expires_at > NOW()
+      AND s.token_digest = encode(digest(v_token, 'sha256'), 'hex')
+  ) THEN
+    RAISE EXCEPTION 'Unauthorized team session';
+  END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.sync_submission_batch(
+  p_submissions JSONB,
+  p_session_id TEXT DEFAULT '',
+  p_session_token TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_item JSONB;
+  v_results JSONB := '[]'::JSONB;
+  v_sub_id TEXT;
+  v_tid TEXT;
+  v_action TEXT;
+  v_puzzle_id INTEGER;
+  v_epoch INTEGER;
+  v_puzzle RECORD;
+  v_prog RECORD;
+  v_submitted_answer TEXT;
+  v_already_exists BOOLEAN;
+  v_is_repeat BOOLEAN;
+  v_is_exit BOOLEAN;
+  v_points_delta NUMERIC(10,2);
+  v_next_solved INTEGER[];
+  v_next_unlocked INTEGER[];
+  v_next_hints INTEGER[];
+  v_next_score NUMERIC(10,2);
+  v_unit_penalty NUMERIC(10,2);
+  v_existing_lost NUMERIC(10,2);
+  v_existing_wrong INTEGER;
+  v_wrong_attempts INTEGER;
+  v_total_lost NUMERIC(10,2);
+  v_unapplied_lost NUMERIC(10,2);
+  v_net_puzzle_pts NUMERIC(10,2);
+  v_already_solved BOOLEAN;
+  v_same_epoch BOOLEAN;
+  v_solve_seconds INTEGER;
+  v_next_solve_seconds INTEGER;
+  v_starter_unlocked INTEGER[] := NULL;
+  v_lvl_tag TEXT;
+  v_anchor_id TEXT;
+BEGIN
+  IF p_submissions IS NULL OR jsonb_typeof(p_submissions) <> 'array' THEN
+    RETURN '[]'::JSONB;
+  END IF;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_submissions) LOOP
+    v_sub_id := TRIM(COALESCE(v_item->>'submissionId', ''));
+    v_tid := UPPER(TRIM(COALESCE(v_item->>'tid', '')));
+    v_action := UPPER(TRIM(COALESCE(v_item->>'action', 'SOLVED')));
+    v_puzzle_id := COALESCE((v_item->>'puzzleId')::INTEGER, 0);
+    v_epoch := GREATEST(1, COALESCE((v_item->>'epoch')::INTEGER, 1));
+
+    BEGIN
+      IF v_sub_id = '' OR v_tid = '' THEN
+        v_results := v_results || jsonb_build_object(
+          'submissionId', v_sub_id, 'ok', FALSE, 'error', 'Missing submissionId or tid'
+        );
+        CONTINUE;
+      END IF;
+
+      BEGIN
+        PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+      EXCEPTION WHEN OTHERS THEN
+        v_results := v_results || jsonb_build_object(
+          'submissionId', v_sub_id, 'ok', FALSE, 'error', 'Unauthorized team session'
+        );
+        CONTINUE;
+      END;
+
+      -- Ownership validation (PK fast-path first)
+      IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
+         AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
+        v_results := v_results || jsonb_build_object(
+          'submissionId', v_sub_id, 'ok', FALSE, 'error', 'Unknown team ID'
+        );
+        CONTINUE;
+      END IF;
+
+      -- Idempotency check
+      SELECT EXISTS (
+        SELECT 1 FROM public.puzzle_logs WHERE submission_id = v_sub_id
+      ) INTO v_already_exists;
+
+      IF v_already_exists THEN
+        v_results := v_results || jsonb_build_object(
+          'submissionId', v_sub_id, 'ok', TRUE, 'duplicate', TRUE
+        );
+        CONTINUE;
+      END IF;
+
+      IF v_action = 'SOLVED' THEN
+        SELECT * INTO v_puzzle FROM public.puzzles WHERE id = v_puzzle_id;
+        IF NOT FOUND THEN
+          v_results := v_results || jsonb_build_object(
+            'submissionId', v_sub_id, 'ok', FALSE, 'error', 'Puzzle not found'
+          );
+          CONTINUE;
+        END IF;
+
+        -- Server-side authoritative answer check when submittedAnswer is provided (EXITT bypasses with 3x penalty)
+        v_submitted_answer := UPPER(TRIM(COALESCE(v_item->>'submittedAnswer', '')));
+        v_is_exit := COALESCE((v_item->>'isExit')::BOOLEAN, FALSE) OR (v_submitted_answer = 'EXITT');
+        IF NOT v_is_exit AND v_submitted_answer = '' THEN
+          v_results := v_results || jsonb_build_object(
+            'submissionId', v_sub_id, 'ok', FALSE, 'error', 'Answer is required'
+          );
+          CONTINUE;
+        END IF;
+        IF NOT v_is_exit AND v_submitted_answer <> UPPER(TRIM(COALESCE(v_puzzle.answer, ''))) THEN
+          v_results := v_results || jsonb_build_object(
+            'submissionId', v_sub_id, 'ok', FALSE, 'error', 'Server answer verification failed'
+          );
+          CONTINUE;
+        END IF;
+
+        IF v_starter_unlocked IS NULL THEN
+          SELECT ARRAY(
+            SELECT DISTINCT p.id
+            FROM public.puzzles p
+            WHERE p.requires_start_code = TRUE
+               OR NOT EXISTS (
+                 SELECT 1 FROM public.puzzles parent
+                 WHERE parent.id <> p.id AND p.id = ANY(parent.next_puzzle_id)
+               )
+            ORDER BY p.id
+          ) INTO v_starter_unlocked;
+        END IF;
+
+        v_solve_seconds := GREATEST(0, COALESCE((v_item->>'solveSeconds')::INTEGER, 0));
+
+        v_lvl_tag := CASE
+          WHEN v_puzzle.level = 2 THEN 'L2'
+          WHEN v_puzzle.level = 3 THEN 'L3'
+          ELSE 'L1'
+        END;
+
+        SELECT * INTO v_prog FROM public.team_progress WHERE tid = v_tid FOR UPDATE;
+        v_same_epoch := FOUND AND COALESCE(v_prog.epoch, 1) = v_epoch;
+        v_is_repeat := COALESCE((v_item->>'repeat')::BOOLEAN, FALSE);
+        IF v_same_epoch THEN
+          v_is_repeat := v_puzzle_id = ANY(v_prog.solved);
+          v_next_solved := CASE
+            WHEN v_is_repeat THEN v_prog.solved
+            ELSE ARRAY(SELECT DISTINCT x FROM UNNEST(v_prog.solved || v_puzzle_id) AS x ORDER BY x)
+          END;
+          v_next_hints := v_prog.hints_used;
+          v_next_solve_seconds := GREATEST(0, COALESCE(v_prog.total_solve_seconds, 0)) + v_solve_seconds;
+        ELSE
+          v_is_repeat := FALSE;
+          v_next_solved := ARRAY[v_puzzle_id];
+          v_next_hints := '{}'::INTEGER[];
+          v_next_solve_seconds := v_solve_seconds;
+        END IF;
+
+        v_anchor_id := CASE
+          WHEN v_is_repeat THEN v_lvl_tag || '_' || v_tid || '_P' || v_puzzle_id::TEXT || CASE WHEN v_is_exit THEN '_exit_' ELSE '_repeat_' END || v_sub_id
+          ELSE v_lvl_tag || '_' || v_tid || '_P' || v_puzzle_id::TEXT
+        END;
+
+        v_existing_lost := 0;
+        v_existing_wrong := 0;
+        IF NOT v_is_repeat AND NOT v_is_exit THEN
+          SELECT
+            COALESCE(points_lost, 0),
+            COALESCE(wrong_attempts, 0)
+          INTO v_existing_lost, v_existing_wrong
+          FROM public.puzzle_logs
+          WHERE id = v_anchor_id AND epoch = v_epoch;
+          v_existing_lost := COALESCE(v_existing_lost, 0);
+          v_existing_wrong := COALESCE(v_existing_wrong, 0);
+        END IF;
+
+        v_wrong_attempts := GREATEST(
+          v_existing_wrong,
+          GREATEST(0, COALESCE((v_item->>'wrongAttempts')::INTEGER, 0))
+        );
+        v_unit_penalty := ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 20.0, 2);
+        v_total_lost := CASE
+          WHEN v_is_exit THEN ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC * 3.0, 2)
+          WHEN v_is_repeat THEN GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC(10,2)
+          ELSE ROUND(v_wrong_attempts * v_unit_penalty, 2)
+        END;
+        v_unapplied_lost := CASE
+          WHEN v_is_repeat OR v_is_exit THEN 0::NUMERIC(10,2)
+          ELSE GREATEST(0::NUMERIC(10,2), ROUND(v_total_lost - v_existing_lost, 2))
+        END;
+        v_points_delta := CASE
+          WHEN v_is_exit THEN -v_total_lost
+          WHEN v_is_repeat THEN -GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC(10,2)
+          ELSE ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC - v_unapplied_lost, 2)
+        END;
+        v_net_puzzle_pts := CASE
+          WHEN v_is_exit THEN -v_total_lost
+          WHEN v_is_repeat THEN -GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC(10,2)
+          ELSE ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC - v_total_lost, 2)
+        END;
+        v_next_score := ROUND(
+          (CASE WHEN v_same_epoch THEN COALESCE(v_prog.score, 0) ELSE 0::NUMERIC END) + v_points_delta,
+          2
+        );
+
+        SELECT ARRAY(
+          SELECT DISTINCT u FROM (
+            SELECT UNNEST(COALESCE(v_starter_unlocked, '{}'::INTEGER[])) AS u
+            UNION
+            SELECT UNNEST(p2.next_puzzle_id) AS u
+            FROM public.puzzles p2
+            WHERE p2.id = ANY(v_next_solved)
+            UNION
+            SELECT UNNEST(v_next_solved) AS u
+          ) sub
+          WHERE u IS NOT NULL AND u > 0
+          ORDER BY u
+        ) INTO v_next_unlocked;
+
+        INSERT INTO public.team_progress (
+          tid, team_name, email, mission, language, session_id, score, solved, unlocked,
+          hints_used, current_puzzle, tab_switches, total_solve_seconds, epoch, registered_at, updated_at
+        ) VALUES (
+          v_tid,
+          COALESCE(v_item->>'teamName', v_tid),
+          NULLIF(LOWER(TRIM(COALESCE(v_item->>'email', ''))), ''),
+          COALESCE(v_item->>'mission', ''),
+          COALESCE(v_item->>'language', 'PYTHON'),
+          COALESCE(v_item->>'sessionId', ''),
+          v_next_score,
+          v_next_solved,
+          v_next_unlocked,
+          COALESCE(v_next_hints, '{}'::INTEGER[]),
+          v_puzzle_id,
+          GREATEST(0, COALESCE((v_item->>'tabSwitchesTotal')::INTEGER, 0)),
+          v_next_solve_seconds,
+          v_epoch,
+          NOW(),
+          NOW()
+        )
+        ON CONFLICT (tid) DO UPDATE SET
+          team_name = EXCLUDED.team_name,
+          email = COALESCE(EXCLUDED.email, public.team_progress.email),
+          mission = EXCLUDED.mission,
+          language = EXCLUDED.language,
+          session_id = EXCLUDED.session_id,
+          score = v_next_score,
+          solved = v_next_solved,
+          unlocked = v_next_unlocked,
+          hints_used = CASE
+            WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.hints_used
+            ELSE '{}'::INTEGER[]
+          END,
+          current_puzzle = v_puzzle_id,
+          tab_switches = CASE
+            WHEN public.team_progress.epoch = v_epoch
+            THEN GREATEST(public.team_progress.tab_switches, EXCLUDED.tab_switches)
+            ELSE EXCLUDED.tab_switches
+          END,
+          total_solve_seconds = v_next_solve_seconds,
+          epoch = v_epoch,
+          updated_at = NOW();
+
+        INSERT INTO public.puzzle_logs (
+          id, submission_id, action, level, tid, team_name, email, mission, language, session_id,
+          puzzle_id, linkid, status, wrong_attempts, tab_switches, hint_used, scan_count,
+          points_earned, points_lost, points, total_score, solve_seconds, unlocked_puzzles, solved_puzzles,
+          epoch, client_timestamp, last_active, registered_at
+        ) VALUES (
+          v_anchor_id,
+          v_sub_id,
+          'SUMMARY',
+          v_lvl_tag,
+          v_tid,
+          COALESCE(v_item->>'teamName', v_tid),
+          NULLIF(LOWER(TRIM(COALESCE(v_item->>'email', ''))), ''),
+          COALESCE(v_item->>'mission', ''),
+          COALESCE(v_item->>'language', 'PYTHON'),
+          COALESCE(v_item->>'sessionId', ''),
+          v_puzzle_id,
+          COALESCE(v_puzzle.linkid, ''),
+          CASE WHEN v_is_exit THEN 'EXIT' WHEN v_is_repeat THEN 'REPEAT_SOLVE' ELSE 'SOLVED' END,
+          v_wrong_attempts,
+          GREATEST(0, COALESCE((v_item->>'tabSwitches')::INTEGER, 0)),
+          COALESCE((v_item->>'hintUsed')::BOOLEAN, FALSE),
+          GREATEST(0, COALESCE((v_item->>'scanCount')::INTEGER, 0)),
+          CASE WHEN v_is_exit OR v_is_repeat THEN 0 ELSE GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC(10,2) END,
+          v_total_lost,
+          v_net_puzzle_pts,
+          v_next_score,
+          v_solve_seconds,
+          array_to_string(v_next_unlocked, ','),
+          array_to_string(v_next_solved, ','),
+          v_epoch,
+          COALESCE((v_item->>'clientTimestamp')::TIMESTAMPTZ, NOW()),
+          NOW(),
+          NOW()
+        )
+        ON CONFLICT (id) DO UPDATE SET
+          submission_id = CASE
+            WHEN EXCLUDED.epoch >= public.puzzle_logs.epoch THEN EXCLUDED.submission_id
+            ELSE public.puzzle_logs.submission_id
+          END,
+          email = COALESCE(EXCLUDED.email, public.puzzle_logs.email),
+          status = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.status
+            WHEN public.puzzle_logs.status IN ('SOLVED', 'EXIT') AND EXCLUDED.status NOT IN ('REPEAT_SOLVE', 'EXIT') THEN public.puzzle_logs.status
+            ELSE EXCLUDED.status
+          END,
+          wrong_attempts = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.wrong_attempts
+            ELSE GREATEST(public.puzzle_logs.wrong_attempts, EXCLUDED.wrong_attempts)
+          END,
+          tab_switches = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.tab_switches
+            ELSE GREATEST(public.puzzle_logs.tab_switches, EXCLUDED.tab_switches)
+          END,
+          hint_used = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.hint_used
+            ELSE public.puzzle_logs.hint_used OR EXCLUDED.hint_used
+          END,
+          points_earned = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.points_earned
+            ELSE GREATEST(public.puzzle_logs.points_earned, EXCLUDED.points_earned)
+          END,
+          points_lost = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.points_lost
+            ELSE GREATEST(public.puzzle_logs.points_lost, EXCLUDED.points_lost)
+          END,
+          points = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.points
+            WHEN public.puzzle_logs.status = 'SOLVED' THEN public.puzzle_logs.points
+            ELSE EXCLUDED.points
+          END,
+          total_score = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.total_score
+            WHEN EXCLUDED.status = 'EXIT' THEN EXCLUDED.total_score
+            ELSE GREATEST(public.puzzle_logs.total_score, EXCLUDED.total_score)
+          END,
+          solve_seconds = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.solve_seconds
+            WHEN public.puzzle_logs.status = 'SOLVED' AND public.puzzle_logs.solve_seconds > 0 THEN public.puzzle_logs.solve_seconds
+            ELSE EXCLUDED.solve_seconds
+          END,
+          unlocked_puzzles = EXCLUDED.unlocked_puzzles,
+          solved_puzzles = EXCLUDED.solved_puzzles,
+          epoch = GREATEST(public.puzzle_logs.epoch, EXCLUDED.epoch),
+          last_active = NOW();
+
+        v_results := v_results || jsonb_build_object(
+          'submissionId', v_sub_id,
+          'ok', TRUE,
+          'duplicate', FALSE,
+          'score', v_next_score,
+          'solved', v_next_solved,
+          'unlocked', v_next_unlocked,
+          'totalSolveSeconds', v_next_solve_seconds
+        );
+      ELSE
+        -- Telemetry / Wrong Attempt (points / 20 deduction) / Penalty / Hint / Abandon event
+        v_lvl_tag := COALESCE(NULLIF(UPPER(v_item->>'levelTag'), ''), 'L1');
+        v_anchor_id := COALESCE(
+          NULLIF(v_item->>'logId', ''),
+          CASE WHEN v_puzzle_id > 0 THEN v_lvl_tag || '_' || v_tid || '_P' || v_puzzle_id::TEXT ELSE v_sub_id END
+        );
+
+        v_wrong_attempts := GREATEST(0, COALESCE((v_item->>'wrongAttempts')::INTEGER, 0));
+        v_total_lost := 0;
+        v_next_score := COALESCE((v_item->>'totalScore')::NUMERIC(10,2), 0);
+
+        IF v_action = 'WRONG_ATTEMPT' AND v_puzzle_id > 0 THEN
+          SELECT * INTO v_puzzle FROM public.puzzles WHERE id = v_puzzle_id;
+          IF FOUND THEN
+            v_lvl_tag := CASE
+              WHEN v_puzzle.level = 2 THEN 'L2'
+              WHEN v_puzzle.level = 3 THEN 'L3'
+              ELSE 'L1'
+            END;
+            v_anchor_id := v_lvl_tag || '_' || v_tid || '_P' || v_puzzle_id::TEXT;
+
+            SELECT * INTO v_prog FROM public.team_progress WHERE tid = v_tid FOR UPDATE;
+            v_same_epoch := FOUND AND COALESCE(v_prog.epoch, 1) = v_epoch;
+            v_already_solved := v_same_epoch AND (v_puzzle_id = ANY(v_prog.solved));
+
+            SELECT
+              COALESCE(points_lost, 0),
+              COALESCE(wrong_attempts, 0)
+            INTO v_existing_lost, v_existing_wrong
+            FROM public.puzzle_logs
+            WHERE id = v_anchor_id AND epoch = v_epoch;
+            v_existing_lost := COALESCE(v_existing_lost, 0);
+            v_existing_wrong := COALESCE(v_existing_wrong, 0);
+            v_wrong_attempts := GREATEST(v_existing_wrong, v_wrong_attempts);
+            v_unit_penalty := ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 20.0, 2);
+
+            IF NOT v_already_solved AND v_unit_penalty > 0 AND v_wrong_attempts > 0 THEN
+              v_total_lost := ROUND(v_wrong_attempts * v_unit_penalty, 2);
+              v_unapplied_lost := GREATEST(0::NUMERIC(10,2), ROUND(v_total_lost - v_existing_lost, 2));
+              v_next_score := ROUND(
+                (CASE WHEN v_same_epoch THEN COALESCE(v_prog.score, 0) ELSE 0::NUMERIC END) - v_unapplied_lost,
+                2
+              );
+
+              INSERT INTO public.team_progress (
+                tid, team_name, email, mission, language, session_id, score, solved, unlocked,
+                hints_used, current_puzzle, tab_switches, total_solve_seconds, epoch, registered_at, updated_at
+              ) VALUES (
+                v_tid,
+                COALESCE(v_item->>'teamName', v_tid),
+                NULLIF(LOWER(TRIM(COALESCE(v_item->>'email', ''))), ''),
+                COALESCE(v_item->>'mission', ''),
+                COALESCE(v_item->>'language', 'PYTHON'),
+                COALESCE(v_item->>'sessionId', ''),
+                v_next_score,
+                '{}'::INTEGER[],
+                ARRAY[v_puzzle_id],
+                '{}'::INTEGER[],
+                v_puzzle_id,
+                GREATEST(0, COALESCE((v_item->>'tabSwitchesTotal')::INTEGER, 0)),
+                0,
+                v_epoch,
+                NOW(),
+                NOW()
+              )
+              ON CONFLICT (tid) DO UPDATE SET
+                score = v_next_score,
+                epoch = v_epoch,
+                updated_at = NOW();
+            ELSE
+              v_total_lost := v_existing_lost;
+              IF v_same_epoch THEN
+                v_next_score := COALESCE(v_prog.score, v_next_score);
+              END IF;
+            END IF;
+          END IF;
+        END IF;
+
+        INSERT INTO public.puzzle_logs (
+          id, submission_id, action, level, tid, team_name, email, mission, language, session_id,
+          puzzle_id, linkid, status, wrong_attempts, tab_switches, hint_used, scan_count,
+          points_lost, points, total_score, unlocked_puzzles, epoch, client_timestamp, last_active, registered_at
+        ) VALUES (
+          v_anchor_id,
+          v_sub_id,
+          'SUMMARY',
+          v_lvl_tag,
+          v_tid,
+          COALESCE(v_item->>'teamName', v_tid),
+          NULLIF(LOWER(TRIM(COALESCE(v_item->>'email', ''))), ''),
+          COALESCE(v_item->>'mission', ''),
+          COALESCE(v_item->>'language', 'PYTHON'),
+          COALESCE(v_item->>'sessionId', ''),
+          v_puzzle_id,
+          COALESCE(v_item->>'linkid', ''),
+          COALESCE(NULLIF(v_item->>'status', ''), 'UNSOLVED'),
+          v_wrong_attempts,
+          GREATEST(0, COALESCE((v_item->>'tabSwitches')::INTEGER, 0)),
+          COALESCE((v_item->>'hintUsed')::BOOLEAN, FALSE),
+          GREATEST(0, COALESCE((v_item->>'scanCount')::INTEGER, 0)),
+          v_total_lost,
+          CASE WHEN v_total_lost > 0 THEN -v_total_lost ELSE 0::NUMERIC(10,2) END,
+          v_next_score,
+          COALESCE(v_item->>'unlockedPuzzles', ''),
+          v_epoch,
+          COALESCE((v_item->>'clientTimestamp')::TIMESTAMPTZ, NOW()),
+          NOW(),
+          NOW()
+        )
+        ON CONFLICT (id) DO UPDATE SET
+          email = COALESCE(EXCLUDED.email, public.puzzle_logs.email),
+          status = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.status
+            WHEN public.puzzle_logs.status IN ('SOLVED', 'REPEAT_SOLVE', 'EXIT') THEN public.puzzle_logs.status
+            ELSE EXCLUDED.status
+          END,
+          wrong_attempts = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.wrong_attempts
+            ELSE GREATEST(public.puzzle_logs.wrong_attempts, EXCLUDED.wrong_attempts)
+          END,
+          tab_switches = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.tab_switches
+            ELSE GREATEST(public.puzzle_logs.tab_switches, EXCLUDED.tab_switches)
+          END,
+          hint_used = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.hint_used
+            ELSE public.puzzle_logs.hint_used OR EXCLUDED.hint_used
+          END,
+          points_lost = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.points_lost
+            ELSE GREATEST(public.puzzle_logs.points_lost, EXCLUDED.points_lost)
+          END,
+          points = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.points
+            WHEN public.puzzle_logs.status IN ('SOLVED', 'REPEAT_SOLVE', 'EXIT') THEN public.puzzle_logs.points
+            WHEN GREATEST(public.puzzle_logs.points_lost, EXCLUDED.points_lost) > 0
+              THEN -GREATEST(public.puzzle_logs.points_lost, EXCLUDED.points_lost)
+            ELSE public.puzzle_logs.points
+          END,
+          total_score = CASE
+            WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.total_score
+            WHEN public.puzzle_logs.status IN ('SOLVED', 'REPEAT_SOLVE', 'EXIT') THEN public.puzzle_logs.total_score
+            ELSE EXCLUDED.total_score
+          END,
+          epoch = GREATEST(public.puzzle_logs.epoch, EXCLUDED.epoch),
+          last_active = NOW();
+
+        IF jsonb_typeof(v_item->'progressPatch') = 'object' THEN
+          UPDATE public.team_progress SET
+            tab_switches = GREATEST(
+              tab_switches,
+              COALESCE((v_item->'progressPatch'->>'tabSwitches')::INTEGER, tab_switches)
+            ),
+            hints_used = CASE
+              WHEN jsonb_typeof(v_item->'progressPatch'->'hintsUsed') = 'array' THEN
+                ARRAY(SELECT DISTINCT x::INTEGER FROM jsonb_array_elements_text(v_item->'progressPatch'->'hintsUsed') AS x)
+              ELSE hints_used
+            END,
+            current_puzzle = COALESCE((v_item->'progressPatch'->>'currentPuzzle')::INTEGER, current_puzzle),
+            updated_at = NOW()
+          WHERE tid = v_tid AND epoch = v_epoch;
+        END IF;
+
+        v_results := v_results || jsonb_build_object(
+          'submissionId', v_sub_id, 'ok', TRUE, 'duplicate', FALSE, 'score', v_next_score
+        );
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_results := v_results || jsonb_build_object(
+        'submissionId', v_sub_id, 'ok', FALSE, 'error', SQLERRM
+      );
+    END;
+  END LOOP;
+
+  RETURN v_results;
+END;
+$$;
+
+-- F. Session-scoped Active Puzzle Heartbeat (replaces direct anon UPDATE on team_progress)
+CREATE OR REPLACE FUNCTION public.set_team_current_puzzle(
+  p_tid TEXT,
+  p_session_id TEXT,
+  p_puzzle_id INTEGER,
+  p_session_token TEXT DEFAULT ''
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_sid TEXT := TRIM(COALESCE(p_session_id, ''));
+  v_pid INTEGER := GREATEST(0, COALESCE(p_puzzle_id, 0));
+BEGIN
+  IF v_tid = '' OR v_sid = '' THEN
+    RETURN;
+  END IF;
+  BEGIN
+    PERFORM public._assert_team_session(v_tid, v_sid, p_session_token);
+  EXCEPTION WHEN OTHERS THEN
+    RETURN;
+  END;
+  UPDATE public.team_progress
+  SET current_puzzle = v_pid, updated_at = NOW()
+  WHERE tid = v_tid AND (session_id = '' OR session_id = v_sid);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.save_team_gameplay_state(
+  p_tid TEXT,
+  p_session_id TEXT DEFAULT '',
+  p_epoch INTEGER DEFAULT 1,
+  p_state_version BIGINT DEFAULT 1,
+  p_current_step TEXT DEFAULT '2',
+  p_current_puzzle INTEGER DEFAULT 0,
+  p_starter_root_id INTEGER DEFAULT 0,
+  p_starter_key_digest TEXT DEFAULT '',
+  p_score NUMERIC DEFAULT NULL,
+  p_solved INTEGER[] DEFAULT NULL,
+  p_unlocked INTEGER[] DEFAULT NULL,
+  p_hints_used INTEGER[] DEFAULT NULL,
+  p_tab_switches INTEGER DEFAULT NULL,
+  p_total_solve_seconds INTEGER DEFAULT NULL,
+  p_gameplay_state JSONB DEFAULT '{}'::JSONB,
+  p_session_token TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_sid TEXT := TRIM(COALESCE(p_session_id, ''));
+  v_remote_epoch INTEGER := 1;
+  v_client_epoch INTEGER := GREATEST(1, COALESCE(p_epoch, 1));
+  v_incoming_version BIGINT := GREATEST(1, COALESCE(p_state_version, 1));
+  v_step TEXT := COALESCE(NULLIF(TRIM(COALESCE(p_current_step, '')), ''), '2');
+  v_pid INTEGER := GREATEST(0, COALESCE(p_current_puzzle, 0));
+  v_root_id INTEGER := GREATEST(0, COALESCE(p_starter_root_id, 0));
+  v_key_digest TEXT := LOWER(TRIM(COALESCE(p_starter_key_digest, '')));
+  v_prog RECORD;
+  v_merged_solved INTEGER[];
+  v_merged_unlocked INTEGER[];
+  v_merged_hints INTEGER[];
+  v_next_score NUMERIC(10,2);
+  v_next_tabs INTEGER;
+  v_next_seconds INTEGER;
+  v_next_root INTEGER;
+  v_next_digest TEXT;
+BEGIN
+  IF v_tid = '' THEN
+    RAISE EXCEPTION 'Team ID is required';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid OR UPPER(tid) = v_tid) THEN
+    RAISE EXCEPTION 'Unauthorized team ID %', v_tid;
+  END IF;
+
+  BEGIN
+    PERFORM public._assert_team_session(v_tid, v_sid, p_session_token);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Unauthorized team session';
+  END;
+
+  SELECT COALESCE(epoch, 1) INTO v_remote_epoch FROM public.game_meta WHERE id = 1;
+  v_remote_epoch := GREATEST(1, COALESCE(v_remote_epoch, 1));
+
+  IF v_client_epoch <> v_remote_epoch THEN
+    RETURN jsonb_build_object(
+      'ok', FALSE,
+      'epochMismatch', TRUE,
+      'epoch', v_remote_epoch
+    );
+  END IF;
+
+  SELECT * INTO v_prog FROM public.team_progress WHERE tid = v_tid FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object(
+      'ok', FALSE,
+      'notFound', TRUE,
+      'epoch', v_remote_epoch
+    );
+  END IF;
+
+  IF COALESCE(v_prog.epoch, 1) <> v_remote_epoch THEN
+    RETURN jsonb_build_object(
+      'ok', FALSE,
+      'epochMismatch', TRUE,
+      'epoch', v_remote_epoch
+    );
+  END IF;
+
+  -- Reject stale out-of-order autosaves without overwriting newer state
+  IF v_incoming_version <= COALESCE(v_prog.state_version, 0) THEN
+    RETURN jsonb_build_object(
+      'ok', TRUE,
+      'stale', TRUE,
+      'epoch', v_remote_epoch,
+      'stateVersion', COALESCE(v_prog.state_version, 1),
+      'updatedAt', v_prog.updated_at
+    );
+  END IF;
+
+  -- Gameplay autosave may persist UI metadata but cannot mutate authoritative
+  -- score, solved/unlocked/hints arrays; submission RPC owns those mutations.
+  v_merged_solved := COALESCE(v_prog.solved, '{}'::INTEGER[]);
+  v_merged_unlocked := COALESCE(v_prog.unlocked, '{}'::INTEGER[]);
+  v_merged_hints := COALESCE(v_prog.hints_used, '{}'::INTEGER[]);
+  v_next_score := COALESCE(v_prog.score, 0);
+  v_next_tabs := GREATEST(COALESCE(v_prog.tab_switches, 0), COALESCE(p_tab_switches, 0));
+  v_next_seconds := GREATEST(COALESCE(v_prog.total_solve_seconds, 0), COALESCE(p_total_solve_seconds, 0));
+  v_next_root := CASE WHEN v_root_id > 0 THEN v_root_id ELSE COALESCE(v_prog.starter_root_id, 0) END;
+  v_next_digest := CASE WHEN v_key_digest <> '' THEN v_key_digest ELSE COALESCE(v_prog.starter_key_digest, '') END;
+
+  UPDATE public.team_progress SET
+    session_id = CASE WHEN v_sid <> '' THEN v_sid ELSE session_id END,
+    state_version = v_incoming_version,
+    current_step = v_step,
+    current_puzzle = v_pid,
+    starter_root_id = v_next_root,
+    starter_key_digest = v_next_digest,
+    score = v_next_score,
+    solved = COALESCE(v_merged_solved, '{}'::INTEGER[]),
+    unlocked = COALESCE(v_merged_unlocked, '{}'::INTEGER[]),
+    hints_used = COALESCE(v_merged_hints, '{}'::INTEGER[]),
+    tab_switches = v_next_tabs,
+    total_solve_seconds = v_next_seconds,
+    gameplay_state = COALESCE(p_gameplay_state, '{}'::JSONB),
+    updated_at = NOW()
+  WHERE tid = v_tid;
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'stale', FALSE,
+    'epoch', v_remote_epoch,
+    'stateVersion', v_incoming_version,
+    'updatedAt', NOW()
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.restore_team_gameplay_state(
+  p_tid TEXT,
+  p_session_id TEXT DEFAULT '',
+  p_client_epoch INTEGER DEFAULT 1,
+  p_session_token TEXT DEFAULT ''
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_remote_epoch INTEGER := 1;
+  v_prog RECORD;
+BEGIN
+  IF v_tid = '' THEN
+    RAISE EXCEPTION 'Team ID is required';
+  END IF;
+
+  BEGIN
+    PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Unauthorized team session';
+  END;
+
+  SELECT COALESCE(epoch, 1) INTO v_remote_epoch FROM public.game_meta WHERE id = 1;
+  v_remote_epoch := GREATEST(1, COALESCE(v_remote_epoch, 1));
+
+  SELECT * INTO v_prog FROM public.team_progress WHERE tid = v_tid;
+  IF NOT FOUND OR COALESCE(v_prog.epoch, 1) <> v_remote_epoch THEN
+    RETURN jsonb_build_object(
+      'ok', TRUE,
+      'found', FALSE,
+      'epoch', v_remote_epoch
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'found', TRUE,
+    'epoch', v_remote_epoch,
+    'teamState', jsonb_build_object(
+      'tid', v_prog.tid,
+      'teamName', v_prog.team_name,
+      'email', COALESCE(v_prog.email, ''),
+      'mission', v_prog.mission,
+      'language', v_prog.language,
+      'sessionId', v_prog.session_id,
+      'score', v_prog.score,
+      'solved', COALESCE(v_prog.solved, '{}'::INTEGER[]),
+      'unlocked', COALESCE(v_prog.unlocked, '{}'::INTEGER[]),
+      'hintsUsed', COALESCE(v_prog.hints_used, '{}'::INTEGER[]),
+      'tabSwitches', COALESCE(v_prog.tab_switches, 0),
+      'currentPuzzle', COALESCE(v_prog.current_puzzle, 0),
+      'totalSolveSeconds', COALESCE(v_prog.total_solve_seconds, 0),
+      'stateVersion', COALESCE(v_prog.state_version, 1),
+      'currentStep', COALESCE(NULLIF(v_prog.current_step, ''), '2'),
+      'starterRootId', COALESCE(v_prog.starter_root_id, 0),
+      'starterKeyDigest', COALESCE(v_prog.starter_key_digest, ''),
+      'gameplayState', COALESCE(v_prog.gameplay_state, '{}'::JSONB),
+      'updatedAt', v_prog.updated_at
+    )
+  );
+END;
+$$;
+
+-- ============================================================================
+-- G. Authenticated Admin RPCs (SECURITY DEFINER; allows full table RLS lockdown)
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public._assert_admin(
+  p_email TEXT,
+  p_password TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  IF NOT public.verify_admin_login(p_email, p_password) THEN
+    RAISE EXCEPTION 'Unauthorized admin credentials';
+  END IF;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_get_catalog(
+  p_email TEXT,
+  p_password TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_meta RECORD;
+  v_teams JSONB;
+  v_puzzles JSONB;
+  v_memes JSONB;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+
+  SELECT COALESCE(epoch, 1) AS epoch, COALESCE(catalog_version, 1) AS catalog_version
+  INTO v_meta
+  FROM public.game_meta
+  WHERE id = 1;
+
+  SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY t.tid ASC), '[]'::JSONB)
+  INTO v_teams
+  FROM public.teams t;
+
+  SELECT COALESCE(jsonb_agg(to_jsonb(p) ORDER BY p.id ASC), '[]'::JSONB)
+  INTO v_puzzles
+  FROM public.puzzles p;
+
+  SELECT COALESCE(jsonb_agg(to_jsonb(m) ORDER BY m.memeid ASC), '[]'::JSONB)
+  INTO v_memes
+  FROM public.memes m;
+
+  RETURN jsonb_build_object(
+    'epoch', GREATEST(1, COALESCE(v_meta.epoch, 1)),
+    'catalogVersion', GREATEST(1, COALESCE(v_meta.catalog_version, 1)),
+    'teams', v_teams,
+    'puzzles', v_puzzles,
+    'memes', v_memes
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_fetch_logs(
+  p_email TEXT,
+  p_password TEXT,
+  p_since_iso TIMESTAMPTZ DEFAULT NULL,
+  p_offset INTEGER DEFAULT 0,
+  p_limit INTEGER DEFAULT 1000
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_epoch INTEGER := 1;
+  v_offset INTEGER := GREATEST(0, COALESCE(p_offset, 0));
+  v_limit INTEGER := LEAST(1000, GREATEST(1, COALESCE(p_limit, 1000)));
+  v_progress JSONB := '[]'::JSONB;
+  v_logs JSONB := '[]'::JSONB;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+
+  SELECT COALESCE(epoch, 1) INTO v_epoch FROM public.game_meta WHERE id = 1;
+  v_epoch := GREATEST(1, COALESCE(v_epoch, 1));
+
+  IF v_offset = 0 THEN
+    SELECT COALESCE(jsonb_agg(to_jsonb(tp) ORDER BY tp.updated_at DESC), '[]'::JSONB)
+    INTO v_progress
+    FROM (
+      SELECT tid, team_name, email, mission, language, session_id, score, solved, unlocked,
+             hints_used, current_puzzle, tab_switches, total_solve_seconds, epoch, registered_at, updated_at
+      FROM public.team_progress
+      WHERE epoch = v_epoch
+        AND (p_since_iso IS NULL OR updated_at >= p_since_iso)
+      ORDER BY updated_at DESC
+      LIMIT 1000
+    ) tp;
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(to_jsonb(pl)), '[]'::JSONB)
+  INTO v_logs
+  FROM (
+    SELECT id, action, level, tid, team_name, email, mission, language, session_id,
+           puzzle_id, linkid, status, wrong_attempts, tab_switches, hint_used, scan_count,
+           points_earned, points_lost, points, total_score, solve_seconds, unlocked_puzzles, solved_puzzles,
+           client_timestamp, last_active, registered_at, created_at
+    FROM public.puzzle_logs
+    WHERE epoch = v_epoch
+      AND (p_since_iso IS NULL OR last_active >= p_since_iso)
+    ORDER BY last_active ASC, id ASC
+    OFFSET v_offset
+    LIMIT v_limit
+  ) pl;
+
+  RETURN jsonb_build_object(
+    'epoch', v_epoch,
+    'teamProgress', v_progress,
+    'logs', v_logs
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public._admin_bump_catalog_ver()
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_ver INTEGER;
+BEGIN
+  INSERT INTO public.game_meta (id, epoch, catalog_version, updated_at)
+  VALUES (1, 1, 2, NOW())
+  ON CONFLICT (id) DO UPDATE SET
+    catalog_version = public.game_meta.catalog_version + 1,
+    updated_at = NOW()
+  RETURNING catalog_version INTO v_ver;
+  RETURN COALESCE(v_ver, 1);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_upsert_teams(
+  p_email TEXT,
+  p_password TEXT,
+  p_rows JSONB
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_item JSONB;
+  v_tid TEXT;
+  v_security_key TEXT;
+  v_count INTEGER := 0;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RETURN 0;
+  END IF;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_rows) LOOP
+    v_tid := UPPER(TRIM(COALESCE(v_item->>'tid', '')));
+    IF v_tid = '' THEN CONTINUE; END IF;
+    v_security_key := NULLIF(TRIM(COALESCE(v_item->>'security_key', '')), '');
+    IF v_security_key IS NULL THEN
+      SELECT NULLIF(TRIM(security_key), '')
+      INTO v_security_key
+      FROM public.teams
+      WHERE tid = v_tid;
+    END IF;
+    IF v_security_key IS NULL THEN
+      v_security_key := encode(gen_random_bytes(24), 'hex');
+    END IF;
+
+    INSERT INTO public.teams (tid, team, email, emails, security_key, team_members, updated_at)
+    VALUES (
+      v_tid,
+      TRIM(COALESCE(v_item->>'team', '')),
+      NULLIF(LOWER(TRIM(COALESCE(v_item->>'email', ''))), ''),
+      ARRAY(SELECT LOWER(TRIM(x)) FROM jsonb_array_elements_text(COALESCE(v_item->'emails', '[]'::JSONB)) AS x WHERE TRIM(x) <> ''),
+      v_security_key,
+      ARRAY(SELECT TRIM(x) FROM jsonb_array_elements_text(COALESCE(v_item->'team_members', '[]'::JSONB)) AS x WHERE TRIM(x) <> ''),
+      NOW()
+    )
+    ON CONFLICT (tid) DO UPDATE SET
+      team = EXCLUDED.team,
+      email = EXCLUDED.email,
+      emails = EXCLUDED.emails,
+      security_key = EXCLUDED.security_key,
+      team_members = EXCLUDED.team_members,
+      updated_at = NOW();
+    v_count := v_count + 1;
+  END LOOP;
+
+  PERFORM public._admin_bump_catalog_ver();
+  RETURN v_count;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_delete_team(
+  p_email TEXT,
+  p_password TEXT,
+  p_tid TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+  IF v_clean_tid = '' THEN
+    RETURN;
+  END IF;
+  DELETE FROM public.puzzle_logs WHERE UPPER(tid) = v_clean_tid;
+  DELETE FROM public.team_progress WHERE UPPER(tid) = v_clean_tid;
+  DELETE FROM public.teams WHERE UPPER(tid) = v_clean_tid;
+  PERFORM public._admin_bump_catalog_ver();
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_delete_teams_bulk(
+  p_email TEXT,
+  p_password TEXT,
+  p_tids TEXT[]
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_clean_tids TEXT[];
+  v_deleted INTEGER := 0;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+  SELECT COALESCE(ARRAY(
+    SELECT DISTINCT UPPER(TRIM(x))
+    FROM UNNEST(COALESCE(p_tids, '{}'::TEXT[])) AS x
+    WHERE TRIM(x) <> ''
+  ), '{}'::TEXT[]) INTO v_clean_tids;
+
+  IF COALESCE(array_length(v_clean_tids, 1), 0) = 0 THEN
+    RETURN 0;
+  END IF;
+
+  DELETE FROM public.puzzle_logs WHERE UPPER(tid) = ANY(v_clean_tids);
+  DELETE FROM public.team_progress WHERE UPPER(tid) = ANY(v_clean_tids);
+  DELETE FROM public.teams WHERE UPPER(tid) = ANY(v_clean_tids);
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  PERFORM public._admin_bump_catalog_ver();
+  RETURN v_deleted;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_upsert_memes(
+  p_email TEXT,
+  p_password TEXT,
+  p_rows JSONB
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_item JSONB;
+  v_memeid TEXT;
+  v_count INTEGER := 0;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RETURN 0;
+  END IF;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_rows) LOOP
+    v_memeid := UPPER(TRIM(COALESCE(v_item->>'memeid', '')));
+    IF v_memeid = '' THEN CONTINUE; END IF;
+    INSERT INTO public.memes (memeid, ytlink, starttime, endtime, updated_at)
+    VALUES (
+      v_memeid,
+      TRIM(COALESCE(v_item->>'ytlink', '')),
+      GREATEST(0, COALESCE((v_item->>'starttime')::INTEGER, 0)),
+      GREATEST(0, COALESCE((v_item->>'endtime')::INTEGER, 0)),
+      NOW()
+    )
+    ON CONFLICT (memeid) DO UPDATE SET
+      ytlink = EXCLUDED.ytlink,
+      starttime = EXCLUDED.starttime,
+      endtime = EXCLUDED.endtime,
+      updated_at = NOW();
+    v_count := v_count + 1;
+  END LOOP;
+
+  PERFORM public._admin_bump_catalog_ver();
+  RETURN v_count;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_delete_meme(
+  p_email TEXT,
+  p_password TEXT,
+  p_memeid TEXT
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+  DELETE FROM public.memes WHERE UPPER(memeid) = UPPER(TRIM(COALESCE(p_memeid, '')));
+  PERFORM public._admin_bump_catalog_ver();
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_upsert_puzzles(
+  p_email TEXT,
+  p_password TEXT,
+  p_rows JSONB
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_item JSONB;
+  v_pid INTEGER;
+  v_count INTEGER := 0;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RETURN 0;
+  END IF;
+
+  FOR v_item IN SELECT * FROM jsonb_array_elements(p_rows) LOOP
+    v_pid := COALESCE((v_item->>'id')::INTEGER, 0);
+    IF v_pid <= 0 THEN CONTINUE; END IF;
+    INSERT INTO public.puzzles (
+      id, linkid, badge_id, question_python, question_cpp, answer,
+      next_puzzle_id, start_code, requires_start_code, location_clue,
+      level, points, hint, has_hint, hint_penalty, tab_switch_penalty_seconds,
+      pokemon_id, pokemon_name, attack_id, reveal_mode, updated_at
+    ) VALUES (
+      v_pid,
+      UPPER(TRIM(COALESCE(v_item->>'linkid', ''))),
+      NULLIF(COALESCE((v_item->>'badge_id')::INTEGER, 0), 0),
+      COALESCE(v_item->>'question_python', ''),
+      COALESCE(v_item->>'question_cpp', ''),
+      COALESCE(v_item->>'answer', ''),
+      ARRAY(SELECT x::INTEGER FROM jsonb_array_elements_text(COALESCE(v_item->'next_puzzle_id', '[]'::JSONB)) AS x WHERE x::INTEGER > 0),
+      NULLIF(TRIM(COALESCE(v_item->>'start_code', '')), ''),
+      COALESCE((v_item->>'requires_start_code')::BOOLEAN, FALSE),
+      COALESCE(v_item->>'location_clue', ''),
+      GREATEST(1, COALESCE((v_item->>'level')::INTEGER, 1)),
+      GREATEST(0, COALESCE((v_item->>'points')::INTEGER, 10)),
+      NULLIF(COALESCE(v_item->>'hint', ''), ''),
+      COALESCE((v_item->>'has_hint')::BOOLEAN, FALSE),
+      GREATEST(0, COALESCE((v_item->>'hint_penalty')::INTEGER, 60)),
+      GREATEST(0, COALESCE((v_item->>'tab_switch_penalty_seconds')::INTEGER, 15)),
+      GREATEST(0, COALESCE((v_item->>'pokemon_id')::INTEGER, 25)),
+      COALESCE(NULLIF(TRIM(v_item->>'pokemon_name'), ''), 'Pikachu'),
+      CASE
+        WHEN COALESCE((v_item->>'attack_id')::INTEGER, 0) BETWEEN 1 AND 32
+        THEN (v_item->>'attack_id')::INTEGER
+        ELSE NULL
+      END,
+      CASE
+        WHEN LOWER(TRIM(COALESCE(v_item->>'reveal_mode', ''))) IN ('start', 'normal', 'mini_celebration', 'end_celebration')
+        THEN LOWER(TRIM(v_item->>'reveal_mode'))
+        ELSE NULL
+      END,
+      NOW()
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      linkid = EXCLUDED.linkid,
+      badge_id = EXCLUDED.badge_id,
+      question_python = EXCLUDED.question_python,
+      question_cpp = EXCLUDED.question_cpp,
+      answer = EXCLUDED.answer,
+      next_puzzle_id = EXCLUDED.next_puzzle_id,
+      start_code = EXCLUDED.start_code,
+      requires_start_code = EXCLUDED.requires_start_code,
+      location_clue = EXCLUDED.location_clue,
+      level = EXCLUDED.level,
+      points = EXCLUDED.points,
+      hint = EXCLUDED.hint,
+      has_hint = EXCLUDED.has_hint,
+      hint_penalty = EXCLUDED.hint_penalty,
+      tab_switch_penalty_seconds = EXCLUDED.tab_switch_penalty_seconds,
+      pokemon_id = EXCLUDED.pokemon_id,
+      pokemon_name = EXCLUDED.pokemon_name,
+      attack_id = EXCLUDED.attack_id,
+      reveal_mode = EXCLUDED.reveal_mode,
+      updated_at = NOW();
+    v_count := v_count + 1;
+  END LOOP;
+
+  PERFORM public._admin_bump_catalog_ver();
+  RETURN v_count;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_delete_puzzle(
+  p_email TEXT,
+  p_password TEXT,
+  p_id INTEGER
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+  DELETE FROM public.puzzles WHERE id = p_id;
+  PERFORM public._admin_bump_catalog_ver();
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_reset_all_data(
+  p_email TEXT,
+  p_password TEXT,
+  p_clear_catalog BOOLEAN DEFAULT FALSE
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_next_epoch INTEGER;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+
+  DELETE FROM public.puzzle_logs WHERE TRUE;
+  DELETE FROM public.team_progress WHERE TRUE;
+  DELETE FROM public.team_registrations WHERE TRUE;
+
+  IF p_clear_catalog THEN
+    DELETE FROM public.teams WHERE TRUE;
+    DELETE FROM public.memes WHERE TRUE;
+    DELETE FROM public.puzzles WHERE TRUE;
+  END IF;
+
+  INSERT INTO public.game_meta (id, epoch, catalog_version, updated_at)
+  VALUES (1, 2, CASE WHEN p_clear_catalog THEN 2 ELSE 1 END, NOW())
+  ON CONFLICT (id) DO UPDATE SET
+    epoch = LEAST(1000000, public.game_meta.epoch + 1),
+    catalog_version = CASE
+      WHEN p_clear_catalog THEN public.game_meta.catalog_version + 1
+      ELSE public.game_meta.catalog_version
+    END,
+    updated_at = NOW()
+  RETURNING epoch INTO v_next_epoch;
+
+  RETURN COALESCE(v_next_epoch, 2);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_new_start_solved_only(
+  p_email TEXT,
+  p_password TEXT
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_next_epoch INTEGER;
+  v_starter_unlocked INTEGER[];
+  v_unlocked_csv TEXT;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+
+  SELECT ARRAY(
+    SELECT DISTINCT p.id
+    FROM public.puzzles p
+    WHERE p.requires_start_code = TRUE
+       OR NOT EXISTS (
+         SELECT 1 FROM public.puzzles parent
+         WHERE parent.id <> p.id AND p.id = ANY(parent.next_puzzle_id)
+       )
+    ORDER BY p.id
+  ) INTO v_starter_unlocked;
+
+  v_starter_unlocked := COALESCE(v_starter_unlocked, '{}'::INTEGER[]);
+  v_unlocked_csv := array_to_string(v_starter_unlocked, ',');
+
+  INSERT INTO public.game_meta (id, epoch, catalog_version, updated_at)
+  VALUES (1, 2, 1, NOW())
+  ON CONFLICT (id) DO UPDATE SET
+    epoch = LEAST(1000000, public.game_meta.epoch + 1),
+    updated_at = NOW()
+  RETURNING epoch INTO v_next_epoch;
+
+  DELETE FROM public.puzzle_logs WHERE action <> 'REGISTRATION';
+
+  UPDATE public.puzzle_logs SET
+    epoch = v_next_epoch,
+    total_score = 0,
+    solved_puzzles = '',
+    unlocked_puzzles = v_unlocked_csv,
+    last_active = NOW()
+  WHERE action = 'REGISTRATION';
+
+  UPDATE public.team_progress SET
+    score = 0,
+    solved = '{}'::INTEGER[],
+    unlocked = v_starter_unlocked,
+    hints_used = '{}'::INTEGER[],
+    current_puzzle = 0,
+    tab_switches = 0,
+    total_solve_seconds = 0,
+    state_version = 1,
+    current_step = '2',
+    starter_root_id = 0,
+    starter_key_digest = '',
+    gameplay_state = '{}'::JSONB,
+    epoch = v_next_epoch,
+    updated_at = NOW()
+  WHERE TRUE;
+
+  RETURN COALESCE(v_next_epoch, 2);
+END;
+$$;
+
+-- ============================================================================
+-- Strict Row Level Security (RLS) Policies & Grants
+-- Direct anon reads/writes to sensitive tables are revoked; clients communicate
+-- strictly through SECURITY DEFINER RPCs above (plus read-only game_meta).
+-- ============================================================================
+ALTER TABLE public.game_meta ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.admins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.game_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.teams ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.team_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.puzzles ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.memes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.team_registrations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.team_progress ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.puzzle_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.rate_limit_windows ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow anon all admins" ON public.admins;
+DROP POLICY IF EXISTS "Allow anon write game_meta" ON public.game_meta;
+DROP POLICY IF EXISTS "Allow anon all game_config" ON public.game_config;
+DROP POLICY IF EXISTS "Allow anon all teams" ON public.teams;
+DROP POLICY IF EXISTS "Allow anon all puzzles" ON public.puzzles;
+DROP POLICY IF EXISTS "Allow anon all memes" ON public.memes;
+DROP POLICY IF EXISTS "Allow anon all team_registrations" ON public.team_registrations;
+DROP POLICY IF EXISTS "Allow anon all team_progress" ON public.team_progress;
+DROP POLICY IF EXISTS "Allow anon all puzzle_logs" ON public.puzzle_logs;
+
+DROP POLICY IF EXISTS "Allow anon read game_meta" ON public.game_meta;
+CREATE POLICY "Allow anon read game_meta" ON public.game_meta FOR SELECT TO anon, authenticated USING (true);
+
+REVOKE ALL ON
+  public.admins,
+  public.game_meta,
+  public.game_config,
+  public.teams,
+  public.team_sessions,
+  public.puzzles,
+  public.memes,
+  public.team_registrations,
+  public.team_progress,
+  public.puzzle_logs,
+  public.rate_limit_windows
+FROM anon, authenticated;
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT ON public.game_meta TO anon, authenticated;
+
+REVOKE EXECUTE ON FUNCTION
+  public._assert_admin(TEXT, TEXT),
+  public._admin_bump_catalog_ver(),
+  public._check_sliding_rate_limit(TEXT, INTEGER, INTEGER),
+  public._assert_team_session(TEXT, TEXT, TEXT)
+FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION
+  public.authenticate_team(TEXT, TEXT, TEXT),
+  public.verify_admin_login(TEXT, TEXT),
+  public.sync_registration_record(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, TEXT, TEXT),
+  public.get_authorized_puzzle_catalog(TEXT, TEXT),
+  public.get_starter_puzzle_pack(TEXT, TEXT),
+  public.get_linked_puzzle_pool(INTEGER, TEXT, TEXT),
+  public.sync_submission_batch(JSONB, TEXT, TEXT),
+  public.set_team_current_puzzle(TEXT, TEXT, INTEGER, TEXT),
+  public.save_team_gameplay_state(TEXT, TEXT, INTEGER, BIGINT, TEXT, INTEGER, INTEGER, TEXT, NUMERIC, INTEGER[], INTEGER[], INTEGER[], INTEGER, INTEGER, JSONB, TEXT),
+  public.restore_team_gameplay_state(TEXT, TEXT, INTEGER, TEXT),
+  public.admin_get_catalog(TEXT, TEXT),
+  public.admin_fetch_logs(TEXT, TEXT, TIMESTAMPTZ, INTEGER, INTEGER),
+  public.admin_upsert_teams(TEXT, TEXT, JSONB),
+  public.admin_delete_team(TEXT, TEXT, TEXT),
+  public.admin_delete_teams_bulk(TEXT, TEXT, TEXT[]),
+  public.admin_upsert_memes(TEXT, TEXT, JSONB),
+  public.admin_delete_meme(TEXT, TEXT, TEXT),
+  public.admin_upsert_puzzles(TEXT, TEXT, JSONB),
+  public.admin_delete_puzzle(TEXT, TEXT, INTEGER),
+  public.admin_reset_all_data(TEXT, TEXT, BOOLEAN),
+  public.admin_new_start_solved_only(TEXT, TEXT)
+TO anon, authenticated;
