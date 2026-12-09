@@ -1094,6 +1094,58 @@ export async function authenticateTeamCredentials(
   return rpcResult;
 }
 
+/**
+ * Clear Team Device Lock:
+ * Called when a user signs out to clear the server-side device lock,
+ * so they can log in again on any device without getting MULTI_DEVICE_BLOCKED.
+ * Uses the team's own email + plain text security key for validation.
+ */
+export async function clearTeamDeviceLock(
+  email: string,
+  securityKey: string
+): Promise<{ ok: boolean; tid?: string; team?: string; error?: string }> {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const cleanKey = String(securityKey || '').trim();
+  if (!cleanEmail || !cleanKey) return { ok: false, error: 'Email and security key required.' };
+
+  const keyDigest = sha256NormalizedHex(cleanKey);
+  const client = isBrowserOnline() ? getSupabaseClient() : null;
+  if (!client) return { ok: false, error: 'You must be online with Supabase configured.' };
+
+  const rpcRes = await withAbortableRpcTimeout(
+    (signal) =>
+      client
+        .rpc('clear_team_device_lock', {
+          p_email: cleanEmail,
+          p_security_key: cleanKey,
+        })
+        .abortSignal(signal),
+    networkMonitor.getAdaptiveRpcTimeoutMs(8000),
+    'Supabase clear_team_device_lock RPC'
+  );
+
+  if (rpcRes.error) {
+    if (isRpcMissingError(rpcRes.error)) {
+      return { ok: false, error: 'Run the latest supabase/schema.sql in Supabase SQL Editor to enable Device Locks.' };
+    }
+    if (isSupabaseSchemaError(rpcRes.error)) {
+      return { ok: false, error: formatSupabaseRpcError(rpcRes.error, 'clearing device lock') };
+    }
+    return { ok: false, error: formatSupabaseRpcError(rpcRes.error, 'clearing device lock') };
+  }
+
+  const payload = (rpcRes.data && typeof rpcRes.data === 'object' ? rpcRes.data : {}) as {
+    ok?: boolean;
+    tid?: string;
+    team?: string;
+  };
+  return {
+    ok: payload.ok === true,
+    tid: String(payload.tid || '').trim().toUpperCase(),
+    team: String(payload.team || '').trim(),
+  };
+}
+
 // ==========================================
 // TIER 3 META & BULK PUZZLE CATALOG CACHE (INDEXEDDB)
 // Static config ALWAYS comes from configService.ts (never Supabase!)

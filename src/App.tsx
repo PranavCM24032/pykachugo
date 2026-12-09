@@ -4016,6 +4016,23 @@ const PokedexGameApp: React.FC = () => {
       return;
     }
 
+    // Clear server-side device lock so the user can log in again on any device
+    let deviceLockFreed = false;
+    if (isBrowserOnline() && hasRemoteBackend() && currentTeamTid) {
+      try {
+        const clearRes = await clearTeamDeviceLock(formEmail, formSecurityKey);
+        if (clearRes.ok) {
+          deviceLockFreed = true;
+          showToast('Device lock cleared. You can now sign in on any device.', 'success');
+        } else {
+          showToast('Failed to clear device lock: ' + (clearRes.error || 'unknown error'), 'error');
+        }
+      } catch (err) {
+        showToast('Error clearing device lock.', 'error');
+        // Continue with sign-out even if lock clear failed
+      }
+    }
+
     setSignOutSyncing(false);
     finishSignOut();
   };

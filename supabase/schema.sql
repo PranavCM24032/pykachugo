@@ -4010,6 +4010,49 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.clear_team_device_lock(
+  p_email TEXT,
+  p_security_key TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+STABLE
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tid TEXT;
+  v_team_name TEXT;
+  v_key_digest TEXT := sha256_normalized_hex(p_security_key);
+BEGIN
+  -- Validate team credentials by checking against stored hash
+  SELECT tid, team INTO v_tid, v_team_name
+  FROM public.teams
+  WHERE LOWER(TRIM(email)) = LOWER(TRIM(p_email))
+    AND security_key = v_key_digest;
+
+  IF v_tid IS NULL THEN
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'Invalid email or security key.');
+  END IF;
+
+  -- Clear the device lock for this team
+  UPDATE public.teams
+  SET
+    locked_device_id = '',
+    locked_session_id = '',
+    device_locked_at = NULL,
+    multi_device_attempts = 0,
+    last_multi_device_at = NULL,
+    updated_at = NOW()
+  WHERE tid = v_tid;
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'tid', v_tid,
+    'team', v_team_name
+  );
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.admin_clear_all_device_locks(
   p_email TEXT,
   p_password TEXT
