@@ -886,6 +886,15 @@ const PokedexGameApp: React.FC = () => {
 
     (async () => {
       try {
+        // Check if user has already accepted privacy policy
+        const consentGiven = localStorage.getItem(STORAGE_KEYS.privacyConsentGiven) === '1';
+        const consentTimestamp = localStorage.getItem(STORAGE_KEYS.privacyConsentTimestamp) || '0';
+
+        // If user has given consent, skip the Oak rules screen
+        if (consentGiven) {
+          setCurrentStep(1);
+        }
+
         const localEpoch = Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
         const [
           { rememberedTeam, savedState, latestRegistration, restoredProgressEpoch },
@@ -4294,7 +4303,17 @@ const PokedexGameApp: React.FC = () => {
               <Step0Rules
                 active={currentStep === 0}
                 exiting={exitingStep === 0}
-                onAccept={() => setCurrentStep(1)}
+                onAccept={(consentGiven) => {
+              playSound('ok');
+              // Save privacy consent to localStorage
+              try {
+                localStorage.setItem(STORAGE_KEYS.privacyConsentGiven, '1');
+                localStorage.setItem(STORAGE_KEYS.privacyConsentTimestamp, String(Date.now()));
+              } catch {
+                // ignore storage errors
+              }
+              setCurrentStep(1);
+            }}
               />
 
               <Step1Login
