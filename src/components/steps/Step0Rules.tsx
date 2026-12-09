@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import { playSound } from '../../services/audio';
 import { AppIcon } from '../ui/AppIcon';
@@ -6,7 +6,7 @@ import { AppIcon } from '../ui/AppIcon';
 interface Step0RulesProps {
   active: boolean;
   exiting?: boolean;
-  onAccept: () => void;
+  onAccept: (consentGiven: boolean) => void;
 }
 
 const RULES = [
@@ -17,6 +17,8 @@ const RULES = [
 ];
 
 export const Step0Rules: React.FC<Step0RulesProps> = ({ active, exiting = false, onAccept }) => {
+  const [consentGiven, setConsentGiven] = useState(false);
+
   return (
     <div id="step0" className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full`}>
       <div className="min-h-full w-full flex flex-col justify-center items-center gap-3 p-2 sm:p-4 text-center">
@@ -29,7 +31,7 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({ active, exiting = false,
           >
             <p className="rules-content text-[11px] sm:text-xs leading-relaxed text-left space-y-2 text-slate-100">
               <span className="rules-title block mb-1.5 font-bold text-center pb-1">
-                Oak’s Master Rules
+                Oak's Master Rules
               </span>
               {RULES.map((rule, idx) => (
                 <motion.span
@@ -60,6 +62,28 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({ active, exiting = false,
           </motion.div>
         </div>
 
+        {/* Privacy Policy Consent */}
+        {active && !consentGiven && (
+          <div className="privacy-consent mt-4 text-left sm:text-sm max-w-md">
+            <p className="text-xs text-slate-300 mb-1">
+              By continuing, I agree to the <a href="/privacy-policy" className="text-blue-400 hover:text-blue-300">Privacy Policy</a> and <a href="/terms" className="text-blue-400 hover:text-blue-300">Terms of Service</a>. This includes data collection for gameplay, scoring, and multi-device session management as described in the DPDP Act, 2023.
+            </p>
+            <div className="form-check form-check-inline">
+              <input
+                className="form-check-input"
+                type="checkbox"
+                id="privacyConsent"
+                required
+                checked={consentGiven}
+                onChange={(e) => setConsentGiven(e.target.checked)}
+              />
+              <label className="form-check-label text-xs text-slate-400" htmlFor="privacyConsent">
+                I agree
+              </label>
+            </div>
+          </div>
+        )}
+
         <motion.button
           type="button"
           whileHover={{ scale: 1.025, y: -1 }}
@@ -67,12 +91,13 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({ active, exiting = false,
           transition={{ type: 'spring', stiffness: 450, damping: 24 }}
           onClick={() => {
             playSound('ok');
-            onAccept();
+            onAccept(consentGiven);
           }}
-          className="btn-pokedex oak-ready-button w-full max-w-xs sm:max-w-sm flex items-center justify-center gap-2 py-3 text-xs sm:text-sm shrink-0"
+          className="btn-pokedex oak-ready-button w-full max-w-xs sm:max-w-xs flex items-center justify-center gap-2 py-3 text-xs sm:text-sm shrink-0"
+          disabled={!consentGiven}
         >
           <AppIcon name="check_circle" className="text-base sm:text-lg" />
-          I&apos;M READY, PROFESSOR!
+          {consentGiven ? 'I&apos;M READY, PROFESSOR!' : 'Select I agree first'}
         </motion.button>
       </div>
     </div>
