@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+bun.lockb
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Distribution
+dist/
+dev-dist/
+
+# TypeScript
+*.tsbuildinfo
+*.tscov
+
+# IDE
+.vscode/
+.idea/
+
+# Push work directory
+.push-work/
+
+# Supabase local temp
+supabase/.temp/
+
+# Vercel
+.vercel
+
+# Debug
+.debug/
+
+# Swagger UI
+swagger/
+
+# Production build
+/.next/
+
+# AI Studio metadata & logs
+.aistudio/
+public/assets/aistudio/
+*.log
