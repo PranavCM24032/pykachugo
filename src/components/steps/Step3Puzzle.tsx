@@ -172,6 +172,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
               <motion.button
                 type="button"
                 id="hintRequestBtn"
+                aria-label="Request hint"
                 whileHover={{ scale: 1.05 }}
                 whileTap={{ scale: 0.92 }}
                 transition={{ type: 'spring', stiffness: 450, damping: 24 }}
@@ -196,7 +197,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                     if (e.target.value !== answerValue) playSound('keystroke', 0.14);
                     onAnswerChange(e.target.value);
                   }}
-                  className={`w-full h-full bg-[#070b14] border-2 border-gray-700 rounded-lg px-3 sm:px-4 py-3 text-white text-sm sm:text-base focus:border-green-500 outline-none uppercase min-h-[44px]${
+                  className={`w-full h-full bg-[#070b14] border-2 border-gray-700 rounded-lg px-3 sm:px-4 py-3 text-white text-base sm:text-sm focus:border-green-500 outline-none uppercase min-h-[44px]${
                     shakeAnswer ? ' animate-shake' : ''
                   }`}
                   placeholder="ENTER SOLUTION"
@@ -209,6 +210,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
 
               <motion.button
                 type="submit"
+                aria-label="Submit answer"
                 whileHover={{ scale: 1.04, y: -1 }}
                 whileTap={{ scale: 0.94, y: 2 }}
                 transition={{ type: 'spring', stiffness: 450, damping: 24 }}
@@ -256,7 +258,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                       playSound('ok', 0.26);
                       onConfirmHintRequest();
                     }}
-                    className="bg-yellow-600 text-black font-bold flex-1 py-3 sm:py-4 rounded-lg text-sm sm:text-base hover:bg-yellow-700 transition-colors min-h-[44px]"
+                    className="bg-yellow-600 text-black font-bold flex-1 py-3 sm:py-4 rounded-lg text-sm sm:text-base hover:bg-yellow-700 transition-colors min-h-[44px] cursor-pointer"
                   >
                     PROCEED
                   </motion.button>
@@ -267,7 +269,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                       playSound('cancel', 0.24);
                       onCancelHintRequest();
                     }}
-                    className="bg-gray-800 text-white flex-1 py-3 sm:py-4 rounded-lg text-sm sm:text-base hover:bg-gray-700 transition-colors min-h-[44px]"
+                    className="bg-gray-800 text-white flex-1 py-3 sm:py-4 rounded-lg text-sm sm:text-base hover:bg-gray-700 transition-colors min-h-[44px] cursor-pointer"
                   >
                     CANCEL
                   </motion.button>
@@ -293,7 +295,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                 animate={{ opacity: 1, scale: 1, y: 0 }}
                 exit={{ opacity: 0, scale: 0.94, y: 10 }}
                 transition={{ type: 'spring', stiffness: 360, damping: 26 }}
-                className="text-center relative my-auto max-h-full overflow-y-auto w-full max-w-xs sm:max-w-sm bg-[#111827] border-2 border-amber-500/50 rounded-xl p-4 sm:p-6"
+                className="text-center relative my-auto max-h-full overflow-y-auto w-full max-w-xs sm:max-w-sm bg-[#111827] border-2 border-amber-500/50 rounded-xl p-3.5 sm:p-5"
               >
             <div className="absolute inset-0 bg-gradient-to-br from-[#1c1917] via-[#1b150c] to-[#111827] pointer-events-none">
               <div className="absolute inset-0 flex items-center justify-center opacity-15">

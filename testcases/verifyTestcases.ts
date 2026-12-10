@@ -1406,6 +1406,43 @@ const tests: Record<string, TestFn> = {
     const step3Src = readRepoFile('src/components/steps/Step3Puzzle.tsx');
     assert.equal(step3Src.includes('>Tabs '), false, 'Step 3 tab switch badge must render counts only without "Tabs"');
   },
+
+  'TC-AUDIT-02': () => {
+    // 1. No innerHTML DOM sink in MemePlayerOverlay
+    const memeSrc = readRepoFile('src/components/overlays/MemePlayerOverlay.tsx');
+    assert.equal(memeSrc.includes('innerHTML'), false, 'MemePlayerOverlay must avoid innerHTML assignment');
+    assert.ok(memeSrc.includes('replaceChildren('), 'MemePlayerOverlay must use safe replaceChildren DOM creation');
+
+    // 2. Consistent anti-framing headers in vercel.json
+    const vercelCfg = JSON.parse(readRepoFile('vercel.json')) as {
+      headers?: Array<{ headers?: Array<{ key: string; value: string }> }>;
+    };
+    const rootHeaders = vercelCfg.headers?.[0]?.headers || [];
+    const xfo = rootHeaders.find((h) => h.key.toLowerCase() === 'x-frame-options');
+    assert.equal(xfo?.value, 'DENY');
+
+    // 3. Server-side admin token revocation on logout & SQL RPC
+    const sql = readRepoFile('supabase/schema.sql');
+    assert.ok(sql.includes('FUNCTION public.revoke_admin_session('), 'Missing SQL RPC revoke_admin_session');
+    const dashboardSrc = readRepoFile('src/components/admin/AdminDashboard.tsx');
+    assert.ok(dashboardSrc.includes('clearActiveAdminSession(true);'), 'Admin logout must revoke server session token');
+
+    // 4. Orphaned timer cleanup, token-safe sign-out flush, and scan sign-out race guards
+    const backendSrc = readRepoFile('src/services/gameBackend.ts');
+    assert.ok(backendSrc.includes('clearCurrentPuzzleDebounceTimer();'));
+    assert.ok(backendSrc.includes('clearGameplayTimersForTid('));
+    assert.ok(backendSrc.includes('keepTokenForFlush'));
+    assert.ok(backendSrc.includes('delete overrides.teamsUpsert[cleanEntry.tid]'));
+    assert.ok(backendSrc.includes('delete overrides.puzzlesUpsert[String(norm.id)]'));
+
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.ok(appSrc.includes('isScanStillValid()'), 'handleScanResult must guard post-await updates against sign-out');
+    assert.equal(
+      appSrc.includes("anchorId: ''"),
+      false,
+      'Restore paths must never fabricate empty-anchor repeat-solve deductions'
+    );
+  },
 };
 
 function discoverDocumentedTestIds(): Array<{ id: string; file: string; title: string }> {

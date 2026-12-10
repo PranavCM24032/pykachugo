@@ -468,7 +468,7 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
             whileTap={{ scale: 0.97 }}
             transition={{ type: 'spring', stiffness: 450, damping: 24 }}
             onClick={handleOpenManual}
-            className="w-full flex items-center justify-center py-3.5 text-[10px] sm:text-xs text-slate-500 hover:text-slate-300 font-pixel bg-[#0c111b]/70 border border-slate-700/60 hover:border-slate-600 rounded-xl hover:bg-[#111827]/70 transition-colors uppercase tracking-tighter"
+            className="w-full min-h-[44px] flex items-center justify-center py-3 text-[10px] sm:text-xs text-slate-400 hover:text-slate-200 font-pixel bg-[#0c111b]/70 border border-slate-700/60 hover:border-slate-600 rounded-xl hover:bg-[#111827]/70 transition-colors uppercase tracking-tighter cursor-pointer"
           >
             Manual Override
           </motion.button>
@@ -615,7 +615,7 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
                     handleSubmitManual();
                   }
                 }}
-                className="w-full bg-[#060a14]/90 border border-slate-700/80 rounded-lg px-3.5 py-3 text-white font-mono text-xs sm:text-sm tracking-wider placeholder:text-slate-400 focus:border-blue-500 outline-none uppercase min-h-[44px] transition-colors text-left"
+                className="w-full bg-[#060a14]/90 border border-slate-700/80 rounded-lg px-3.5 py-3 text-white font-mono text-base sm:text-sm tracking-wider placeholder:text-slate-400 focus:border-blue-500 outline-none uppercase min-h-[44px] transition-colors text-left"
                 placeholder="ENTER SIGNAL ID"
                 autoComplete="off"
                 maxLength={50}

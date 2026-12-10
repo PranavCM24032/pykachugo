@@ -11,15 +11,22 @@ INSERT INTO public.game_meta (id, epoch, catalog_version)
 VALUES (1, 1, 1)
 ON CONFLICT (id) DO NOTHING;
 
--- 2. Seed Default Admin Account only if missing (re-running seed preserves customized admin passwords)
+-- 2. Seed Default Admin Account (admin@pykachu.go / pika!123)
 INSERT INTO public.admins (email, password, password_hash, updated_at)
 VALUES (
   'admin@pykachu.go',
   '[HASHED]',
-  crypt('1234', gen_salt('bf', 10)),
+  crypt('pika!123', gen_salt('bf', 10)),
   NOW()
 )
 ON CONFLICT (email) DO NOTHING;
+
+UPDATE public.admins
+SET
+  password = '[HASHED]',
+  password_hash = crypt('pika!123', gen_salt('bf', 10)),
+  updated_at = NOW()
+WHERE LOWER(TRIM(email)) = 'admin@pykachu.go';
 
 -- 3. Seed Game Config (from config.json)
 INSERT INTO public.game_config (id, config)
@@ -93,12 +100,12 @@ ON CONFLICT (memeid) DO UPDATE SET
 -- Import additional teams (e.g. T007–T300) via Admin Console -> Teams -> Import CSV (chunked 25/batch).
 INSERT INTO public.teams (tid, team, email, emails, security_key, team_members)
 VALUES
-  ('T001', 'PRANAV', 'pranavpaunikar16@gmail.com', ARRAY['pranavpaunikar16@gmail.com'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
-  ('T002', 'TEAM1', 'pranavpaunikar58@gmail.com', ARRAY['pranavpaunikar58@gmail.com'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
-  ('T003', 'TEAM2', 'paunikarpranav58@gmail.com', ARRAY['paunikarpranav58@gmail.com'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
-  ('T004', 'TEAM3', 'paunikarmohan68@gmail.com', ARRAY['paunikarmohan68@gmail.com'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
-  ('T005', 'TEAM4', 'auron.sbjitmr@gmail.com', ARRAY['auron.sbjitmr@gmail.com'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
-  ('T006', 'TEAM5', 'pranavpaunikar.ml24@sbjit.edu.in', ARRAY['pranavpaunikar.ml24@sbjit.edu.in'], '[HASHED]', ARRAY['A', 'B', 'C', 'D'])
+  ('T001', 'PRANAV', 'pranav@pykachu.go', ARRAY['pranav@pykachu.go'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
+  ('T002', 'TEAM1', 'team1@pykachu.go', ARRAY['team1@pykachu.go'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
+  ('T003', 'TEAM2', 'team2@pykachu.go', ARRAY['team2@pykachu.go'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
+  ('T004', 'TEAM3', 'team3@pykachu.go', ARRAY['team3@pykachu.go'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
+  ('T005', 'TEAM4', 'team4@pykachu.go', ARRAY['team4@pykachu.go'], '[HASHED]', ARRAY['A', 'B', 'C', 'D']),
+  ('T006', 'TEAM5', 'team5@pykachu.go', ARRAY['team5@pykachu.go'], '[HASHED]', ARRAY['A', 'B', 'C', 'D'])
 ON CONFLICT (tid) DO UPDATE SET
   team = EXCLUDED.team,
   email = EXCLUDED.email,
@@ -318,16 +325,13 @@ ON CONFLICT (id) DO UPDATE SET
   pokemon_name = EXCLUDED.pokemon_name,
   updated_at = NOW();
 
--- 7. ONE-TIME TEAM PASSWORD SETUP (Uncomment, replace <YOUR_TEAM_PASSWORD>, and run once if not importing CSV)
--- Manage admins and team security keys directly in Admin Console -> Admin Accounts / Teams.
-/*
+-- 7. SET SEEDED TEAM PASSWORDS TO 'pika!user'
 UPDATE public.teams
 SET
   security_key = '[HASHED]',
-  security_key_hash = crypt(UPPER('<YOUR_TEAM_PASSWORD>'), gen_salt('bf', 10)),
+  security_key_hash = crypt(UPPER('pika!user'), gen_salt('bf', 10)),
   updated_at = NOW()
 WHERE tid IN ('T001','T002','T003','T004','T005','T006');
-*/
 
 -- Verify seeded teams & hash status (does not print any secrets)
 SELECT

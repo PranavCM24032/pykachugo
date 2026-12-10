@@ -117,7 +117,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
                       if (e.target.value !== email) playSound('keystroke', 0.14);
                       onEmailChange(e.target.value);
                     }}
-                    className={`w-full bg-[#070b14] border border-slate-800 rounded-lg pl-3 pr-10 py-0 text-white focus:border-blue-500 focus:outline-none placeholder-gray-600 transition-colors text-xs sm:text-sm${
+                    className={`w-full bg-[#070b14] border border-slate-800 rounded-lg pl-3 pr-10 py-0 text-white focus:border-blue-500 focus:outline-none placeholder-gray-600 transition-colors text-base sm:text-sm${
                       shakeField === 'email' ? ' animate-shake' : ''
                     }`}
                     placeholder="team@pykachu.go"
@@ -149,7 +149,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
                       setShowForgotKey(true);
                     }}
                     disabled={isSubmitting}
-                    className="text-[9px] sm:text-[10px] text-blue-400 hover:text-blue-300 underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                    className="py-0.5 px-1 text-[9px] sm:text-[10px] text-blue-400 hover:text-blue-300 underline underline-offset-2 cursor-pointer disabled:opacity-50"
                   >
                     Forgot key?
                   </button>
@@ -163,7 +163,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
                       if (e.target.value !== securityKey) playSound('keystroke', 0.14);
                       onSecurityKeyChange(e.target.value);
                     }}
-                    className={`w-full bg-[#070b14] border border-slate-800 rounded-lg pl-3 pr-10 py-0 text-white focus:border-blue-500 focus:outline-none placeholder-gray-600 transition-colors font-mono text-xs sm:text-sm${
+                    className={`w-full bg-[#070b14] border border-slate-800 rounded-lg pl-3 pr-10 py-0 text-white focus:border-blue-500 focus:outline-none placeholder-gray-600 transition-colors font-mono text-base sm:text-sm${
                       shakeField === 'teamSecurityKey' ? ' animate-shake' : ''
                     }`}
                     placeholder="••••"
@@ -249,7 +249,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
               </motion.button>
 
               {onOpenLegalDoc && (
-                <div className="flex items-center justify-center gap-3 pt-0.5 text-[10px] text-slate-400">
+                <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 pt-0.5 text-[10px] text-slate-400">
                   <a
                     href="/terms"
                     onClick={(e) => {
@@ -257,7 +257,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
                       playSound('click');
                       onOpenLegalDoc('terms');
                     }}
-                    className="hover:text-blue-300 underline underline-offset-2 transition-colors"
+                    className="py-1 px-1 hover:text-blue-300 underline underline-offset-2 transition-colors"
                   >
                     Terms &amp; Conditions
                   </a>
@@ -269,7 +269,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
                       playSound('click');
                       onOpenLegalDoc('privacy');
                     }}
-                    className="hover:text-blue-300 underline underline-offset-2 transition-colors"
+                    className="py-1 px-1 hover:text-blue-300 underline underline-offset-2 transition-colors"
                   >
                     Privacy Policy
                   </a>

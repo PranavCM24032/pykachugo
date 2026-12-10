@@ -4,7 +4,11 @@ import { usePWAInstall } from '../../hooks/usePWAInstall';
 import { playSound } from '../../services/audio';
 import { AppIcon } from './AppIcon';
 
-export const PWAInstallButton: React.FC = () => {
+interface PWAInstallButtonProps {
+  onOpenGuide?: (isIOS: boolean) => void;
+}
+
+export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenGuide }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showInstallGuide, setShowInstallGuide] = useState(false);
 
@@ -12,17 +16,25 @@ export const PWAInstallButton: React.FC = () => {
     return null;
   }
 
+  const openGuideModal = () => {
+    if (onOpenGuide) {
+      onOpenGuide(isIOS);
+    } else {
+      setShowInstallGuide(true);
+    }
+  };
+
   const handleClick = async () => {
     if (isInstallable) {
       playSound('ok', 0.26);
       const installed = await install();
       if (!installed) {
-        setShowInstallGuide(true);
+        openGuideModal();
       }
       return;
     }
     playSound('toggle', 0.24);
-    setShowInstallGuide(true);
+    openGuideModal();
   };
 
   return (
@@ -31,7 +43,7 @@ export const PWAInstallButton: React.FC = () => {
         type="button"
         onClick={() => void handleClick()}
         title={isIOS ? 'Install on iPhone / iPad' : 'Install Pykachu Go for offline play'}
-        className="flex items-center gap-1.5 rounded-full border border-blue-400/50 bg-slate-900 min-h-[36px] px-3 py-1 text-[10px] font-bold tracking-wider text-blue-300 uppercase shadow-sm transition-colors hover:border-blue-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+        className="flex items-center gap-1 rounded-full border border-blue-400/50 bg-slate-900 min-h-[38px] sm:min-h-[36px] px-2.5 sm:px-3 py-1 text-[9px] sm:text-[10px] font-bold tracking-wider text-blue-300 uppercase shadow-sm transition-colors hover:border-blue-400 hover:bg-slate-800 hover:text-white cursor-pointer shrink-0"
       >
         {isIOS && !isInstallable ? (
           <AppIcon name="ios_share" className="text-xs leading-none" />
@@ -41,7 +53,7 @@ export const PWAInstallButton: React.FC = () => {
         <span>Install</span>
       </button>
 
-      {showInstallGuide && (
+      {!onOpenGuide && showInstallGuide && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center bg-[#070b14]/95 p-4 overscroll-contain">
           <div className="w-full max-w-xs rounded-xl border border-blue-500/40 bg-slate-950 p-5 text-left shadow-2xl">
             <div className="flex items-center gap-2 mb-2">

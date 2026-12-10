@@ -192,7 +192,9 @@ export const MemePlayerOverlay: React.FC<MemePlayerOverlayProps> = ({
           }
           destroyPlayer();
           // Ensure fresh child div for YT.Player replacement
-          playerMountRef.current.innerHTML = '<div id="memePlayerDiv"></div>';
+          const playerMountDiv = document.createElement('div');
+          playerMountDiv.id = 'memePlayerDiv';
+          playerMountRef.current.replaceChildren(playerMountDiv);
           fitMemePlayer();
 
           playerRef.current = new window.YT.Player('memePlayerDiv', {
@@ -305,7 +307,7 @@ export const MemePlayerOverlay: React.FC<MemePlayerOverlayProps> = ({
               playSound('cancel', 0.25);
               onClose();
             }}
-            className="btn-pokedex pointer-events-auto flex items-center justify-center gap-2 py-3 px-6 text-sm sm:text-base"
+            className="btn-pokedex pointer-events-auto flex items-center justify-center gap-2 py-2.5 px-4 sm:py-3 sm:px-6 text-[10px] sm:text-xs"
           >
             <AppIcon name="arrow_back" className="text-base sm:text-lg" />
             BACK TO SCANNER

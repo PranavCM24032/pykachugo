@@ -100,7 +100,7 @@ export const StartCodeStep: React.FC<StartCodeStepProps> = ({
                   if (e.target.value !== unlockCode) playSound('keystroke', 0.14);
                   onUnlockCodeChange(e.target.value);
                 }}
-                className={`w-full bg-[#070b14] border-2 border-gray-800 rounded-xl pl-3 pr-9 sm:pr-10 py-2.5 sm:py-3 text-white focus:border-yellow-500 focus:outline-none placeholder-gray-600 uppercase transition-colors text-xs sm:text-sm${
+                className={`w-full bg-[#070b14] border-2 border-gray-800 rounded-xl pl-3 pr-9 sm:pr-10 py-2.5 sm:py-3 text-white focus:border-yellow-500 focus:outline-none placeholder-gray-600 uppercase transition-colors text-base sm:text-sm${
                   shakeInput ? ' animate-shake' : ''
                 }`}
                 placeholder="ENCRYPTION KEY"
@@ -147,6 +147,7 @@ export const StartCodeStep: React.FC<StartCodeStepProps> = ({
 
             <motion.button
               type="button"
+              aria-label="Back to scanner"
               whileHover={{ scale: 1.03 }}
               whileTap={{ scale: 0.95 }}
               transition={{ type: 'spring', stiffness: 450, damping: 24 }}
@@ -154,7 +155,7 @@ export const StartCodeStep: React.FC<StartCodeStepProps> = ({
                 playSound('cancel', 0.25);
                 onBack();
               }}
-              className="flex-1 bg-[#1e293b] border-2 border-gray-700 rounded-xl flex items-center justify-center text-gray-300 hover:text-white transition-colors py-2.5 sm:py-3"
+              className="flex-1 min-h-[44px] min-w-[44px] bg-[#1e293b] border-2 border-gray-700 rounded-xl flex items-center justify-center text-gray-300 hover:text-white transition-colors py-2.5 sm:py-3 cursor-pointer"
             >
               <AppIcon name="arrow_back" className="text-base sm:text-lg md:text-xl" />
             </motion.button>

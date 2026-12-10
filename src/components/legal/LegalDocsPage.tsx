@@ -13,43 +13,53 @@ interface LegalDocsPageProps {
 const TERMS_SECTIONS = [
   {
     id: 'acceptance',
-    title: '1. Acceptance of Terms',
+    title: '1. Acceptance & Team Registration',
     body: [
-      'By checking "I agree" and continuing into Pykachu Go, your team agrees to follow these Terms & Conditions, Oak’s Master Rules, and all event rules set by the organizers.',
-      'Access to the puzzle terminal, QR scanner, and leaderboard scoring requires your explicit agreement before sign-in.',
+      'Team registration details are collected through the official event Google Form and entered into Pykachu Go by event administrators to create team accounts and issue login access.',
+      'By ticking the consent checkbox and continuing into Pykachu Go, your team agrees to follow these Terms & Conditions, Oak’s Master Rules, and all instructions issued by the event organizers and admins.',
+      'Access to the puzzle terminal, QR scanner, and official scoring requires your explicit acceptance prior to sign-in.',
     ],
   },
   {
     id: 'fair-play',
-    title: '2. Fair Play & Anti-Cheat Rules',
+    title: '2. Tab-Switch Auto-Block & Fair Play',
     body: [
-      'Teams must solve Python and C++ challenges independently without sharing security keys, start codes, QR links, or answers with other teams.',
-      'Switching tabs, minimizing the browser, or leaving an active puzzle screen triggers Officer Jenny’s tab-switch monitor. Exceeding the allowed tab-switch limit results in an automatic penalty or server-side team block.',
-      'Automated scripts, brute-forcing answers, tampering with local storage, or bypassing QR sector locks is strictly prohibited.',
+      'Tab Switching Means Auto-Block: Switching browser tabs, minimizing the app, split-screening, or leaving an active puzzle triggers Officer Jenny’s tab-switch monitor. Exceeding the tab-switch limit results in automatic server-side blocking (auto-block) and disqualification from the round.',
+      'No Cheating or Key Sharing: Teams must solve Python and C++ challenges independently without sharing security keys, start codes, QR links, or answers with other teams.',
+      'Automated scripts, brute-forcing answers, tampering with browser storage, or bypassing QR sector locks is strictly prohibited.',
     ],
   },
   {
-    id: 'scoring',
-    title: '3. Scoring, Hints & Penalties',
+    id: 'qr-conduct',
+    title: '3. QR Protection & Campus Conduct',
     body: [
-      'All official team scores are calculated and stored on the backend server. Local browser caches only preserve progress during brief network drops.',
-      'Using hints applies the configured cooldown and time/score penalty. Wrong attempts apply a -5% penalty per wrong submission, repeat solves incur repeat penalties, and exiting an active puzzle applies the exit penalty.',
+      'Do Not Tear or Tamper With QR Codes: Tearing, peeling, removing, hiding, moving, scanning from photos shared by others, or damaging any event QR code is strictly forbidden and results in immediate disqualification.',
+      'No Misbehavior Allowed: Respectful conduct is mandatory at all times. Any misbehavior with event volunteers, faculty, organizers, or fellow participants, or causing disruption on campus, will lead to immediate team block and removal from the event.',
     ],
   },
   {
     id: 'device-lock',
-    title: '4. Single-Device Session Lock',
+    title: '4. Multi-Device Login Not Allowed',
     body: [
-      'Each team account is locked to one active device per session. Logging in on another device without signing out will be blocked.',
-      'To switch devices, sign out while online using the Power LED button so your device lock is released, or ask an event administrator for help.',
+      'Each team account is strictly restricted to a single active device (1 team, 1 device). Multi-device login or account sharing across phones/laptops is not allowed and will be blocked automatically.',
+      'To switch devices legitimately, sign out while online using the Power LED button so your device lock is released, or request assistance from an Event Admin.',
     ],
   },
   {
-    id: 'availability',
-    title: '5. Offline Sync & Organizer Decisions',
+    id: 'scoring',
+    title: '5. Scoring, Winner Announcement & College Docs',
     body: [
-      'If your internet connection drops, submissions are queued locally and synced automatically once you are back online. Please wait for sync completion before signing out.',
-      'Event organizers reserve the right to inspect activity logs, adjust scores for rule violations, and make final leaderboard decisions.',
+      'All official team scores are calculated on the backend server. Hints apply processing delays/penalties, wrong answers apply a -5% penalty per wrong attempt, repeat solves incur repeat penalties, and exiting an active puzzle applies the exit penalty.',
+      'After the event concludes, final winners are announced on the basis of verified gameplay performance, completion, official scores, and rule compliance.',
+      'Team registration details, participation logs, and final results are used to document the event for official college records, reports, certificates, and winner recognition.',
+    ],
+  },
+  {
+    id: 'admin-authority',
+    title: '6. Ultimate & Final Decision of the Admin',
+    body: [
+      'The ultimate decision regarding rule interpretation, auto-blocks, QR tampering, misconduct, score adjustments, tie-breakers, technical issues, and final winner announcements rests solely with the Event Admin.',
+      'Every decision taken by the Admin is final, absolute, and binding—no participant or team may challenge, contest, override, or cross the Admin’s decision.',
     ],
   },
 ];
@@ -57,19 +67,20 @@ const TERMS_SECTIONS = [
 const PRIVACY_SECTIONS = [
   {
     id: 'data-collected',
-    title: '1. Information We Collect',
+    title: '1. Data Flow & Information We Collect',
     body: [
-      'Account Details: Team Login ID (email), team name, chosen coding language (Python or C++), and selected mission sector.',
-      'Gameplay Telemetry: Puzzle solve records, timestamps, hint usage, wrong attempts, tab-switch counts, server-synced scores, and a generated device ID for single-device session enforcement.',
-      'Consent Record: Local storage flags recording that you checked "I agree" along with the acceptance timestamp.',
+      'Google Form Registration Data: Participant and team registration details submitted via the official event Google Form are collected by organizers and entered into Pykachu Go by administrators to register teams and enable sign-in.',
+      'Account & Gameplay Telemetry: Team Login ID (email), team name, chosen coding language (Python or C++), selected mission sector, puzzle solve records, timestamps, hint usage, wrong attempts, tab-switch counts, server-synced scores, and a generated device ID for single-device session enforcement.',
+      'Consent Record: Local browser flags recording that you ticked the consent checkbox along with the acceptance timestamp.',
     ],
   },
   {
     id: 'purpose',
     title: '2. How We Use Your Data',
     body: [
-      'Your data is used strictly to authenticate your team, unlock assigned puzzle tracks, prevent multi-device sharing, compute official scores and penalties, and restore progress after refreshes or network drops.',
-      'We do not sell participant data, show third-party ads, or use cross-site advertising trackers.',
+      'Event Execution & Winner Selection: Your registered team data and gameplay telemetry are used to authenticate your team, unlock assigned puzzle tracks, prevent multi-device sharing, compute official scores and penalties, and announce final winners after the event based on verified gameplay.',
+      'College Event Documentation: Following the conclusion of the event, submitted team details, participation records, and final event outcomes are used to document the event in official college records, reports, attendance/participation logs, and winner archives.',
+      'We do not sell participant data, display third-party ads, or use cross-site advertising trackers.',
     ],
   },
   {
@@ -82,17 +93,18 @@ const PRIVACY_SECTIONS = [
   },
   {
     id: 'dpdp',
-    title: '4. Data Protection (DPDP Act, 2023)',
+    title: '4. Data Protection & Retention (DPDP Act, 2023)',
     body: [
-      'In line with the Digital Personal Data Protection Act, 2023, we collect only the minimum data needed to operate Pykachu Go.',
-      'Start codes and answer digests use SHA-256 verification over HTTPS. Event telemetry is retained only for the active event epoch and cleared when administrators reset the event.',
+      'In line with the Digital Personal Data Protection Act, 2023, we collect only the minimum data needed to operate Pykachu Go, announce event winners, and complete official college documentation.',
+      'Start codes and answer digests use SHA-256 verification over HTTPS. Active game telemetry is cleared when administrators reset an event epoch, while registered participation details and final results may be retained for official college event documentation.',
     ],
   },
   {
     id: 'rights',
-    title: '5. Participant Rights & Contact',
+    title: '5. Participant Rights & Admin Authority',
     body: [
-      'You may request review or correction of your team details, release of a device session lock, or removal of team records after the event concludes by contacting the event administrators.',
+      'You may request review or correction of your team registration details, release of a device session lock, or removal of non-archival records after college documentation concludes by contacting an Event Admin.',
+      'All event disputes, eligibility checks, score reviews, and final winner determinations are governed exclusively by the Event Admin. The Admin’s ultimate decision is final and binding and cannot be crossed.',
     ],
   },
 ];
@@ -122,39 +134,28 @@ export const LegalDocsPage: React.FC<LegalDocsPageProps> = ({
   const sections = activeTab === 'terms' ? TERMS_SECTIONS : PRIVACY_SECTIONS;
 
   const documentCard = (
-    <div className="w-full max-w-3xl mx-auto flex flex-col max-h-full bg-[#eceff4] text-black border border-neutral-300 rounded-lg shadow-lg overflow-hidden text-left font-sans">
+    <div className="w-full h-full max-w-3xl mx-auto flex flex-col bg-[#eceff4] text-black border border-neutral-300 rounded-lg shadow-lg overflow-hidden text-left font-sans">
       {/* Simple Soft-Grey & Black-Ink Header */}
-      <div className="shrink-0 px-4 py-3 sm:px-6 sm:py-4 bg-[#e5e7eb] border-b border-neutral-300 flex items-center justify-between gap-3">
-        <div>
-          <h1 className="text-base sm:text-lg font-bold text-black tracking-tight">
+      <div className="shrink-0 px-3 py-2.5 sm:px-5 sm:py-3.5 bg-[#e5e7eb] border-b border-neutral-300 flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h1 className="text-sm sm:text-base font-bold text-black tracking-tight leading-snug truncate">
             Pykachu Go — {activeTab === 'terms' ? 'Terms & Conditions' : 'Privacy Policy'}
           </h1>
-          <p className="text-xs text-neutral-700">
+          <p className="text-[11px] sm:text-xs text-neutral-700 truncate">
             DPDP Act, 2023 &amp; Event Participation Guidelines
           </p>
         </div>
-
-        <button
-          type="button"
-          onClick={() => {
-            playSound('click');
-            onClose();
-          }}
-          className="px-3 py-1.5 rounded border border-neutral-400 bg-[#f3f4f6] hover:bg-neutral-200 text-black text-xs sm:text-sm font-medium cursor-pointer shrink-0"
-        >
-          {mode === 'page' ? 'Back to Game' : 'Close'}
-        </button>
       </div>
 
       {/* Simple Tabs */}
-      <div className="shrink-0 px-4 sm:px-6 py-2.5 bg-[#e5e7eb]/70 border-b border-neutral-300 flex items-center gap-2">
+      <div className="shrink-0 px-3 sm:px-5 py-2 bg-[#e5e7eb]/70 border-b border-neutral-300 flex flex-wrap items-center gap-1.5 sm:gap-2">
         <button
           type="button"
           onClick={() => {
             playSound('click');
             setActiveTab('terms');
           }}
-          className={`px-3.5 py-1.5 rounded text-xs sm:text-sm font-semibold border cursor-pointer transition-colors ${
+          className={`px-2.5 sm:px-3.5 py-1.5 min-h-[36px] rounded text-[11px] sm:text-xs font-semibold border cursor-pointer transition-colors ${
             activeTab === 'terms'
               ? 'bg-black text-white border-black'
               : 'bg-[#f3f4f6] text-black border-neutral-300 hover:bg-neutral-200'
@@ -168,7 +169,7 @@ export const LegalDocsPage: React.FC<LegalDocsPageProps> = ({
             playSound('click');
             setActiveTab('privacy');
           }}
-          className={`px-3.5 py-1.5 rounded text-xs sm:text-sm font-semibold border cursor-pointer transition-colors ${
+          className={`px-2.5 sm:px-3.5 py-1.5 min-h-[36px] rounded text-[11px] sm:text-xs font-semibold border cursor-pointer transition-colors ${
             activeTab === 'privacy'
               ? 'bg-black text-white border-black'
               : 'bg-[#f3f4f6] text-black border-neutral-300 hover:bg-neutral-200'
@@ -179,13 +180,13 @@ export const LegalDocsPage: React.FC<LegalDocsPageProps> = ({
       </div>
 
       {/* Clean Near-White Grey Scrollable Text with Black Ink */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:px-6 sm:py-5 bg-[#eceff4] text-black space-y-5">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 sm:px-5 sm:py-4 bg-[#eceff4] text-black space-y-4">
         {sections.map((section) => (
-          <section key={section.id} className="space-y-1.5 border-b border-neutral-300 pb-4 last:border-b-0 last:pb-0">
-            <h2 className="text-sm sm:text-base font-bold text-black">
+          <section key={section.id} className="space-y-1.5 border-b border-neutral-300 pb-3.5 last:border-b-0 last:pb-0">
+            <h2 className="text-xs sm:text-sm font-bold text-black">
               {section.title}
             </h2>
-            <div className="space-y-1.5 text-xs sm:text-sm leading-relaxed text-neutral-900">
+            <div className="space-y-1.5 text-[11px] sm:text-xs leading-relaxed text-neutral-900">
               {section.body.map((paragraph, index) => (
                 <p key={index}>{paragraph}</p>
               ))}
@@ -195,8 +196,8 @@ export const LegalDocsPage: React.FC<LegalDocsPageProps> = ({
       </div>
 
       {/* Simple Footer */}
-      <div className="shrink-0 px-4 py-3 sm:px-6 bg-[#e5e7eb] border-t border-neutral-300 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-xs text-neutral-700">
+      <div className="shrink-0 px-3 py-2.5 sm:px-5 bg-[#e5e7eb] border-t border-neutral-300 flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[11px] sm:text-xs text-neutral-700">
           Pykachu Go · Effective 2026
         </span>
 
@@ -207,9 +208,9 @@ export const LegalDocsPage: React.FC<LegalDocsPageProps> = ({
               playSound('click');
               onClose();
             }}
-            className="px-3.5 py-1.5 rounded border border-neutral-400 bg-[#f3f4f6] hover:bg-neutral-200 text-black text-xs sm:text-sm font-medium cursor-pointer"
+            className="px-3 py-1.5 min-h-[36px] rounded border border-neutral-400 bg-[#f3f4f6] hover:bg-neutral-200 text-black text-xs sm:text-sm font-medium cursor-pointer"
           >
-            {mode === 'page' ? 'Return to App' : 'Back'}
+            Back
           </button>
 
           {onAgreeAndReturn && (
@@ -219,7 +220,7 @@ export const LegalDocsPage: React.FC<LegalDocsPageProps> = ({
                 playSound('ok');
                 onAgreeAndReturn();
               }}
-              className="px-4 py-1.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-semibold cursor-pointer"
+              className="px-3 sm:px-4 py-1.5 min-h-[36px] rounded bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-semibold cursor-pointer"
             >
               I Agree &amp; Return
             </button>
@@ -235,9 +236,9 @@ export const LegalDocsPage: React.FC<LegalDocsPageProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={activeTab === 'terms' ? 'Terms and Conditions' : 'Privacy Policy'}
-        className="fixed inset-0 z-[140] bg-black/60 flex items-center justify-center p-2.5 sm:p-6"
+        className="absolute inset-0 z-[170] bg-[#050810]/85 flex items-center justify-center p-2 sm:p-3.5 overscroll-contain"
       >
-        <div className="w-full h-full max-h-[90dvh] flex items-center justify-center">
+        <div className="w-full h-full flex items-center justify-center min-h-0">
           {documentCard}
         </div>
       </div>

@@ -274,23 +274,26 @@ export default function App() {
     );
   }
 
-  if (legalRoute !== null) {
-    return (
-      <LegalDocsPage
-        initialTab={legalRoute}
-        mode="page"
-        onClose={() => {
-          window.history.pushState({}, '', '/');
-          setLegalRoute(null);
-        }}
-      />
-    );
-  }
-
-  return <PokedexGameApp />;
+  return (
+    <PokedexGameApp
+      initialLegalRoute={legalRoute}
+      onClearLegalRoute={() => {
+        window.history.pushState({}, '', '/');
+        setLegalRoute(null);
+      }}
+    />
+  );
 }
 
-const PokedexGameApp: React.FC = () => {
+interface PokedexGameAppProps {
+  initialLegalRoute: LegalDocTab | null;
+  onClearLegalRoute: () => void;
+}
+
+const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
+  initialLegalRoute,
+  onClearLegalRoute,
+}) => {
   // Static config (never fetched from Supabase) & lightweight navigation index
   const config = useMemo(() => getGameConfig(), []);
   const gameplayConfig = useMemo(() => getGameplayConfig(), []);
@@ -330,8 +333,23 @@ const PokedexGameApp: React.FC = () => {
     reason: 'inapp' | 'permission';
   }>({ visible: false, reason: 'permission' });
   const [activeMeme, setActiveMeme] = useState<MemeEntry | null>(null);
-  const [legalModalTab, setLegalModalTab] = useState<LegalDocTab | null>(null);
+  const [legalModalTab, setLegalModalTab] = useState<LegalDocTab | null>(initialLegalRoute);
+  const [installGuideState, setInstallGuideState] = useState<{
+    visible: boolean;
+    isIOS: boolean;
+  }>({ visible: false, isIOS: false });
   const [externalConsentTick, setExternalConsentTick] = useState(0);
+
+  useEffect(() => {
+    setLegalModalTab(initialLegalRoute);
+  }, [initialLegalRoute]);
+
+  const handleCloseLegalModal = useCallback(() => {
+    setLegalModalTab(null);
+    if (initialLegalRoute !== null) {
+      onClearLegalRoute();
+    }
+  }, [initialLegalRoute, onClearLegalRoute]);
 
   // Team & Session State
   const [currentTeam, setCurrentTeam] = useState('');
@@ -1540,15 +1558,9 @@ const PokedexGameApp: React.FC = () => {
                   : remoteGameplay?.activeRepeatAnchor?.puzzleId === Number(restoredPuzzle.id)
                     ? remoteGameplay.activeRepeatAnchor
                     : null;
-              const isSolvedRestore = restoredSolved.some((s) => Number(s) === Number(restoredPuzzle.id));
-              repeatEntryDeductedRef.current = restoredAnchor
-                ? restoredAnchor
-                : isSolvedRestore
-                  ? {
-                      puzzleId: Number(restoredPuzzle.id),
-                      amount: Math.round(Math.max(0, Number(restoredPuzzle.points || 0)) * 100) / 100,
-                      anchorId: '',
-                    }
+              repeatEntryDeductedRef.current =
+                restoredAnchor && restoredAnchor.anchorId
+                  ? restoredAnchor
                   : null;
               setPuzzleStartMs(
                 nbEntry?.startedAt && nbEntry.startedAt > 0 ? nbEntry.startedAt : Date.now()
@@ -2371,11 +2383,11 @@ const PokedexGameApp: React.FC = () => {
 
       if (isAlreadySolved && repeatPenalty > 0) {
         if (opts?.isRestore) {
-          // Restoring an already-active repeat puzzle session: preserve anchor & avoid double-charging
+          // Restoring an already-active repeat puzzle session: preserve verified anchor only
           repeatEntryDeductedRef.current =
-            opts.restoredRepeatAnchor?.puzzleId === pid
+            opts.restoredRepeatAnchor?.puzzleId === pid && opts.restoredRepeatAnchor.anchorId
               ? opts.restoredRepeatAnchor
-              : { puzzleId: pid, amount: repeatPenalty, anchorId: '' };
+              : null;
         } else {
           // Entering an already-solved puzzle immediately counts & deducts as Repeat Solve (-1x)
           const lvlTag = Number(puzzle.level) === 2 ? 'L2' : Number(puzzle.level) === 3 ? 'L3' : 'L1';
@@ -3247,14 +3259,21 @@ const PokedexGameApp: React.FC = () => {
         return;
       }
 
+      const scanTid = currentTeamTidRef.current.trim().toUpperCase();
+      const scanSignOutEpoch = signOutAttemptRef.current;
+      const isScanStillValid = () =>
+        signOutAttemptRef.current === scanSignOutEpoch &&
+        (!scanTid || currentTeamTidRef.current.trim().toUpperCase() === scanTid);
+
       scanPendingRef.current = true;
       void (async () => {
         try {
           const catalog = await retrieveAndCacheStarterPackOnLogin({
-            tid: currentTeamTid || 'GUEST',
+            tid: scanTid || 'GUEST',
             sessionId,
             epoch,
           });
+          if (!isScanStillValid()) return;
 
           let effEpoch = epoch;
           let effScore = scoreRef.current;
@@ -3293,6 +3312,7 @@ const PokedexGameApp: React.FC = () => {
 
           // 1. Check meme library directly from IndexedDB
           const matchedMeme = await getCachedMemeById(catalog.epoch, code);
+          if (!isScanStillValid()) return;
           if (matchedMeme) {
             playSound('success');
             setActiveMeme(matchedMeme);
@@ -3301,20 +3321,23 @@ const PokedexGameApp: React.FC = () => {
 
           // 2. Check puzzle catalog directly from IndexedDB (by_epoch_linkid index)
           let matchedPuzzle = await getCachedPuzzleByLinkId(catalog.epoch, code);
+          if (!isScanStillValid()) return;
 
           // 2b. If player scanned next QR before background track preload finished, await in-flight/missing pools cleanly
           if (!matchedPuzzle) {
             await awaitPendingLinkedPoolsForEpoch(catalog.epoch);
+            if (!isScanStillValid()) return;
             matchedPuzzle = await getCachedPuzzleByLinkId(catalog.epoch, code);
             if (!matchedPuzzle) {
               const refreshed = await hydrateMissingTrackPoolsForScan({
                 epoch: catalog.epoch,
-                tid: currentTeamTid || 'GUEST',
+                tid: scanTid || 'GUEST',
                 sessionId,
                 catalogVersion: catalog.catalogVersion,
                 solvedIds: effSolved,
                 unlockedIds: effUnlocked,
               });
+              if (!isScanStillValid()) return;
               if (refreshed.length > 0) {
                 activeSummaries = refreshed;
                 setPuzzleSummaries(refreshed);
@@ -3322,6 +3345,7 @@ const PokedexGameApp: React.FC = () => {
               matchedPuzzle = await getCachedPuzzleByLinkId(catalog.epoch, code);
             }
           }
+          if (!isScanStillValid()) return;
 
           if (!matchedPuzzle) {
             showToast('Wrong QR, Don\'t jump', 'error');
@@ -3356,7 +3380,7 @@ const PokedexGameApp: React.FC = () => {
             showToast(gateMsg, 'error');
             playSound('error');
             void recordPuzzleEventToDb({
-              tid: currentTeamTid,
+              tid: scanTid,
               teamName: currentTeam,
               mission: currentMissionLevel,
               language: currentLanguage,
@@ -3391,13 +3415,13 @@ const PokedexGameApp: React.FC = () => {
               void preloadLinkedPuzzlePool({
                 rootPuzzleId: matchedPuzzle.id,
                 startCodeDigest: matchedPuzzle.startCodeDigest,
-                tid: currentTeamTid || 'GUEST',
+                tid: scanTid || 'GUEST',
                 sessionId,
                 epoch: catalog.epoch,
                 catalogVersion: catalog.catalogVersion,
               })
                 .then((poolRes) => {
-                  if (poolRes && poolRes.summaries.length > 0) {
+                  if (isScanStillValid() && poolRes && poolRes.summaries.length > 0) {
                     setPuzzleSummaries(poolRes.summaries);
                     catalogVersionRef.current = poolRes.catalogVersion;
                   }
@@ -3405,6 +3429,7 @@ const PokedexGameApp: React.FC = () => {
                 .catch(() => {});
             }
             await preparePuzzleAttackAssets(matchedPuzzle);
+            if (!isScanStillValid()) return;
             activatePuzzle(matchedPuzzle, undefined, {
               epochOverride: effEpoch,
               scoreOverride: effScore,
@@ -3416,6 +3441,7 @@ const PokedexGameApp: React.FC = () => {
             setCurrentStep(3);
           }
         } catch (err) {
+          if (!isScanStillValid()) return;
           const msg =
             err instanceof Error && err.message.trim().length <= 36
               ? err.message
@@ -3975,11 +4001,23 @@ const PokedexGameApp: React.FC = () => {
     setSignOutCanAnyway(true);
     playSound(blockedMessage ? 'error' : 'click');
     if ('vibrate' in navigator) navigator.vibrate(blockedMessage ? [80, 40, 80] : 40);
-    if (!skipRemoteFlush && !blockedMessage) {
-      void flushPendingGameplayState(currentTeamTid);
-      void flushPendingSubmissions(true);
+    const signOutTid = currentTeamTid.trim().toUpperCase();
+    if (!skipRemoteFlush && !blockedMessage && signOutTid) {
+      clearActiveTeamSession(signOutTid, { keepTokenForFlush: true, scrubPersistentAuth: true });
+      void Promise.race([
+        Promise.allSettled([
+          flushPendingGameplayState(signOutTid),
+          flushPendingSubmissions(true),
+        ]),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
+      ]).finally(() => {
+        if (currentTeamTidRef.current.trim().toUpperCase() !== signOutTid) {
+          clearActiveTeamSession(signOutTid);
+        }
+      });
+    } else {
+      clearActiveTeamSession(signOutTid);
     }
-    clearActiveTeamSession(currentTeamTid);
     starterRootIdRef.current = 0;
     starterKeyDigestRef.current = '';
     starterRawCodeRef.current = '';
@@ -4270,10 +4308,8 @@ const PokedexGameApp: React.FC = () => {
   }, [isLoggedIn, currentStep, epoch, currentTeamTid, sessionId, showToast]);
 
   // Derived HUD strings
-  const hudLevel =
-    isLoggedIn && currentMissionLevel
-      ? (currentMissionLevel.split('_')[0] || 'L1').replace('L', '').padStart(2, '0')
-      : '00';
+  const hudPointsValue = isLoggedIn ? Math.round(score * 100) / 100 : 0;
+  const hudPoints = `${hudPointsValue} PTS`;
   const hudType =
     isLoggedIn && currentMissionLevel
       ? currentMissionLevel.split('_')[1] || 'NORMAL'
@@ -4290,9 +4326,9 @@ const PokedexGameApp: React.FC = () => {
       <div className="pokedex-viewport bg-[#050810] font-mono overflow-x-hidden touch-manipulation">
       <div className="pokedex-shell flex flex-col">
         {/* Top Header Section */}
-        <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-1.5 sm:gap-3 mb-1.5 sm:mb-3 px-1 sm:px-2 pt-0.5 sm:pt-1 flex-shrink-0">
+        <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-1.5 sm:gap-3 mb-1 sm:mb-2.5 px-1 sm:px-2 pt-0.5 sm:pt-1 flex-shrink-0">
           {/* Blue Camera Orb */}
-          <div className="justify-self-start w-[clamp(38px,9.5vmin,60px)] h-[clamp(38px,9.5vmin,60px)] rounded-full flex items-center justify-center relative flex-shrink-0">
+          <div className="justify-self-start w-[clamp(36px,9vmin,58px)] h-[clamp(36px,9vmin,58px)] rounded-full flex items-center justify-center relative flex-shrink-0">
             <div className="absolute -inset-1 bg-blue-400/30 rounded-full blur-sm"></div>
             <div className="absolute inset-0 rounded-full bg-gradient-to-br from-blue-400 via-blue-500 to-blue-600 border-2 sm:border-[3px] md:border-4 border-white shadow-[inset_0_-4px_8px_rgba(0,0,0,0.3),inset_0_4px_8px_rgba(255,255,255,0.2),0_4px_12px_rgba(0,0,0,0.4)] overflow-hidden">
               <div className="absolute inset-0 rounded-full bg-gradient-to-br from-transparent via-blue-300/20 to-transparent"></div>
@@ -4319,7 +4355,7 @@ const PokedexGameApp: React.FC = () => {
                 className="brand-go select-none pointer-events-none"
               />
             </div>
-            <p className="brand-tagline text-[10px] sm:text-xs md:text-sm text-slate-200 font-medium text-center">
+            <p className="brand-tagline text-[9.5px] min-[370px]:text-[10px] sm:text-xs md:text-sm text-slate-200 font-medium text-center whitespace-nowrap truncate">
               Decode Code. Capture Pikachu.
             </p>
           </div>
@@ -4367,12 +4403,13 @@ const PokedexGameApp: React.FC = () => {
             {/* Full-Width Minimal Internal Status HUD */}
             <div className="internal-status-bar">
               <div
-                id="statusLvl"
+                id="statusPoints"
                 className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'} !p-0 !gap-1`}
+                title="Team Points"
               >
                 <AppIcon name="analytics" className="text-xs sm:text-sm" />
-                <span id="teamLevelDisplay" className="status-val text-[10px] sm:text-[11px]">
-                  {hudLevel}
+                <span id="teamPointsDisplay" className="status-val tabular-nums text-[10px] sm:text-[11px]">
+                  {hudPoints}
                 </span>
               </div>
 
@@ -4610,6 +4647,70 @@ const PokedexGameApp: React.FC = () => {
                 />
               )}
             </Suspense>
+
+            {legalModalTab !== null && (
+              <LegalDocsPage
+                initialTab={legalModalTab}
+                mode="modal"
+                onClose={handleCloseLegalModal}
+                onAgreeAndReturn={
+                  currentStep === 0 && initialLegalRoute === null
+                    ? () => {
+                        setExternalConsentTick((n) => n + 1);
+                        handleCloseLegalModal();
+                      }
+                    : undefined
+                }
+              />
+            )}
+
+            {installGuideState.visible && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Install Offline App"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) {
+                    setInstallGuideState((prev) => ({ ...prev, visible: false }));
+                  }
+                }}
+                className="absolute inset-0 z-[175] flex items-center justify-center bg-[#070b14]/92 p-3 sm:p-4 overscroll-contain"
+              >
+                <div className="w-full max-w-xs max-h-full overflow-y-auto rounded-xl border border-blue-500/40 bg-slate-950 p-4 sm:p-5 text-left shadow-2xl">
+                  <div className="flex items-center gap-2 mb-2">
+                    <AppIcon name="install_mobile" className="text-xl text-blue-400" />
+                    <h3 className="font-pixel text-[11px] sm:text-xs text-blue-300 uppercase">
+                      Install Offline App
+                    </h3>
+                  </div>
+                  {installGuideState.isIOS ? (
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      1. Tap the <strong className="text-white">Share</strong> icon in Safari&apos;s toolbar.
+                      <br />
+                      2. Scroll down and select <strong className="text-white">Add to Home Screen</strong>.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-slate-300 leading-relaxed">
+                      1. Open your browser menu (<strong className="text-white">⋮</strong>) or click the{' '}
+                      <strong className="text-white">Install</strong> icon in the address bar.
+                      <br />
+                      2. Select <strong className="text-white">Install Pykachu Go</strong> /{' '}
+                      <strong className="text-white">Add to Home Screen</strong>.
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playSound('ok', 0.25);
+                      setInstallGuideState((prev) => ({ ...prev, visible: false }));
+                    }}
+                    className="btn-pokedex mt-4 w-full py-2 text-xs"
+                  >
+                    GOT IT
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
           <WrongAnswerGlassFx
             active={currentStep === 3}
@@ -4625,11 +4726,8 @@ const PokedexGameApp: React.FC = () => {
         </div>
 
         {/* Compact Auxiliary Interface */}
-        <div
-          className="flex justify-between items-center mt-1 sm:mt-1.5 px-1 sm:px-1.5 flex-shrink-0 gap-2"
-          style={{ paddingBottom: 'max(2px, env(safe-area-inset-bottom, 2px))' }}
-        >
-          <div className="flex items-center gap-0.5">
+        <div className="flex justify-between items-center mt-1 sm:mt-1.5 px-1 sm:px-1.5 flex-shrink-0 gap-1.5 sm:gap-2">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
               id="aux-btn-1"
@@ -4639,7 +4737,7 @@ const PokedexGameApp: React.FC = () => {
             >
               <span
                 ref={aux1Ref}
-                className="pokedex-button-bar block w-10 h-3.5 sm:w-12 sm:h-4 bg-slate-800 rounded-full shadow-lg group-hover:bg-slate-700 transition-colors"
+                className="pokedex-button-bar block w-9 h-3.5 sm:w-12 sm:h-4 bg-slate-800 rounded-full shadow-lg group-hover:bg-slate-700 transition-colors"
               />
             </button>
             <button
@@ -4651,19 +4749,21 @@ const PokedexGameApp: React.FC = () => {
             >
               <span
                 ref={aux2Ref}
-                className="pokedex-button-bar block w-10 h-3.5 sm:w-12 sm:h-4 bg-slate-800 rounded-full shadow-lg group-hover:bg-slate-700 transition-colors"
+                className="pokedex-button-bar block w-9 h-3.5 sm:w-12 sm:h-4 bg-slate-800 rounded-full shadow-lg group-hover:bg-slate-700 transition-colors"
               />
             </button>
           </div>
 
           <div className="flex items-center justify-center gap-1.5 min-w-0">
-            <PWAInstallButton />
+            <PWAInstallButton
+              onOpenGuide={(isIOS) => setInstallGuideState({ visible: true, isIOS })}
+            />
           </div>
 
           <button
             type="button"
             id="power-button"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center bg-transparent border-0 p-0 group focus:outline-none cursor-pointer"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center bg-transparent border-0 p-0 group focus:outline-none cursor-pointer shrink-0"
             aria-label="Sign in/out status (hold for power)"
             onPointerDown={(e) => {
               if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -4705,21 +4805,6 @@ const PokedexGameApp: React.FC = () => {
       </div>
 
       <PortraitLockOverlay />
-      {legalModalTab !== null && (
-        <LegalDocsPage
-          initialTab={legalModalTab}
-          mode="modal"
-          onClose={() => setLegalModalTab(null)}
-          onAgreeAndReturn={
-            currentStep === 0
-              ? () => {
-                  setExternalConsentTick((n) => n + 1);
-                  setLegalModalTab(null);
-                }
-              : undefined
-          }
-        />
-      )}
       </div>
     </MotionConfig>
   );

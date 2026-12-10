@@ -2275,8 +2275,49 @@ export function getActiveTeamSessionId(tid: string): string {
   return activeTeamSessionIds.get(cleanTid) || '';
 }
 
-export function clearActiveTeamSession(tid?: string): void {
+function clearCurrentPuzzleDebounceTimer(): void {
+  if (currentPuzzleDebounceTimer !== null) {
+    window.clearTimeout(currentPuzzleDebounceTimer);
+    currentPuzzleDebounceTimer = null;
+  }
+}
+
+function clearGameplayTimersForTid(tid?: string): void {
   const cleanTid = String(tid || '').trim().toUpperCase();
+  if (cleanTid) {
+    const timerId = gameplayDebounceTimerMap.get(cleanTid);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      gameplayDebounceTimerMap.delete(cleanTid);
+    }
+    pendingGameplaySaveMap.delete(cleanTid);
+    return;
+  }
+  gameplayDebounceTimerMap.forEach((timerId) => window.clearTimeout(timerId));
+  gameplayDebounceTimerMap.clear();
+  pendingGameplaySaveMap.clear();
+}
+
+export function clearActiveTeamSession(
+  tid?: string,
+  options?: { scrubPersistentAuth?: boolean; keepTokenForFlush?: boolean }
+): void {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  clearCurrentPuzzleDebounceTimer();
+
+  if (options?.keepTokenForFlush) {
+    if (cleanTid) {
+      activeTeamSessionIds.delete(cleanTid);
+    } else {
+      activeTeamSessionIds.clear();
+    }
+    if (options?.scrubPersistentAuth) {
+      void scrubPersistedTeamAuth(cleanTid || undefined);
+    }
+    return;
+  }
+
+  clearGameplayTimersForTid(cleanTid || undefined);
   if (cleanTid) {
     activeTeamSessionTokens.delete(cleanTid);
     activeTeamSessionIds.delete(cleanTid);
@@ -2284,6 +2325,37 @@ export function clearActiveTeamSession(tid?: string): void {
     activeTeamSessionTokens.clear();
     activeTeamSessionIds.clear();
   }
+  if (options?.scrubPersistentAuth !== false && cleanTid) {
+    void scrubPersistedTeamAuth(cleanTid);
+  }
+}
+
+async function scrubPersistedTeamAuth(tid?: string): Promise<void> {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  const emailsToClear = new Set<string>();
+  if (cleanTid) {
+    const tracked = cachedAuthEmailsByTid.get(cleanTid);
+    if (tracked) {
+      tracked.forEach((e) => emailsToClear.add(e));
+      cachedAuthEmailsByTid.delete(cleanTid);
+    }
+    const remembered = await getSessionStateIdb<RememberedTeamInfo>('remembered_team').catch(() => null);
+    if (remembered?.email && String(remembered.tid || '').trim().toUpperCase() === cleanTid) {
+      emailsToClear.add(normalizeEmail(remembered.email));
+    }
+  } else {
+    cachedAuthEmailsByTid.forEach((emails) => emails.forEach((e) => emailsToClear.add(e)));
+    cachedAuthEmailsByTid.clear();
+    const remembered = await getSessionStateIdb<RememberedTeamInfo>('remembered_team').catch(() => null);
+    if (remembered?.email) {
+      emailsToClear.add(normalizeEmail(remembered.email));
+    }
+  }
+  await Promise.all(
+    Array.from(emailsToClear).map((email) =>
+      deleteSessionStateIdb(`auth_team:${email}`).catch(() => {})
+    )
+  );
 }
 
 export async function verifyTeamStartCode(params: {
@@ -2619,6 +2691,9 @@ export function wipeAllLocalGameStorage(
   includeCatalogOverrides = false,
   clearSessionIdentity = false
 ): void {
+  clearCurrentPuzzleDebounceTimer();
+  clearGameplayTimersForTid();
+  lastAuthoritativeBatchByTid.clear();
   activeSavedGameState = {};
   activeProgressMap.clear();
   activeNotebookMap.clear();
@@ -4666,7 +4741,36 @@ export async function restoreAdminSession(email: string, token: string): Promise
   }
 }
 
-export function clearActiveAdminSession(): void {
+export function clearActiveAdminSession(revokeOnServer = false): void {
+  const credsSnapshot = activeAdminCredentials;
+  if (
+    revokeOnServer &&
+    credsSnapshot?.email &&
+    credsSnapshot.sessionToken &&
+    credsSnapshot.sessionToken.startsWith('adm_') &&
+    isBrowserOnline() &&
+    !isRpcMarkedUnavailable('revoke_admin_session')
+  ) {
+    const client = getSupabaseClient();
+    if (client) {
+      void withPromiseTimeout(
+        client.rpc('revoke_admin_session', {
+          p_email: credsSnapshot.email,
+          p_token: credsSnapshot.sessionToken,
+        }),
+        4000,
+        'Supabase revoke_admin_session RPC'
+      )
+        .then((res) => {
+          if (res.error && isRpcMissingError(res.error)) {
+            markRpcUnavailable('revoke_admin_session');
+          }
+        })
+        .catch(() => {
+          // Best-effort revocation; local session still cleared synchronously below.
+        });
+    }
+  }
   activeAdminCredentials = null;
   lastAdminDeltaEpoch = 0;
   lastAdminDeltaCursorIso = null;
@@ -4677,10 +4781,12 @@ export function clearActiveAdminSession(): void {
 function getStoredAdminCredentials(passwordOverride?: string): { email: string; password: string } | null {
   const overridePass = String(passwordOverride || '').trim();
   if (activeAdminCredentials && activeAdminCredentials.email) {
-    // Prefer fast O(1) SHA-256 session token whenever caller passes the active session password (or omits override)
+    // Prefer fast O(1) SHA-256 session token whenever caller omits override, passes active password, or holds a prior adm_ token
     if (
       activeAdminCredentials.sessionToken &&
-      (!overridePass || overridePass === activeAdminCredentials.password)
+      (!overridePass ||
+        overridePass === activeAdminCredentials.password ||
+        overridePass.startsWith('adm_'))
     ) {
       return { email: activeAdminCredentials.email, password: activeAdminCredentials.sessionToken };
     }
@@ -4813,7 +4919,11 @@ export async function verifyAdminCredentials(
           // Graceful fallback to verified password when schema hasn't been updated yet
         }
       }
-      activeAdminCredentials = { email: cleanEmail, password: cleanPass, sessionToken };
+      activeAdminCredentials = {
+        email: cleanEmail,
+        password: sessionToken ? '' : cleanPass,
+        sessionToken,
+      };
       if (sessionToken) persistAdminSession(cleanEmail, sessionToken);
       else clearPersistedAdminSession();
       lastAdminDeltaEpoch = 0;
@@ -5473,7 +5583,7 @@ export async function adminUpsertTeams(entries: TeamEntry[], adminKey: string): 
     const emails = extractTeamEmails(e).slice(0, 12);
     if (!tid || !team || !securityKey) return;
     delSet.delete(tid);
-    const cleanEntry: TeamEntry = {
+    validNormalized.push({
       tid,
       team,
       email: emails[0] || undefined,
@@ -5481,20 +5591,16 @@ export async function adminUpsertTeams(entries: TeamEntry[], adminKey: string): 
       securityKey,
       team_members: (e.team_members || []).map(String).filter(Boolean).slice(0, 12),
       isCustom: true,
-    };
-    overrides.teamsUpsert[tid] = cleanEntry;
-    validNormalized.push(cleanEntry);
+    });
   });
-  overrides.teamsDelete = Array.from(delSet);
-  overrides.catalogVersion += 1;
-  writeLocalOverrides(overrides);
+  if (validNormalized.length === 0) return 0;
 
   const client = isBrowserOnline() ? getSupabaseClient() : null;
   if (hasSupabaseBackend() && !client) {
     throw new Error('You must be online to save teams to Supabase.');
   }
   const adminCreds = getStoredAdminCredentials(adminKey);
-  if (client && validNormalized.length > 0) {
+  if (client) {
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before saving teams.');
     }
@@ -5539,9 +5645,21 @@ export async function adminUpsertTeams(entries: TeamEntry[], adminKey: string): 
         );
         if (error) throw new Error(formatSupabaseRpcError(error, 'saving teams'));
       }
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion);
+      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
     }
+
+    // Never persist plaintext team security keys in localStorage once Supabase is active
+    validNormalized.forEach((cleanEntry) => {
+      delete overrides.teamsUpsert[cleanEntry.tid];
+    });
+  } else {
+    validNormalized.forEach((cleanEntry) => {
+      overrides.teamsUpsert[cleanEntry.tid] = cleanEntry;
+    });
   }
+  overrides.teamsDelete = Array.from(delSet);
+  overrides.catalogVersion += 1;
+  writeLocalOverrides(overrides);
 
   await Promise.all(
     validNormalized.map((team) =>
@@ -5557,12 +5675,6 @@ export async function adminDeleteTeamCatalog(tid: string, adminKey: string): Pro
   const cleanTid = sanitizeCatalogId(tid.toUpperCase(), 32);
   if (!cleanTid) return;
   const overrides = readLocalOverrides();
-  delete overrides.teamsUpsert[cleanTid];
-  if (!overrides.teamsDelete.includes(cleanTid)) {
-    overrides.teamsDelete.push(cleanTid);
-  }
-  overrides.catalogVersion += 1;
-  writeLocalOverrides(overrides);
 
   const client = isBrowserOnline() ? getSupabaseClient() : null;
   if (hasSupabaseBackend() && !client) {
@@ -5602,9 +5714,16 @@ export async function adminDeleteTeamCatalog(tid: string, adminKey: string): Pro
         'Supabase delete team'
       );
       if (error) throw new Error(formatSupabaseRpcError(error, 'deleting team'));
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion);
+      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
     }
   }
+
+  delete overrides.teamsUpsert[cleanTid];
+  if (!hasSupabaseBackend() && !overrides.teamsDelete.includes(cleanTid)) {
+    overrides.teamsDelete.push(cleanTid);
+  }
+  overrides.catalogVersion += 1;
+  writeLocalOverrides(overrides);
 
   await invalidateCatalogCacheIdb();
   await loadMergedTeams();
@@ -5622,26 +5741,22 @@ export async function adminUpsertMemes(entries: MemeEntry[], adminKey: string): 
     const start = Math.max(0, Number(e.starttime || 0));
     const end = Math.max(0, Number(e.endtime || 0));
     delSet.delete(memeid);
-    const cleanEntry: MemeEntry = {
+    validNormalized.push({
       memeid,
       ytlink,
       starttime: start,
       endtime: end > 0 && end < start ? start : end,
       isCustom: true,
-    };
-    overrides.memesUpsert[memeid] = cleanEntry;
-    validNormalized.push(cleanEntry);
+    });
   });
-  overrides.memesDelete = Array.from(delSet);
-  overrides.catalogVersion += 1;
-  writeLocalOverrides(overrides);
+  if (validNormalized.length === 0) return 0;
 
   const client = isBrowserOnline() ? getSupabaseClient() : null;
   if (hasSupabaseBackend() && !client) {
     throw new Error('You must be online to save memes to Supabase.');
   }
   const adminCreds = getStoredAdminCredentials(adminKey);
-  if (client && validNormalized.length > 0) {
+  if (client) {
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before saving memes.');
     }
@@ -5674,9 +5789,19 @@ export async function adminUpsertMemes(entries: MemeEntry[], adminKey: string): 
         'Supabase upsert memes'
       );
       if (error) throw new Error(formatSupabaseRpcError(error, 'saving memes'));
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion);
+      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
     }
+    validNormalized.forEach((cleanEntry) => {
+      delete overrides.memesUpsert[cleanEntry.memeid];
+    });
+  } else {
+    validNormalized.forEach((cleanEntry) => {
+      overrides.memesUpsert[cleanEntry.memeid] = cleanEntry;
+    });
   }
+  overrides.memesDelete = Array.from(delSet);
+  overrides.catalogVersion += 1;
+  writeLocalOverrides(overrides);
 
   await invalidateCatalogCacheIdb();
   return validNormalized.length;
@@ -5686,12 +5811,6 @@ export async function adminDeleteMemeCatalog(memeid: string, adminKey: string): 
   const cleanId = sanitizeCatalogId(memeid.toUpperCase(), 32);
   if (!cleanId) return;
   const overrides = readLocalOverrides();
-  delete overrides.memesUpsert[cleanId];
-  if (!overrides.memesDelete.includes(cleanId)) {
-    overrides.memesDelete.push(cleanId);
-  }
-  overrides.catalogVersion += 1;
-  writeLocalOverrides(overrides);
 
   const client = isBrowserOnline() ? getSupabaseClient() : null;
   if (hasSupabaseBackend() && !client) {
@@ -5731,9 +5850,16 @@ export async function adminDeleteMemeCatalog(memeid: string, adminKey: string): 
         'Supabase delete meme'
       );
       if (error) throw new Error(formatSupabaseRpcError(error, 'deleting meme'));
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion);
+      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
     }
   }
+
+  delete overrides.memesUpsert[cleanId];
+  if (!hasSupabaseBackend() && !overrides.memesDelete.includes(cleanId)) {
+    overrides.memesDelete.push(cleanId);
+  }
+  overrides.catalogVersion += 1;
+  writeLocalOverrides(overrides);
 
   await invalidateCatalogCacheIdb();
 }
@@ -5747,19 +5873,16 @@ export async function adminUpsertPuzzles(entries: Puzzle[], adminKey: string): P
     const norm = normalizeLoadedPuzzle(e, true);
     if (!norm.id || !norm.linkid || !norm.answer) return;
     delSet.delete(norm.id);
-    overrides.puzzlesUpsert[String(norm.id)] = norm;
     validNormalized.push(norm);
   });
-  overrides.puzzlesDelete = Array.from(delSet);
-  overrides.catalogVersion += 1;
-  writeLocalOverrides(overrides);
+  if (validNormalized.length === 0) return 0;
 
   const client = isBrowserOnline() ? getSupabaseClient() : null;
   if (hasSupabaseBackend() && !client) {
     throw new Error('You must be online to save puzzles to Supabase.');
   }
   const adminCreds = getStoredAdminCredentials(adminKey);
-  if (client && validNormalized.length > 0) {
+  if (client) {
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before saving puzzles.');
     }
@@ -5802,9 +5925,21 @@ export async function adminUpsertPuzzles(entries: Puzzle[], adminKey: string): P
         );
         if (error) throw new Error(formatSupabaseRpcError(error, 'saving puzzles'));
       }
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion);
+      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
     }
+
+    // Never retain plaintext puzzle answers/start codes in localStorage once Supabase is active
+    validNormalized.forEach((norm) => {
+      delete overrides.puzzlesUpsert[String(norm.id)];
+    });
+  } else {
+    validNormalized.forEach((norm) => {
+      overrides.puzzlesUpsert[String(norm.id)] = norm;
+    });
   }
+  overrides.puzzlesDelete = Array.from(delSet);
+  overrides.catalogVersion += 1;
+  writeLocalOverrides(overrides);
 
   await invalidateCatalogCacheIdb();
   return validNormalized.length;
@@ -5814,12 +5949,6 @@ export async function adminDeletePuzzleCatalog(id: number, adminKey: string): Pr
   const pid = Math.floor(Number(id));
   if (!pid || Number.isNaN(pid)) return;
   const overrides = readLocalOverrides();
-  delete overrides.puzzlesUpsert[String(pid)];
-  if (!overrides.puzzlesDelete.includes(pid)) {
-    overrides.puzzlesDelete.push(pid);
-  }
-  overrides.catalogVersion += 1;
-  writeLocalOverrides(overrides);
 
   const client = isBrowserOnline() ? getSupabaseClient() : null;
   if (hasSupabaseBackend() && !client) {
@@ -5859,9 +5988,16 @@ export async function adminDeletePuzzleCatalog(id: number, adminKey: string): Pr
         'Supabase delete puzzle'
       );
       if (error) throw new Error(formatSupabaseRpcError(error, 'deleting puzzle'));
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion);
+      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
     }
   }
+
+  delete overrides.puzzlesUpsert[String(pid)];
+  if (!hasSupabaseBackend() && !overrides.puzzlesDelete.includes(pid)) {
+    overrides.puzzlesDelete.push(pid);
+  }
+  overrides.catalogVersion += 1;
+  writeLocalOverrides(overrides);
 
   await invalidateCatalogCacheIdb();
 }

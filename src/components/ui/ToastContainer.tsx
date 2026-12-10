@@ -10,7 +10,7 @@ interface ToastContainerProps {
 export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts }) => {
   const activeToast = toasts.length > 0 ? toasts[toasts.length - 1] : null;
   return (
-    <div className="pointer-events-none absolute top-5 left-1/2 -translate-x-1/2 z-[9999] flex flex-col items-center w-[86%] max-w-[240px] sm:max-w-[280px]">
+    <div className="pointer-events-none absolute top-8 sm:top-9 left-1/2 -translate-x-1/2 z-[9999] flex flex-col items-center w-[88%] max-w-[240px] sm:max-w-[280px]">
       <AnimatePresence initial={false} mode="wait">
         {activeToast ? [activeToast].map((toast) => {
           const glassClass =

@@ -69,6 +69,50 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
     const menu = menuRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
+    const screenEl = btn.closest('#screen') as HTMLElement | null;
+    if (screenEl) {
+      const sRect = screenEl.getBoundingClientRect();
+      if (rect.bottom < sRect.top || rect.top > sRect.bottom) {
+        setOpen(false);
+        return;
+      }
+
+      const innerPad = 6;
+      const availW = Math.max(120, sRect.width - innerPad * 2);
+      const desiredMinWidth = groups.length > 0 ? Math.min(220, availW) : rect.width;
+      const menuWidth = Math.min(availW, Math.max(rect.width, desiredMinWidth));
+      const relLeft = rect.left - sRect.left;
+      const clampedLeft = Math.max(
+        innerPad,
+        Math.min(relLeft, sRect.width - menuWidth - innerPad)
+      );
+
+      const targetMaxH = window.innerWidth < 640 ? 280 : 280;
+      const maxAllowed = Math.max(100, Math.min(targetMaxH, sRect.height - innerPad * 2));
+      const menuRaw = menu ? menu.scrollHeight || maxAllowed : maxAllowed;
+      const needed = Math.min(menuRaw, maxAllowed);
+      const availBelow = Math.max(0, sRect.bottom - rect.bottom - innerPad);
+      const availAbove = Math.max(0, rect.top - sRect.top - innerPad);
+
+      const openUp = availBelow < needed && availAbove > availBelow;
+      const cap = openUp
+        ? Math.max(88, Math.min(maxAllowed, availAbove))
+        : Math.max(88, Math.min(maxAllowed, availBelow));
+
+      setMenuStyle({
+        position: 'absolute',
+        visibility: 'visible',
+        width: `${menuWidth}px`,
+        left: `${clampedLeft}px`,
+        zIndex: 135,
+        maxHeight: `${cap}px`,
+        ...(openUp
+          ? { top: 'auto', bottom: `${sRect.bottom - rect.top + 6}px` }
+          : { top: `${rect.bottom - sRect.top + 6}px`, bottom: 'auto' }),
+      });
+      return;
+    }
+
     if (rect.bottom < 0 || rect.top > window.innerHeight) {
       setOpen(false);
       return;
@@ -267,7 +311,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
               </React.Fragment>
             ))}
           </div>,
-          document.body
+          (btnRef.current?.closest('#screen') as HTMLElement | null) || document.body
         )}
     </div>
   );

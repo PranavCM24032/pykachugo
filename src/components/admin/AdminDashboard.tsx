@@ -1397,8 +1397,11 @@ export const AdminDashboard: React.FC = () => {
         setIsAdmin(false);
         return;
       }
-      const nextSession = { email: candidateEmail, password: candidatePass };
       const sessionToken = getActiveAdminSessionToken();
+      const nextSession = {
+        email: candidateEmail,
+        password: sessionToken ? '' : candidatePass,
+      };
       nextSinceRowRef.current = 2;
       lastPollEpochRef.current = 0;
       setAdminSession(nextSession);
@@ -1416,7 +1419,7 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleAdminLogout = () => {
-    clearActiveAdminSession();
+    clearActiveAdminSession(true);
     clearPersistedAdminSession();
     setAdminSession({ email: '', password: '' });
     setAdminSessionCredential('');
@@ -1486,12 +1489,17 @@ export const AdminDashboard: React.FC = () => {
 
     try {
       let passwordValid = false;
+      let freshToken = '';
       if (adminSession.email) {
         try {
           passwordValid = await verifyAdminCredentials(adminSession.email, enteredPass);
           if (passwordValid) {
-            setAdminSession((prev) => ({ ...prev, password: enteredPass }));
-            setAdminSessionCredential(getActiveAdminSessionToken() || '');
+            freshToken = getActiveAdminSessionToken() || '';
+            setAdminSession((prev) => ({
+              ...prev,
+              password: freshToken ? '' : enteredPass,
+            }));
+            setAdminSessionCredential(freshToken);
           }
         } catch (error) {
           setResetPasswordError(
@@ -2283,18 +2291,24 @@ export const AdminDashboard: React.FC = () => {
                   adminEmail={adminSession.email}
                   adminKey={adminKey}
                   onSelfPasswordChanged={(nextPassword) => {
-                    setAdminSession((prev) => ({ ...prev, password: nextPassword }));
                     void verifyAdminCredentials(adminSession.email, nextPassword)
                       .then((ok) => {
                         if (ok) {
-                          setAdminSessionCredential(getActiveAdminSessionToken() || '');
+                          const token = getActiveAdminSessionToken() || '';
+                          setAdminSession((prev) => ({
+                            ...prev,
+                            password: token ? '' : nextPassword,
+                          }));
+                          setAdminSessionCredential(token);
                         } else {
                           clearPersistedAdminSession();
+                          setAdminSession((prev) => ({ ...prev, password: '' }));
                           setAdminSessionCredential('');
                         }
                       })
                       .catch(() => {
                         clearPersistedAdminSession();
+                        setAdminSession((prev) => ({ ...prev, password: '' }));
                         setAdminSessionCredential('');
                       });
                   }}

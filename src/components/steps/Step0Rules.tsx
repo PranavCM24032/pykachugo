@@ -14,10 +14,11 @@ interface Step0RulesProps {
 }
 
 const RULES = [
-  'No tab switching. (Jenny’s watching!)',
-  'Hints cost processing time.',
-  'Keys are confidential.',
-  'Stay in mission sector.',
+  'No tab switching — triggers auto-block.',
+  'No multi-device login (1 team, 1 device).',
+  'Never tear, remove, or damage any QR.',
+  'No misbehavior, cheating, or key sharing.',
+  'Admin’s ultimate decision is final.',
 ];
 
 export const Step0Rules: React.FC<Step0RulesProps> = ({
@@ -75,8 +76,8 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
             className="rules-board blackboard w-full mx-auto"
           >
-            <p className="rules-content text-[11px] sm:text-xs leading-relaxed text-left space-y-1.5 sm:space-y-2 text-slate-100">
-              <span className="rules-title block mb-1.5 font-bold text-center pb-1">
+            <p className="rules-content text-[10.5px] sm:text-xs leading-snug sm:leading-relaxed text-left space-y-1 sm:space-y-1.5 text-slate-100">
+              <span className="rules-title block mb-1 font-bold text-center pb-1">
                 Oak&apos;s Master Rules
               </span>
               {RULES.map((rule, idx) => (
@@ -121,7 +122,7 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({
             aria-checked={consentGiven}
             aria-label="Accept Terms & Conditions and Privacy Policy"
             onClick={handleToggleCheckbox}
-            className="mt-0.5 w-5 h-5 rounded flex items-center justify-center shrink-0 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+            className="w-10 h-10 -my-2 -ml-2 rounded-lg flex items-center justify-center shrink-0 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
           >
             <span
               className={`w-5 h-5 rounded flex items-center justify-center border-2 transition-all ${
@@ -197,10 +198,10 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({
           <button
             type="button"
             onClick={handleReadyClick}
-            className="flex-1 min-w-0 min-h-[48px] px-3 sm:px-4 py-2.5 bg-transparent hover:bg-white/10 active:bg-black/10 text-white font-pixel text-[9px] sm:text-[10.5px] tracking-normal flex items-center justify-center gap-2 cursor-pointer transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+            className="flex-1 min-w-0 min-h-[48px] px-2.5 sm:px-4 py-2.5 bg-transparent hover:bg-white/10 active:bg-black/10 text-white font-pixel text-[8px] min-[360px]:text-[9px] sm:text-[10.5px] tracking-normal flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
           >
             <AppIcon name="check_circle" className="text-base sm:text-lg text-white shrink-0" />
-            <span>I&apos;M READY, PROFESSOR!</span>
+            <span className="truncate">I&apos;M READY, PROFESSOR!</span>
           </button>
         </motion.div>
 

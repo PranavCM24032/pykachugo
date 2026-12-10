@@ -5,11 +5,11 @@ export const PortraitLockOverlay: React.FC = () => {
   return (
     <div
       id="portraitLockOverlay"
-      className="portrait-lock-overlay fixed inset-0 z-[99999] bg-black flex-col items-center justify-center p-6 text-center select-none"
+      className="portrait-lock-overlay fixed inset-0 z-[99999] bg-black flex-col items-center justify-center p-3 sm:p-6 overflow-y-auto text-center select-none"
       role="alert"
       aria-live="assertive"
     >
-      <div className="w-full max-w-sm rounded-2xl border-2 border-red-500/40 bg-[#070b14] p-6 shadow-[0_0_50px_rgba(220,38,38,0.25)]">
+      <div className="my-auto w-full max-w-sm rounded-2xl border-2 border-red-500/40 bg-[#070b14] p-5 sm:p-6 shadow-[0_0_50px_rgba(220,38,38,0.25)]">
         <div className="relative mx-auto mb-4 flex h-14 w-14 sm:h-16 sm:w-16 items-center justify-center rounded-full border-2 border-blue-400/50 bg-blue-500/10 shadow-[0_0_25px_rgba(59,130,246,0.3)]">
           <Smartphone className="h-7 w-7 sm:h-8 sm:w-8 text-blue-400 portrait-rotate-icon" strokeWidth={2} />
           <RotateCw

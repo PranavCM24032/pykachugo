@@ -102,6 +102,15 @@ ALTER TABLE public.teams
 ALTER TABLE public.teams
   ADD COLUMN IF NOT EXISTS last_multi_device_at TIMESTAMPTZ;
 
+ALTER TABLE public.teams
+  ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE public.teams
+  ADD COLUMN IF NOT EXISTS blocked_reason TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE public.teams
+  ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMPTZ;
+
 -- One-time migration: move legacy plaintext team keys to bcrypt hashes.
 UPDATE public.teams
 SET
@@ -461,7 +470,7 @@ CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_created ON public.puzzle_logs (
 CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_last_active_id ON public.puzzle_logs (epoch, last_active ASC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_action ON public.puzzle_logs (epoch, action);
 
--- Normalize player login IDs and aliases.
+-- Normalize player login IDs and aliases (preserve existing emails while ensuring @pykachu.go alias exists).
 WITH normalized_teams AS (
   SELECT
     tid,
@@ -483,11 +492,23 @@ login_ids AS (
   FROM unique_teams
 )
 UPDATE public.teams AS team
-SET email = login_ids.login_id,
-    emails = ARRAY[login_ids.login_id],
+SET email = COALESCE(NULLIF(LOWER(TRIM(team.email)), ''), login_ids.login_id),
+    emails = ARRAY(
+      SELECT DISTINCT e
+      FROM UNNEST(
+        COALESCE(team.emails, '{}'::TEXT[])
+        || ARRAY[NULLIF(LOWER(TRIM(COALESCE(team.email, ''))), ''), login_ids.login_id]
+      ) AS e
+      WHERE e IS NOT NULL AND e <> ''
+      ORDER BY e
+    ),
     updated_at = NOW()
 FROM login_ids
-WHERE team.tid = login_ids.tid;
+WHERE team.tid = login_ids.tid
+  AND (
+    COALESCE(NULLIF(LOWER(TRIM(team.email)), ''), '') = ''
+    OR NOT (COALESCE(team.emails, '{}'::TEXT[]) @> ARRAY[login_ids.login_id])
+  );
 
 -- 10. Sliding-Window Rate Limiter State (UNLOGGED = zero WAL overhead, microsecond checks)
 CREATE UNLOGGED TABLE IF NOT EXISTS public.rate_limit_windows (
@@ -816,55 +837,11 @@ BEGIN
     IF v_recent_fails >= 10 THEN
       RAISE EXCEPTION 'Too many failed admin sign-in attempts. Please wait % seconds.', v_retry_after;
     END IF;
-  ELSE
-    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
-    IF EXISTS (
-      SELECT 1
-      FROM public.puzzles parent
-      WHERE parent.id <> p_root_id
-        AND p_root_id = ANY(parent.next_puzzle_id)
-    ) THEN
-      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
-        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
-      END IF;
-      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
-      IF NOT EXISTS (
-        SELECT 1
-        FROM public.team_progress tp
-        WHERE tp.tid = v_tid
-          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
-          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
-      ) THEN
-        RAISE EXCEPTION 'Puzzle pool is locked for this team';
-      END IF;
-    END IF;
   END IF;
 
   IF v_admin_found THEN
     IF v_legacy_hash <> '' THEN
       v_match := (crypt(v_pass, v_legacy_hash) = v_legacy_hash);
-    END IF;
-  ELSE
-    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
-    IF EXISTS (
-      SELECT 1
-      FROM public.puzzles parent
-      WHERE parent.id <> p_root_id
-        AND p_root_id = ANY(parent.next_puzzle_id)
-    ) THEN
-      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
-        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
-      END IF;
-      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
-      IF NOT EXISTS (
-        SELECT 1
-        FROM public.team_progress tp
-        WHERE tp.tid = v_tid
-          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
-          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
-      ) THEN
-        RAISE EXCEPTION 'Puzzle pool is locked for this team';
-      END IF;
     END IF;
   END IF;
 
@@ -872,28 +849,6 @@ BEGIN
     v_rl := public._check_sliding_rate_limit(v_fail_bucket, 60, 10);
     IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
       RAISE EXCEPTION 'Too many failed admin sign-in attempts. Please wait % seconds.', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 10);
-    END IF;
-  ELSE
-    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
-    IF EXISTS (
-      SELECT 1
-      FROM public.puzzles parent
-      WHERE parent.id <> p_root_id
-        AND p_root_id = ANY(parent.next_puzzle_id)
-    ) THEN
-      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
-        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
-      END IF;
-      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
-      IF NOT EXISTS (
-        SELECT 1
-        FROM public.team_progress tp
-        WHERE tp.tid = v_tid
-          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
-          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
-      ) THEN
-        RAISE EXCEPTION 'Puzzle pool is locked for this team';
-      END IF;
     END IF;
   END IF;
 
@@ -1224,28 +1179,6 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
       RAISE EXCEPTION 'Unauthorized team access';
     END IF;
-  ELSE
-    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
-    IF EXISTS (
-      SELECT 1
-      FROM public.puzzles parent
-      WHERE parent.id <> p_root_id
-        AND p_root_id = ANY(parent.next_puzzle_id)
-    ) THEN
-      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
-        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
-      END IF;
-      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
-      IF NOT EXISTS (
-        SELECT 1
-        FROM public.team_progress tp
-        WHERE tp.tid = v_tid
-          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
-          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
-      ) THEN
-        RAISE EXCEPTION 'Puzzle pool is locked for this team';
-      END IF;
-    END IF;
   END IF;
 
   v_rl_bucket := 'starter:' || CASE
@@ -1376,28 +1309,6 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
        AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
       RAISE EXCEPTION 'Unauthorized team access';
-    END IF;
-  ELSE
-    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
-    IF EXISTS (
-      SELECT 1
-      FROM public.puzzles parent
-      WHERE parent.id <> p_root_id
-        AND p_root_id = ANY(parent.next_puzzle_id)
-    ) THEN
-      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
-        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
-      END IF;
-      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
-      IF NOT EXISTS (
-        SELECT 1
-        FROM public.team_progress tp
-        WHERE tp.tid = v_tid
-          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
-          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
-      ) THEN
-        RAISE EXCEPTION 'Puzzle pool is locked for this team';
-      END IF;
     END IF;
   END IF;
 
@@ -2907,6 +2818,33 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.revoke_admin_session(
+  p_email TEXT,
+  p_token TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_email TEXT := LOWER(TRIM(COALESCE(p_email, '')));
+  v_token TEXT := TRIM(COALESCE(p_token, ''));
+BEGIN
+  DELETE FROM public.admin_sessions WHERE expires_at <= NOW();
+
+  IF v_email = '' OR NOT (v_token LIKE 'adm_%') OR LENGTH(v_token) < 40 THEN
+    RETURN FALSE;
+  END IF;
+
+  DELETE FROM public.admin_sessions
+  WHERE token_digest = encode(digest(v_token, 'sha256'), 'hex')
+    AND email = v_email;
+
+  RETURN FOUND;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public._assert_admin(
   p_email TEXT,
   p_password TEXT
@@ -4367,6 +4305,9 @@ CREATE INDEX IF NOT EXISTS idx_teams_is_blocked
 
 REVOKE ALL ON FUNCTION public.create_admin_session(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.create_admin_session(TEXT, TEXT) TO anon, authenticated;
+
+REVOKE ALL ON FUNCTION public.revoke_admin_session(TEXT, TEXT) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.revoke_admin_session(TEXT, TEXT) TO anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION
   public.check_team_block_status(TEXT, TEXT),

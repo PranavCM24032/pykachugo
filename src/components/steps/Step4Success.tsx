@@ -786,7 +786,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
 
                     <h3
                       id="completionLevelTitle"
-                      className="font-pixel text-xs sm:text-sm tracking-tight text-yellow-300 uppercase"
+                      className="font-pixel text-[11px] sm:text-sm tracking-tight text-yellow-300 uppercase"
                     >
                       {isMiniCelebration ? 'BADGE UNLOCKED' : `LEVEL ${levelNum} CHAMPION`}
                     </h3>
