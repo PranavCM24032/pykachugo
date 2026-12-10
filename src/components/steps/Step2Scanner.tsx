@@ -52,29 +52,29 @@ async function requestCameraStream(): Promise<MediaStream> {
 }
 
 function cameraErrorMessage(error: unknown): string {
-  if (!window.isSecureContext) return 'Camera needs HTTPS. Use manual code entry.';
+  if (!window.isSecureContext) return 'Needs HTTPS — use manual';
   if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-    return 'This browser cannot access the camera. Use manual code entry.';
+    return 'No camera — use manual';
   }
   const errName = (error as { name?: string })?.name;
   switch (errName) {
     case 'NotFoundError':
     case 'DevicesNotFoundError':
-      return 'No camera found. Use manual code entry.';
+      return 'No camera — use manual';
     case 'NotReadableError':
     case 'TrackStartError':
-      return 'Camera is busy in another app. Close it and retry, or use manual entry.';
+      return 'Camera busy — use manual';
     case 'NotAllowedError':
     case 'PermissionDeniedError':
     case 'SecurityError':
-      return 'Camera blocked. Allow camera for this site, then retry or use manual entry.';
+      return 'Camera blocked — use manual';
     case 'OverconstrainedError':
     case 'ConstraintNotSatisfiedError':
-      return 'Camera settings are unsupported. Retry or use manual entry.';
+      return 'Camera unsupported';
     case 'AbortError':
-      return 'Camera stopped before it started. Retry or use manual entry.';
+      return 'Camera stopped — retry';
     default:
-      return 'Camera could not start. Use manual code entry.';
+      return 'Camera failed — use manual';
   }
 }
 

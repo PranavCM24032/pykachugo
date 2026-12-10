@@ -194,6 +194,8 @@ export const STORAGE_KEYS = {
   signedOutLock: 'pykachuSignedOutLock_v1',
   signedOutResume: 'pykachuSignedOutResume_v1',
   deviceId: 'pykachu_device_id_v1',
+  privacyConsentGiven: 'pykachuPrivacyConsentGiven_v1',
+  privacyConsentTimestamp: 'pykachuPrivacyConsentTimestamp_v1',
 } as const;
 
 export const HINT_SETTINGS = {

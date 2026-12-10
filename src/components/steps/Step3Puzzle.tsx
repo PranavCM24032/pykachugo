@@ -30,6 +30,7 @@ interface Step3PuzzleProps {
   onCancelHintRequest: () => void;
   onCloseHintPopup: () => void;
   tabSwitchCount?: number;
+  tabSwitchLimit?: number;
 }
 
 function formatMMSS(totalSec: number): string {
@@ -93,6 +94,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
   onCancelHintRequest,
   onCloseHintPopup,
   tabSwitchCount = 0,
+  tabSwitchLimit = 0,
 }) => {
   const penaltyTotal =
     puzzle?.hintPenalty && puzzle.hintPenalty > 0
@@ -109,25 +111,22 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
             <div className="flex items-center justify-start min-w-0">
               <span
                 id="terminalTabSwitchBadge"
-                title={`Tab switches: ${tabSwitchCount}`}
-                aria-label={`Tab switches: ${tabSwitchCount}`}
+                title={`Tab switches: ${tabSwitchCount} / ${tabSwitchLimit}`}
+                aria-label={`Tab switches: ${tabSwitchCount} / ${tabSwitchLimit}`}
                 className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none text-[11px] sm:text-xs font-mono transition-colors ${
                   tabSwitchCount === 0
                     ? 'text-slate-400'
-                    : tabSwitchCount === 1
-                      ? 'text-amber-400'
-                      : 'text-red-400'
+                    : (tabSwitchLimit > 0 && tabSwitchCount >= tabSwitchLimit) || tabSwitchCount >= 2
+                      ? 'text-red-400'
+                      : 'text-amber-400'
                 }`}
               >
                 <AppIcon
                   name={tabSwitchCount === 0 ? 'shield_person' : 'warning'}
                   className="text-xs sm:text-sm opacity-90"
                 />
-                <span className="text-[10px] sm:text-[11px] tracking-wide opacity-80">
-                  Tabs
-                </span>
                 <span className="text-xs sm:text-sm font-bold tabular-nums leading-none">
-                  {tabSwitchCount}
+                  {tabSwitchCount} / {tabSwitchLimit}
                 </span>
               </span>
             </div>

@@ -1,12 +1,16 @@
-import React, { useState } from 'react';
-import { motion } from 'motion/react';
+import React, { useEffect, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { playSound } from '../../services/audio';
 import { AppIcon } from '../ui/AppIcon';
+import type { LegalDocTab } from '../legal/LegalDocsPage';
 
 interface Step0RulesProps {
   active: boolean;
   exiting?: boolean;
+  externalConsentTick?: number;
   onAccept: (consentGiven: boolean) => void;
+  onOpenLegalDoc: (tab: LegalDocTab) => void;
+  onBlockedSubmit?: () => void;
 }
 
 const RULES = [
@@ -16,12 +20,54 @@ const RULES = [
   'Stay in mission sector.',
 ];
 
-export const Step0Rules: React.FC<Step0RulesProps> = ({ active, exiting = false, onAccept }) => {
+export const Step0Rules: React.FC<Step0RulesProps> = ({
+  active,
+  exiting = false,
+  externalConsentTick = 0,
+  onAccept,
+  onOpenLegalDoc,
+  onBlockedSubmit,
+}) => {
   const [consentGiven, setConsentGiven] = useState(false);
+  const [blockedAttempt, setBlockedAttempt] = useState(false);
+  const [shakeNonce, setShakeNonce] = useState(0);
+
+  useEffect(() => {
+    if (externalConsentTick > 0) {
+      setConsentGiven(true);
+      setBlockedAttempt(false);
+    }
+  }, [externalConsentTick]);
+
+  const handleToggleCheckbox = () => {
+    const next = !consentGiven;
+    playSound('toggle', 0.25);
+    setConsentGiven(next);
+    if (next) {
+      setBlockedAttempt(false);
+    }
+  };
+
+  const handleReadyClick = () => {
+    if (!consentGiven) {
+      playSound('error', 0.35);
+      setBlockedAttempt(true);
+      setShakeNonce((prev) => prev + 1);
+      onBlockedSubmit?.();
+      return;
+    }
+
+    setBlockedAttempt(false);
+    playSound('ok');
+    onAccept(true);
+  };
 
   return (
-    <div id="step0" className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full`}>
-      <div className="min-h-full w-full flex flex-col justify-center items-center gap-3 p-2 sm:p-4 text-center">
+    <div
+      id="step0"
+      className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full`}
+    >
+      <div className="min-h-full w-full flex flex-col justify-center items-center gap-3 p-2 sm:p-4 text-center overflow-y-auto">
         <div className="briefing-container shrink-0">
           <motion.div
             initial={false}
@@ -29,9 +75,9 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({ active, exiting = false,
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
             className="rules-board blackboard w-full mx-auto"
           >
-            <p className="rules-content text-[11px] sm:text-xs leading-relaxed text-left space-y-2 text-slate-100">
+            <p className="rules-content text-[11px] sm:text-xs leading-relaxed text-left space-y-1.5 sm:space-y-2 text-slate-100">
               <span className="rules-title block mb-1.5 font-bold text-center pb-1">
-                Oak's Master Rules
+                Oak&apos;s Master Rules
               </span>
               {RULES.map((rule, idx) => (
                 <motion.span
@@ -62,43 +108,116 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({ active, exiting = false,
           </motion.div>
         </div>
 
-        {/* Privacy Policy Consent */}
-        {active && !consentGiven && (
-          <div className="privacy-consent mt-4 text-left sm:text-sm max-w-md">
-            <p className="text-xs text-slate-300 mb-1">
-              By continuing, I agree to the <a href="/privacy-policy" className="text-blue-400 hover:text-blue-300">Privacy Policy</a> and <a href="/terms" className="text-blue-400 hover:text-blue-300">Terms of Service</a>. This includes data collection for gameplay, scoring, and multi-device session management as described in the DPDP Act, 2023.
-            </p>
-            <div className="form-check form-check-inline">
-              <input
-                className="form-check-input"
-                type="checkbox"
-                id="privacyConsent"
-                required
-                checked={consentGiven}
-                onChange={(e) => setConsentGiven(e.target.checked)}
-              />
-              <label className="form-check-label text-xs text-slate-400" htmlFor="privacyConsent">
-                I agree
-              </label>
-            </div>
-          </div>
-        )}
-
-        <motion.button
-          type="button"
-          whileHover={{ scale: 1.025, y: -1 }}
-          whileTap={{ scale: 0.96, y: 2 }}
-          transition={{ type: 'spring', stiffness: 450, damping: 24 }}
-          onClick={() => {
-            playSound('ok');
-            onAccept(consentGiven);
-          }}
-          className="btn-pokedex oak-ready-button w-full max-w-xs sm:max-w-xs flex items-center justify-center gap-2 py-3 text-xs sm:text-sm shrink-0"
-          disabled={!consentGiven}
+        {/* Terms & Conditions + Privacy Policy Consent Checkbox */}
+        <div
+          className={`max-w-[440px] px-2.5 py-1.5 rounded-lg flex items-start justify-center gap-2.5 text-left transition-colors ${
+            blockedAttempt && !consentGiven ? 'ring-1 ring-red-400/80 bg-red-950/25' : ''
+          }`}
         >
-          <AppIcon name="check_circle" className="text-base sm:text-lg" />
-          {consentGiven ? 'I&apos;M READY, PROFESSOR!' : 'Select I agree first'}
-        </motion.button>
+          <button
+            type="button"
+            id="privacyConsent"
+            role="checkbox"
+            aria-checked={consentGiven}
+            aria-label="Accept Terms & Conditions and Privacy Policy"
+            onClick={handleToggleCheckbox}
+            className="mt-0.5 w-5 h-5 rounded flex items-center justify-center shrink-0 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            <span
+              className={`w-5 h-5 rounded flex items-center justify-center border-2 transition-all ${
+                consentGiven
+                  ? 'bg-emerald-400 border-emerald-200 text-slate-950 shadow-[0_0_8px_rgba(52,211,153,0.7)]'
+                  : blockedAttempt
+                    ? 'bg-red-950/60 border-red-300 text-transparent'
+                    : 'bg-slate-950/65 border-slate-300/85 hover:border-white text-transparent'
+              }`}
+            >
+              {consentGiven && (
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  className="w-3.5 h-3.5"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M3.5 8.5L6.5 11.5L12.5 4.5"
+                    stroke="currentColor"
+                    strokeWidth="2.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              )}
+            </span>
+          </button>
+
+          <p className="text-[11px] sm:text-xs text-slate-300 leading-relaxed">
+            Review{' '}
+            <a
+              href="/terms"
+              onClick={(e) => {
+                e.preventDefault();
+                playSound('click');
+                onOpenLegalDoc('terms');
+              }}
+              className="text-blue-400 hover:text-blue-300 underline underline-offset-2 font-semibold"
+            >
+              Terms &amp; Conditions
+            </a>{' '}
+            and{' '}
+            <a
+              href="/privacy-policy"
+              onClick={(e) => {
+                e.preventDefault();
+                playSound('click');
+                onOpenLegalDoc('privacy');
+              }}
+              className="text-blue-400 hover:text-blue-300 underline underline-offset-2 font-semibold"
+            >
+              Privacy Policy
+            </a>{' '}
+            (DPDP Act, 2023).
+          </p>
+        </div>
+
+        {/* Blue Pokédex Action Button with Circle Tick Icon */}
+        <motion.div
+          key={`ready-bar-${shakeNonce}`}
+          initial={false}
+          animate={
+            blockedAttempt && shakeNonce > 0
+              ? { x: [0, -6, 6, -4, 4, 0] }
+              : { x: 0 }
+          }
+          transition={{ duration: 0.32 }}
+          className={`oak-ready-bar w-full max-w-[390px] rounded-[10px] bg-gradient-to-br from-[#3b82f6] to-[#2563eb] border-b-[4px] border-[#1d4ed8] shadow-[0_6px_16px_rgba(37,99,235,0.35),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-stretch overflow-hidden shrink-0 ${
+            blockedAttempt && !consentGiven ? 'ring-2 ring-red-400' : ''
+          }`}
+        >
+          <button
+            type="button"
+            onClick={handleReadyClick}
+            className="flex-1 min-w-0 min-h-[48px] px-3 sm:px-4 py-2.5 bg-transparent hover:bg-white/10 active:bg-black/10 text-white font-pixel text-[9px] sm:text-[10.5px] tracking-normal flex items-center justify-center gap-2 cursor-pointer transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+          >
+            <AppIcon name="check_circle" className="text-base sm:text-lg text-white shrink-0" />
+            <span>I&apos;M READY, PROFESSOR!</span>
+          </button>
+        </motion.div>
+
+        <AnimatePresence initial={false}>
+          {blockedAttempt && !consentGiven && (
+            <motion.div
+              role="alert"
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              className="w-full max-w-[390px] flex items-center justify-center gap-1.5 rounded-lg bg-red-950/75 border border-red-500/65 px-3 py-2 text-[11px] sm:text-xs text-red-200 leading-snug"
+            >
+              <AppIcon name="warning" className="text-red-400 text-sm shrink-0" />
+              <span>Not working — tick the checkbox above first!</span>
+            </motion.div>
+          )}
+        </AnimatePresence>
       </div>
     </div>
   );

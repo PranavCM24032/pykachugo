@@ -119,7 +119,7 @@ export const CameraGuideOverlay: React.FC<CameraGuideOverlayProps> = ({
       onShowToast('Game link copied', 'success');
     } else {
       playSound('error', 0.24);
-      onShowToast('Copy failed — copy the address bar link manually', 'error');
+      onShowToast('Copy link manually', 'error');
     }
   };
 

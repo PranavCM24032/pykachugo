@@ -1026,7 +1026,7 @@ export async function authenticateTeamCredentials(
                   reason: 'MULTI_DEVICE_BLOCKED',
                   errorMessage:
                     String(payload.blockedReason || '').trim() ||
-                    'Multi-device login blocked: this team is already active on another device. Ask an admin to clear the device lock.',
+                    'Multi-device login blocked: this team is already active on another device. Sign out there or ask an admin to clear the device lock.',
                 };
               }
               if (payload.reason === 'BLOCKED') {
@@ -1098,38 +1098,101 @@ export async function authenticateTeamCredentials(
  * Clear Team Device Lock:
  * Called when a user signs out to clear the server-side device lock,
  * so they can log in again on any device without getting MULTI_DEVICE_BLOCKED.
- * Uses the team's own email + plain text security key for validation.
+ * Uses the active team session (works even after page refresh) or email + security key.
  */
 export async function clearTeamDeviceLock(
   email: string,
-  securityKey: string
+  securityKey: string,
+  sessionFallback?: { tid?: string; sessionId?: string }
 ): Promise<{ ok: boolean; tid?: string; team?: string; error?: string }> {
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanKey = String(securityKey || '').trim();
-  if (!cleanEmail || !cleanKey) return { ok: false, error: 'Email and security key required.' };
+  const cleanTid = String(sessionFallback?.tid || '').trim().toUpperCase();
+  const sessionToken = cleanTid ? activeTeamSessionTokens.get(cleanTid) || '' : '';
+  const cleanSid = String(
+    sessionFallback?.sessionId || (cleanTid ? activeTeamSessionIds.get(cleanTid) : '') || ''
+  ).trim();
 
-  const keyDigest = sha256NormalizedHex(cleanKey);
+  const hasSessionAuth = Boolean(cleanTid && cleanSid && sessionToken);
+  const hasCredentialAuth = Boolean(cleanEmail && cleanKey);
+  if (!hasSessionAuth && !hasCredentialAuth) {
+    return { ok: false, error: 'Active session or email and security key required.' };
+  }
+
   const client = isBrowserOnline() ? getSupabaseClient() : null;
   if (!client) return { ok: false, error: 'You must be online with Supabase configured.' };
 
-  const rpcRes = await withAbortableRpcTimeout(
-    (signal) =>
-      client
-        .rpc('clear_team_device_lock', {
-          p_email: cleanEmail,
-          p_security_key: cleanKey,
-        })
-        .abortSignal(signal),
-    networkMonitor.getAdaptiveRpcTimeoutMs(8000),
-    'Supabase clear_team_device_lock RPC'
-  );
+  let rpcRes: { data: unknown; error: { code?: string; message?: string } | null } | null = null;
+  let lastThrownMessage = '';
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) {
+      const retryJitter = 300 + Math.floor(Math.random() * 350);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, retryJitter));
+      if (!isBrowserOnline()) {
+        return { ok: false, error: 'Connection lost while clearing device lock.' };
+      }
+    }
+
+    try {
+      let attemptRes = await withAbortableRpcTimeout(
+        (signal) =>
+          client
+            .rpc('clear_team_device_lock', {
+              p_email: cleanEmail,
+              p_security_key: cleanKey,
+              p_tid: cleanTid,
+              p_session_id: cleanSid,
+              p_session_token: sessionToken,
+            })
+            .abortSignal(signal),
+        networkMonitor.getAdaptiveRpcTimeoutMs(8000),
+        'Supabase clear_team_device_lock RPC'
+      );
+
+      if (attemptRes.error && isRpcMissingError(attemptRes.error) && hasCredentialAuth) {
+        attemptRes = await withAbortableRpcTimeout(
+          (signal) =>
+            client
+              .rpc('clear_team_device_lock', {
+                p_email: cleanEmail,
+                p_security_key: cleanKey,
+              })
+              .abortSignal(signal),
+          networkMonitor.getAdaptiveRpcTimeoutMs(8000),
+          'Supabase clear_team_device_lock legacy RPC'
+        );
+      }
+
+      rpcRes = attemptRes;
+      if (
+        attempt === 0 &&
+        attemptRes.error &&
+        !isRpcMissingError(attemptRes.error) &&
+        !isSupabaseSchemaError(attemptRes.error) &&
+        isTransientBackendError(attemptRes.error.message) &&
+        isBrowserOnline()
+      ) {
+        continue;
+      }
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to clear device lock.';
+      lastThrownMessage = msg;
+      if (attempt === 0 && isTransientBackendError(msg) && isBrowserOnline()) {
+        continue;
+      }
+      return { ok: false, error: msg };
+    }
+  }
+
+  if (!rpcRes) {
+    return { ok: false, error: lastThrownMessage || 'Unable to clear device lock.' };
+  }
 
   if (rpcRes.error) {
     if (isRpcMissingError(rpcRes.error)) {
       return { ok: false, error: 'Run the latest supabase/schema.sql in Supabase SQL Editor to enable Device Locks.' };
-    }
-    if (isSupabaseSchemaError(rpcRes.error)) {
-      return { ok: false, error: formatSupabaseRpcError(rpcRes.error, 'clearing device lock') };
     }
     return { ok: false, error: formatSupabaseRpcError(rpcRes.error, 'clearing device lock') };
   }
@@ -1138,11 +1201,20 @@ export async function clearTeamDeviceLock(
     ok?: boolean;
     tid?: string;
     team?: string;
+    error?: string;
   };
+  const resolvedTid = String(payload.tid || cleanTid || '').trim().toUpperCase();
+  if (payload.ok === true) {
+    await invalidateCachedTeamAuth({
+      tid: resolvedTid,
+      emails: cleanEmail ? [cleanEmail] : [],
+    }).catch(() => {});
+  }
   return {
     ok: payload.ok === true,
-    tid: String(payload.tid || '').trim().toUpperCase(),
+    tid: resolvedTid,
     team: String(payload.team || '').trim(),
+    error: payload.error ? String(payload.error) : undefined,
   };
 }
 
@@ -2195,6 +2267,12 @@ export function setActiveTeamSession(tid: string, sessionToken: string, sessionI
     activeTeamSessionTokens.set(cleanTid, sessionToken);
     if (sessionId.trim()) activeTeamSessionIds.set(cleanTid, sessionId.trim());
   }
+}
+
+export function getActiveTeamSessionId(tid: string): string {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid) return '';
+  return activeTeamSessionIds.get(cleanTid) || '';
 }
 
 export function clearActiveTeamSession(tid?: string): void {
@@ -4495,23 +4573,29 @@ export interface PersistedAdminSession {
 }
 
 function persistAdminSession(email: string, token: string): void {
-  if (typeof localStorage === 'undefined') return;
+  if (typeof sessionStorage === 'undefined') return;
   try {
     const session: PersistedAdminSession = {
       email,
       token,
       expiresAt: Date.now() + ADMIN_SESSION_TTL_MS,
     };
-    localStorage.setItem(STORAGE_KEYS.adminSessionKey, JSON.stringify(session));
+    sessionStorage.setItem(STORAGE_KEYS.adminSessionKey, JSON.stringify(session));
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(STORAGE_KEYS.adminSessionKey);
+    }
   } catch {
     // Private browsing or storage policy may prevent persistence; sign-in still works this tab.
   }
 }
 
 export function getPersistedAdminSession(): PersistedAdminSession | null {
-  if (typeof localStorage === 'undefined') return null;
+  if (typeof sessionStorage === 'undefined') return null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEYS.adminSessionKey);
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(STORAGE_KEYS.adminSessionKey);
+    }
+    const raw = sessionStorage.getItem(STORAGE_KEYS.adminSessionKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PersistedAdminSession>;
     const email = normalizeEmail(parsed.email);
@@ -4523,13 +4607,13 @@ export function getPersistedAdminSession(): PersistedAdminSession | null {
       !Number.isFinite(expiresAt) ||
       expiresAt <= Date.now()
     ) {
-      localStorage.removeItem(STORAGE_KEYS.adminSessionKey);
+      sessionStorage.removeItem(STORAGE_KEYS.adminSessionKey);
       return null;
     }
     return { email, token, expiresAt };
   } catch {
     try {
-      localStorage.removeItem(STORAGE_KEYS.adminSessionKey);
+      sessionStorage.removeItem(STORAGE_KEYS.adminSessionKey);
     } catch {
       // Ignore storage cleanup failures.
     }
@@ -4539,7 +4623,12 @@ export function getPersistedAdminSession(): PersistedAdminSession | null {
 
 export function clearPersistedAdminSession(): void {
   try {
-    localStorage.removeItem(STORAGE_KEYS.adminSessionKey);
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(STORAGE_KEYS.adminSessionKey);
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(STORAGE_KEYS.adminSessionKey);
+    }
   } catch {
     // Ignore storage cleanup failures.
   }

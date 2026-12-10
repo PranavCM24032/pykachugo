@@ -225,8 +225,16 @@ export function getDeepLinkCodeFromLocation(): { linkId: string; memeId: string;
   let rawSlug = '';
   if (!linkId && !memeId) {
     const seg = (window.location.pathname || '').split('/').filter(Boolean).pop();
-    if (seg && standardizeString(seg) !== 'ADMIN') {
-      rawSlug = standardizeString(seg);
+    const normalizedSeg = seg ? standardizeString(seg) : '';
+    if (
+      normalizedSeg &&
+      normalizedSeg !== 'ADMIN' &&
+      normalizedSeg !== 'PRIVACY-POLICY' &&
+      normalizedSeg !== 'PRIVACY' &&
+      normalizedSeg !== 'TERMS' &&
+      normalizedSeg !== 'TERMS-AND-CONDITIONS'
+    ) {
+      rawSlug = normalizedSeg;
     }
   }
   return { linkId, memeId, rawSlug };

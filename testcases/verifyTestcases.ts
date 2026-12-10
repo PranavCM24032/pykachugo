@@ -313,17 +313,28 @@ const tests: Record<string, TestFn> = {
     assert.ok(sql.includes("'sessionRevoked', COALESCE(v_session_revoked, FALSE)"));
     assert.ok(sql.includes('LOWER(TRIM(COALESCE(t.locked_session_id, \'\'))) = v_sid'));
 
+    assert.ok(sql.includes('CREATE OR REPLACE FUNCTION public.clear_team_device_lock('));
+    assert.ok(sql.includes('public.clear_team_device_lock(TEXT, TEXT, TEXT, TEXT, TEXT)'));
+    assert.equal(
+      /CREATE OR REPLACE FUNCTION public\.clear_team_device_lock[\s\S]*?LANGUAGE plpgsql\s+STABLE/i.test(sql),
+      false,
+      'clear_team_device_lock must not be STABLE because it updates teams and deletes sessions'
+    );
+
     const backend = readRepoFile('src/services/gameBackend.ts');
     assert.ok(backend.includes('export function getOrCreateDeviceId('));
     assert.ok(backend.includes("reason: 'MULTI_DEVICE_BLOCKED'"));
     assert.ok(backend.includes('p_device_id: cleanDeviceId'));
     assert.ok(backend.includes('sessionRevoked'));
+    assert.ok(backend.includes('export async function clearTeamDeviceLock('));
+    assert.ok(backend.includes('p_session_token: sessionToken'));
 
     const app = readRepoFile('src/App.tsx');
     assert.ok(app.includes('getOrCreateDeviceId()'));
     assert.ok(app.includes("auth.reason === 'MULTI_DEVICE_BLOCKED'"));
     assert.ok(app.includes('status.sessionRevoked'));
     assert.ok(app.includes('TEAM_SESSION_REVOKED_EVENT'));
+    assert.ok(app.includes('clearTeamDeviceLock(signOutEmail'));
   },
 
   // ===== 02: Scanner, Start Codes & Deep Links =====
@@ -1348,6 +1359,52 @@ const tests: Record<string, TestFn> = {
     assert.ok(dashboardSrc.includes('AdminDeviceLocksPanel'));
     assert.ok(dashboardSrc.includes("'DEVICES'"));
     assert.ok(dashboardSrc.includes('tab-DEVICES'));
+  },
+
+  'TC-AUDIT-01': () => {
+    const sql = readRepoFile('supabase/schema.sql');
+    // 1. Session-based clear_team_device_lock works without _assert_team_session expiry gate and rejects blocked teams
+    const clearFnMatch = sql.match(/CREATE OR REPLACE FUNCTION public\.clear_team_device_lock[\s\S]*?\$\$;/);
+    assert.ok(clearFnMatch, 'Missing clear_team_device_lock SQL definition');
+    const clearFnSql = clearFnMatch[0];
+    assert.equal(
+      clearFnSql.includes('_assert_team_session'),
+      false,
+      'clear_team_device_lock must validate team_sessions without failing on expired TTL'
+    );
+    assert.ok(
+      clearFnSql.includes('COALESCE(t.is_blocked, FALSE) AS is_blocked') &&
+        clearFnSql.includes('COALESCE(v_team.is_blocked, FALSE) = TRUE'),
+      'clear_team_device_lock must reject blocked teams in both auth branches'
+    );
+
+    // 2. Active locked sessions survive stale session pruning and use 7-day TTL
+    assert.ok(sql.includes("INTERVAL '7 days'"), 'team_sessions should use 7-day TTL');
+    assert.ok(
+      sql.includes("LOWER(TRIM(COALESCE(t.locked_session_id, ''))) = s.session_id") &&
+        sql.includes("LOWER(TRIM(COALESCE(t.locked_session_id, ''))) = s2.session_id"),
+      'Stale team_sessions cleanup must preserve active device-locked sessions'
+    );
+
+    // 3. Backend and App enforce strict single-device logout/retry, boot session sync, and preserved UI invariants
+    const backendSrc = readRepoFile('src/services/gameBackend.ts');
+    assert.ok(backendSrc.includes('export function getActiveTeamSessionId('));
+    assert.ok(backendSrc.includes("Sign out there or ask an admin to clear the device lock."));
+
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.ok(appSrc.includes('getActiveTeamSessionId(tid)'));
+    assert.ok(appSrc.includes('if (isRegSubmittingRef.current) return;'));
+    assert.ok(appSrc.includes('skipRemoteFlush = false'));
+    assert.ok(appSrc.includes('Could not clear device lock. Retry, or sign out anyway and ask admin.'));
+    assert.ok(appSrc.includes("'Lock active; ask admin'"));
+    assert.ok(appSrc.includes("'Offline: lock kept'"));
+
+    const step0Src = readRepoFile('src/components/steps/Step0Rules.tsx');
+    assert.equal(step0Src.includes('I agree to'), false, 'Step 0 checkbox must remain standalone without "I agree to..." copy');
+    assert.ok(step0Src.includes('id="privacyConsent"'), 'Step 0 standalone checkbox must exist');
+
+    const step3Src = readRepoFile('src/components/steps/Step3Puzzle.tsx');
+    assert.equal(step3Src.includes('>Tabs '), false, 'Step 3 tab switch badge must render counts only without "Tabs"');
   },
 };
 

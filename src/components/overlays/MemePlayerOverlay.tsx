@@ -169,7 +169,7 @@ export const MemePlayerOverlay: React.FC<MemePlayerOverlayProps> = ({
     }
 
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      onShowToastRef.current('Meme video requires an internet connection.', 'error');
+      onShowToastRef.current('Internet required', 'error');
       onCloseRef.current();
       return;
     }
@@ -244,7 +244,7 @@ export const MemePlayerOverlay: React.FC<MemePlayerOverlayProps> = ({
               },
               onError: () => {
                 if (cancelled) return;
-                onShowToastRef.current('Unable to play meme clip. Please try again later.', 'error');
+                onShowToastRef.current('Video unavailable', 'error');
                 onCloseRef.current();
               },
             },
@@ -255,7 +255,7 @@ export const MemePlayerOverlay: React.FC<MemePlayerOverlayProps> = ({
         })
         .catch(() => {
           if (!cancelled) {
-            onShowToastRef.current('Unable to load the meme player. Please try again later.', 'error');
+            onShowToastRef.current('Player unavailable', 'error');
             onCloseRef.current();
           }
         });

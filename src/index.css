@@ -888,7 +888,7 @@
     }
   }
 
-  .pokedex-viewport input,
+  .pokedex-viewport input:not([type='checkbox']):not([type='radio']),
   .pokedex-viewport select,
   .pokedex-viewport textarea {
     font-size: clamp(13px, 1.8vmin, 15px);
@@ -904,14 +904,14 @@
   }
 
   @media (max-width: 639px) {
-    .pokedex-viewport input,
+    .pokedex-viewport input:not([type='checkbox']):not([type='radio']),
     .pokedex-viewport select,
     .pokedex-viewport textarea {
       font-size: 16px;
     }
   }
 
-  .pokedex-viewport input:focus,
+  .pokedex-viewport input:not([type='checkbox']):not([type='radio']):focus,
   .pokedex-viewport select:focus {
     border-color: #3b82f6;
     outline: none;

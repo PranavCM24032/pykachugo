@@ -18,6 +18,7 @@ import {
   awaitPendingLinkedPoolsForEpoch,
   clearActiveTeamSession,
   clearGameStateLocal,
+  clearTeamDeviceLock,
   computeLocalUnlocked,
   deletePuzzleNotebookEntry,
   extractMissionLevelNumber,
@@ -27,6 +28,7 @@ import {
   flushPendingGameplayState,
   flushPendingSubmissions,
   generateSessionId,
+  getActiveTeamSessionId,
   getCachedMemeById,
   getCachedNextPuzzles,
   getCachedPuzzleById,
@@ -112,6 +114,7 @@ import { PortraitLockOverlay } from './components/overlays/PortraitLockOverlay';
 import { OfflineIndicator } from './components/ui/OfflineIndicator';
 import { PWAInstallButton } from './components/ui/PWAInstallButton';
 import { AppIcon } from './components/ui/AppIcon';
+import { LegalDocsPage, type LegalDocTab } from './components/legal/LegalDocsPage';
 import {
   WrongAnswerGlassFx,
   preloadCatalogAttackChunks,
@@ -163,11 +166,41 @@ function checkIsAdminRoute(): boolean {
   return path.endsWith('/admin') || hash === '#admin' || adminParam === '1' || adminParam === 'true';
 }
 
+function checkIsLegalRoute(): LegalDocTab | null {
+  const path = window.location.pathname.toLowerCase().replace(/\/+$/, '');
+  const hash = window.location.hash.toLowerCase();
+  const params = new URLSearchParams(window.location.search);
+  const legalParam = (params.get('legal') || '').toLowerCase();
+  if (
+    path.endsWith('/privacy-policy') ||
+    path.endsWith('/privacy') ||
+    hash === '#privacy-policy' ||
+    hash === '#privacy' ||
+    legalParam === 'privacy'
+  ) {
+    return 'privacy';
+  }
+  if (
+    path.endsWith('/terms') ||
+    path.endsWith('/terms-and-conditions') ||
+    hash === '#terms' ||
+    hash === '#terms-and-conditions' ||
+    legalParam === 'terms'
+  ) {
+    return 'terms';
+  }
+  return null;
+}
+
 export default function App() {
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(checkIsAdminRoute);
+  const [legalRoute, setLegalRoute] = useState<LegalDocTab | null>(checkIsLegalRoute);
 
   useEffect(() => {
-    const syncRoute = () => setIsAdminRoute(checkIsAdminRoute());
+    const syncRoute = () => {
+      setIsAdminRoute(checkIsAdminRoute());
+      setLegalRoute(checkIsLegalRoute());
+    };
     window.addEventListener('popstate', syncRoute);
     window.addEventListener('hashchange', syncRoute);
     return () => {
@@ -178,7 +211,7 @@ export default function App() {
 
   // Best-effort privacy blackout for screenshot shortcuts and app focus loss (player view only).
   useEffect(() => {
-    if (isAdminRoute) {
+    if (isAdminRoute || legalRoute !== null) {
       document.documentElement.classList.remove('screenshot-blackout-active');
       return;
     }
@@ -222,7 +255,7 @@ export default function App() {
       if (restoreTimer !== null) window.clearTimeout(restoreTimer);
       document.documentElement.classList.remove('screenshot-blackout-active');
     };
-  }, [isAdminRoute]);
+  }, [isAdminRoute, legalRoute]);
 
   useEffect(() => {
     if (window.location.protocol !== 'https:') return;
@@ -231,13 +264,26 @@ export default function App() {
     if (canonical) canonical.href = currentUrl;
     const ogUrl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
     if (ogUrl) ogUrl.content = currentUrl;
-  }, [isAdminRoute]);
+  }, [isAdminRoute, legalRoute]);
 
   if (isAdminRoute) {
     return (
       <Suspense fallback={<div className="min-h-screen bg-[#030712]" />}>
         <AdminDashboard />
       </Suspense>
+    );
+  }
+
+  if (legalRoute !== null) {
+    return (
+      <LegalDocsPage
+        initialTab={legalRoute}
+        mode="page"
+        onClose={() => {
+          window.history.pushState({}, '', '/');
+          setLegalRoute(null);
+        }}
+      />
     );
   }
 
@@ -284,6 +330,8 @@ const PokedexGameApp: React.FC = () => {
     reason: 'inapp' | 'permission';
   }>({ visible: false, reason: 'permission' });
   const [activeMeme, setActiveMeme] = useState<MemeEntry | null>(null);
+  const [legalModalTab, setLegalModalTab] = useState<LegalDocTab | null>(null);
+  const [externalConsentTick, setExternalConsentTick] = useState(0);
 
   // Team & Session State
   const [currentTeam, setCurrentTeam] = useState('');
@@ -338,7 +386,12 @@ const PokedexGameApp: React.FC = () => {
   const tabSwitchLimitsRef = useRef<TabSwitchLimitsConfig>(tabSwitchLimits);
   tabSwitchLimitsRef.current = tabSwitchLimits;
   const finishSignOutRef = useRef<
-    ((blockedMessage?: string, noticeKind?: 'blocked' | 'session_cleared') => void) | null
+    ((
+      blockedMessage?: string,
+      noticeKind?: 'blocked' | 'session_cleared',
+      customToast?: { message: string; type: 'info' | 'success' | 'error' },
+      skipRemoteFlush?: boolean
+    ) => void) | null
   >(null);
   const blockKickInFlightRef = useRef(false);
 
@@ -467,13 +520,16 @@ const PokedexGameApp: React.FC = () => {
 
   const showToast = useCallback(
     (message: string, type: 'info' | 'success' | 'error' = 'info') => {
+      const normalized = String(message || '').replace(/\s+/g, ' ').trim();
+      const compactMessage =
+        normalized.length > 44 ? `${normalized.slice(0, 41).trimEnd()}...` : normalized;
       const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
       }
-      // Strictly one toast visible at a time
-      setToasts([{ id, message, type }]);
+      // Strictly one short toast visible at a time
+      setToasts([{ id, message: compactMessage, type }]);
       toastTimerRef.current = window.setTimeout(() => {
         toastTimerRef.current = null;
         setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -888,7 +944,6 @@ const PokedexGameApp: React.FC = () => {
       try {
         // Check if user has already accepted privacy policy
         const consentGiven = localStorage.getItem(STORAGE_KEYS.privacyConsentGiven) === '1';
-        const consentTimestamp = localStorage.getItem(STORAGE_KEYS.privacyConsentTimestamp) || '0';
 
         // If user has given consent, skip the Oak rules screen
         if (consentGiven) {
@@ -952,7 +1007,7 @@ const PokedexGameApp: React.FC = () => {
                     setCurrentPuzzle(null);
                     setNextPuzzles([]);
                     setUrlLockedPuzzle(null);
-                    setCurrentStep(0);
+                    setCurrentStep(consentGiven ? 1 : 0);
                   } else {
                     localStorage.setItem(STORAGE_KEYS.gameEpoch, String(res.epoch));
                   }
@@ -1055,7 +1110,7 @@ const PokedexGameApp: React.FC = () => {
           clearGameStateLocal();
           if (!cancelled) {
             setFormSecurityKey('');
-            setCurrentStep(1);
+            setCurrentStep(consentGiven ? 1 : 0);
           }
         }
 
@@ -1076,7 +1131,7 @@ const PokedexGameApp: React.FC = () => {
             savedState.currentMissionLevel ||
             defaultMission;
           const restoredLanguage = (savedState.currentLanguage as LanguageCode) || defaultLang;
-          const restoredSessionId = savedState.sessionId || sessionId;
+          const restoredSessionId = getActiveTeamSessionId(tid) || savedState.sessionId || sessionId;
           const localScoreState = getTeamScoreStateLocal(tid);
           const localBootStepQuick: StepId | undefined =
             savedState.currentStep === 2 ||
@@ -1127,7 +1182,7 @@ const PokedexGameApp: React.FC = () => {
                 setNextPuzzles([]);
                 setUrlLockedPuzzle(null);
                 setCurrentStep((prev) => (prev === 3 || prev === 4 || prev === 'startcode' ? 2 : prev));
-                showToast('New game epoch started by admin!', 'info');
+                showToast('New game started!', 'info');
                 void retrieveAndCacheStarterPackOnLogin({
                   tid,
                   sessionId: restoredSessionId,
@@ -1274,7 +1329,7 @@ const PokedexGameApp: React.FC = () => {
           setCurrentTeamTid(tid);
           setCurrentMissionLevel(restoredMission);
           setCurrentLanguage(restoredLanguage);
-          if (savedState.sessionId) setSessionId(savedState.sessionId);
+          if (restoredSessionId) setSessionId(restoredSessionId);
           setTabSwitchCount(restoredTabSwitches);
           setScore(restoredScore);
           setSolvedIds(restoredSolved);
@@ -1763,11 +1818,14 @@ const PokedexGameApp: React.FC = () => {
             tabSwitchLimitsRef.current.mode === 'level' && activeLevelNum >= 1 && activeLevelNum <= 3
               ? `Auto-blocked: Level ${activeLevelNum} tab-switch limit reached (${nextTabs}/${result.tabSwitchLimit}). Contact admin immediately to unblock.`
               : `Auto-blocked: tab-switch limit reached (${nextTabs}/${result.tabSwitchLimit}). Contact admin immediately to unblock.`;
-          finishSignOutRef.current?.(reason);
+          finishSignOutRef.current?.(reason, 'blocked', undefined, true);
           blockKickInFlightRef.current = false;
         } else if (!result.ok && reachedLocalLimit) {
           finishSignOutRef.current?.(
-            'The tab-switch limit was reached, but the server could not confirm the block. Reconnect and contact an admin.'
+            'The tab-switch limit was reached, but the server could not confirm the block. Reconnect and contact an admin.',
+            'blocked',
+            undefined,
+            true
           );
         }
       });
@@ -1817,7 +1875,7 @@ const PokedexGameApp: React.FC = () => {
         setPenaltyResetCount((c) => c + 1);
         playSound('penalty');
         recordTabSwitchPenalty();
-        showToast('Tab switch during penalty! Penalty added & timer reset.', 'error');
+        showToast('Penalty reset! +1 tab', 'error');
         return;
       }
 
@@ -2389,6 +2447,7 @@ const PokedexGameApp: React.FC = () => {
 
   // Step 1: Simple Team Login (email + bcrypt security key verified server-side)
   const performRegistrationLogin = async () => {
+    if (isRegSubmittingRef.current) return;
     const emailInput = normalizeEmail(formEmail);
     const secKey = formSecurityKey.trim();
 
@@ -2431,13 +2490,20 @@ const PokedexGameApp: React.FC = () => {
     }
 
     setRegFeedback(null);
+    isRegSubmittingRef.current = true;
     setIsRegSubmitting(true);
     const loginToken = ++loginSyncTokenRef.current;
     startSyncBar(0.22);
 
     try {
       const clientDeviceId = getOrCreateDeviceId();
-      const auth = await authenticateTeamCredentials(emailInput, secKey, sessionId, clientDeviceId);
+      const loginSessionId = currentTeamTidRef.current ? sessionId : generateSessionId();
+      const auth = await authenticateTeamCredentials(
+        emailInput,
+        secKey,
+        loginSessionId,
+        clientDeviceId
+      );
       if (loginToken !== loginSyncTokenRef.current) return;
       if (!auth.ok || !auth.team) {
         resetSyncBar();
@@ -2462,7 +2528,7 @@ const PokedexGameApp: React.FC = () => {
 
         const message = isMultiDeviceBlocked
           ? auth.errorMessage ||
-            'Multi-device login blocked: this team is already active on another device. Ask an admin to clear the device lock.'
+            'Multi-device login blocked: this team is already signed in on another device. Sign out there or ask an admin to clear the device lock.'
           : isBlocked
             ? auth.errorMessage || 'Your team is blocked. Contact admin immediately to unblock.'
             : isRateLimited
@@ -2647,7 +2713,7 @@ const PokedexGameApp: React.FC = () => {
             setNextPuzzles([]);
             setUrlLockedPuzzle(null);
             setCurrentStep((prev) => (prev === 3 || prev === 4 || prev === 'startcode' ? 2 : prev));
-            showToast('New game epoch started by admin!', 'info');
+            showToast('New game started!', 'info');
           }
           if (lateCatalog.summaries.length > 0) {
             setPuzzleSummaries(lateCatalog.summaries);
@@ -3050,6 +3116,7 @@ const PokedexGameApp: React.FC = () => {
       setRegFeedback({ message: msg, type: 'error' });
       playSound('error');
     } finally {
+      isRegSubmittingRef.current = false;
       setIsRegSubmitting(false);
     }
   };
@@ -3083,7 +3150,7 @@ const PokedexGameApp: React.FC = () => {
           const msg =
             status.blockedReason ||
             'Your team has been blocked by admin. Contact admin immediately.';
-          finishSignOutRef.current?.(msg, 'blocked');
+          finishSignOutRef.current?.(msg, 'blocked', undefined, true);
           blockKickInFlightRef.current = false;
         } else if (
           currentTeamTid &&
@@ -3095,7 +3162,9 @@ const PokedexGameApp: React.FC = () => {
           blockKickInFlightRef.current = true;
           finishSignOutRef.current?.(
             'Your device lock was cleared by admin (previous session logged out). Sign in again if authorized.',
-            'session_cleared'
+            'session_cleared',
+            undefined,
+            true
           );
           blockKickInFlightRef.current = false;
         } else if (
@@ -3173,7 +3242,7 @@ const PokedexGameApp: React.FC = () => {
       if (scanPendingRef.current) return;
       const code = extractUniversalScanCode(rawCode);
       if (!code) {
-        showToast('❌ Invalid Signal - Access Denied', 'error');
+        showToast('❌ Invalid Signal', 'error');
         playSound('error');
         return;
       }
@@ -3348,9 +3417,9 @@ const PokedexGameApp: React.FC = () => {
           }
         } catch (err) {
           const msg =
-            err instanceof Error
+            err instanceof Error && err.message.trim().length <= 36
               ? err.message
-              : 'Unable to retrieve puzzles while offline without cache.';
+              : 'Puzzle cache unavailable';
           showToast(msg, 'error');
           playSound('error');
         } finally {
@@ -3553,7 +3622,7 @@ const PokedexGameApp: React.FC = () => {
 
     const isExit = isExitAnswerInput(raw);
     if (isExit && !isExitAllowedForPuzzle(currentPuzzle)) {
-      showToast('EXITT IS NOT AVAILABLE FOR MINI OR END CELEBRATION PUZZLES', 'error');
+      showToast('EXITT disabled here', 'error');
       setAnswerValue('');
       return;
     }
@@ -3834,7 +3903,7 @@ const PokedexGameApp: React.FC = () => {
       return;
     }
     if (!puzzleHasHint(currentPuzzle)) {
-      showToast('No hint available for this puzzle.', 'info');
+      showToast('No hint available', 'info');
       return;
     }
     answerInputRef.current?.blur();
@@ -3844,7 +3913,7 @@ const PokedexGameApp: React.FC = () => {
     }
     hintRequestTimeoutRef.current = window.setTimeout(() => {
       setHintRequestOpen(false);
-      showToast('Hint request timed out', 'error');
+      showToast('Hint timed out', 'error');
     }, HINT_SETTINGS.hintRequestTimeout * 1000);
   };
 
@@ -3888,7 +3957,9 @@ const PokedexGameApp: React.FC = () => {
 
   const finishSignOut = (
     blockedMessage?: string,
-    noticeKind: 'blocked' | 'session_cleared' = 'blocked'
+    noticeKind: 'blocked' | 'session_cleared' = 'blocked',
+    customToast?: { message: string; type: 'info' | 'success' | 'error' },
+    skipRemoteFlush = false
   ) => {
     signOutAttemptRef.current += 1;
     scanPendingRef.current = false;
@@ -3904,8 +3975,10 @@ const PokedexGameApp: React.FC = () => {
     setSignOutCanAnyway(true);
     playSound(blockedMessage ? 'error' : 'click');
     if ('vibrate' in navigator) navigator.vibrate(blockedMessage ? [80, 40, 80] : 40);
-    void flushPendingGameplayState(currentTeamTid);
-    void flushPendingSubmissions(true);
+    if (!skipRemoteFlush && !blockedMessage) {
+      void flushPendingGameplayState(currentTeamTid);
+      void flushPendingSubmissions(true);
+    }
     clearActiveTeamSession(currentTeamTid);
     starterRootIdRef.current = 0;
     starterKeyDigestRef.current = '';
@@ -3931,6 +4004,7 @@ const PokedexGameApp: React.FC = () => {
     setCurrentMissionLevel('');
     setFormSecurityKey('');
     setRegFeedback(blockedMessage ? { message: blockedMessage, type: 'error' } : null);
+    isRegSubmittingRef.current = false;
     setIsRegSubmitting(false);
     setSessionId(generateSessionId());
     setCurrentPuzzle(null);
@@ -3946,14 +4020,18 @@ const PokedexGameApp: React.FC = () => {
     setHintsUsedIds([]);
     clearGameStateLocal();
 
-    showToast(
-      blockedMessage
-        ? noticeKind === 'session_cleared'
-          ? 'Device session cleared by admin.'
-          : 'Team blocked — contact admin.'
-        : 'Trainer signed out.',
-      blockedMessage ? 'error' : 'success'
-    );
+    if (customToast) {
+      showToast(customToast.message, customToast.type);
+    } else {
+      showToast(
+        blockedMessage
+          ? noticeKind === 'session_cleared'
+            ? 'Session cleared'
+            : 'Team blocked'
+          : 'Trainer signed out',
+        blockedMessage ? 'error' : 'success'
+      );
+    }
     setCurrentStep(1);
   };
   finishSignOutRef.current = finishSignOut;
@@ -4025,25 +4103,72 @@ const PokedexGameApp: React.FC = () => {
       return;
     }
 
-    // Clear server-side device lock so the user can log in again on any device
-    let deviceLockFreed = false;
+    // Clear server-side device lock so another device can log in strictly after logout
+    let signOutToast: { message: string; type: 'info' | 'success' | 'error' } | undefined;
     if (isBrowserOnline() && hasRemoteBackend() && currentTeamTid) {
+      let lockCleared = false;
       try {
-        const clearRes = await clearTeamDeviceLock(formEmail, formSecurityKey);
-        if (clearRes.ok) {
-          deviceLockFreed = true;
-          showToast('Device lock cleared. You can now sign in on any device.', 'success');
-        } else {
-          showToast('Failed to clear device lock: ' + (clearRes.error || 'unknown error'), 'error');
-        }
-      } catch (err) {
-        showToast('Error clearing device lock.', 'error');
-        // Continue with sign-out even if lock clear failed
+        const signOutEmail = formEmail || getRememberedTeamInfo()?.email || '';
+        const clearRes = await clearTeamDeviceLock(signOutEmail, formSecurityKey, {
+          tid: currentTeamTid,
+          sessionId,
+        });
+        if (attemptId !== signOutAttemptRef.current) return;
+        lockCleared = Boolean(clearRes.ok);
+      } catch {
+        if (attemptId !== signOutAttemptRef.current) return;
+        lockCleared = false;
       }
+
+      if (!lockCleared) {
+        setSignOutSyncing(false);
+        setSignOutSyncError(
+          'Could not clear device lock. Retry, or sign out anyway and ask admin.'
+        );
+        setSignOutCanAnyway(true);
+        return;
+      }
+      signOutToast = { message: 'Signed out', type: 'success' };
+    } else if (!isBrowserOnline() && hasRemoteBackend() && currentTeamTid) {
+      signOutToast = { message: 'Offline: lock kept', type: 'info' };
     }
 
     setSignOutSyncing(false);
-    finishSignOut();
+    finishSignOut(undefined, 'blocked', signOutToast, true);
+  };
+
+  const handleSignOutAnyway = async () => {
+    if (signOutSyncing) return;
+    const attemptId = ++signOutAttemptRef.current;
+    let signOutToast: { message: string; type: 'info' | 'success' | 'error' } | undefined;
+    if (isBrowserOnline() && hasRemoteBackend() && currentTeamTid) {
+      setSignOutSyncing(true);
+      try {
+        const signOutEmail = formEmail || getRememberedTeamInfo()?.email || '';
+        const clearRes = await Promise.race([
+          clearTeamDeviceLock(signOutEmail, formSecurityKey, {
+            tid: currentTeamTid,
+            sessionId,
+          }).catch(() => null),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2500)),
+        ]);
+        if (attemptId !== signOutAttemptRef.current) return;
+        if (clearRes?.ok) {
+          signOutToast = { message: 'Signed out', type: 'success' };
+        } else {
+          signOutToast = {
+            message: 'Lock active; ask admin',
+            type: 'info',
+          };
+        }
+      } finally {
+        setSignOutSyncing(false);
+      }
+    } else if (!isBrowserOnline() && hasRemoteBackend() && currentTeamTid) {
+      signOutToast = { message: 'Offline: lock kept', type: 'info' };
+    }
+    if (attemptId !== signOutAttemptRef.current) return;
+    finishSignOut(undefined, 'blocked', signOutToast, true);
   };
 
   const handleCancelSignOut = () => {
@@ -4124,7 +4249,7 @@ const PokedexGameApp: React.FC = () => {
           setCurrentPuzzle(null);
           setNextPuzzles([]);
           setUrlLockedPuzzle(null);
-          showToast('New game epoch started by admin!', 'info');
+          showToast('New game started!', 'info');
           void retrieveAndCacheStarterPackOnLogin({
             tid: currentTeamTid || 'GUEST',
             sessionId,
@@ -4303,17 +4428,22 @@ const PokedexGameApp: React.FC = () => {
               <Step0Rules
                 active={currentStep === 0}
                 exiting={exitingStep === 0}
-                onAccept={(consentGiven) => {
-              playSound('ok');
-              // Save privacy consent to localStorage
-              try {
-                localStorage.setItem(STORAGE_KEYS.privacyConsentGiven, '1');
-                localStorage.setItem(STORAGE_KEYS.privacyConsentTimestamp, String(Date.now()));
-              } catch {
-                // ignore storage errors
-              }
-              setCurrentStep(1);
-            }}
+                externalConsentTick={externalConsentTick}
+                onOpenLegalDoc={(tab) => setLegalModalTab(tab)}
+                onBlockedSubmit={() => {
+                  showToast('Not working — tick box!', 'error');
+                }}
+                onAccept={() => {
+                  playSound('ok');
+                  // Save privacy consent to localStorage
+                  try {
+                    localStorage.setItem(STORAGE_KEYS.privacyConsentGiven, '1');
+                    localStorage.setItem(STORAGE_KEYS.privacyConsentTimestamp, String(Date.now()));
+                  } catch {
+                    // ignore storage errors
+                  }
+                  setCurrentStep(1);
+                }}
               />
 
               <Step1Login
@@ -4332,6 +4462,7 @@ const PokedexGameApp: React.FC = () => {
                 shakeField={regShakeField}
                 isSubmitting={isRegSubmitting}
                 onSubmit={handleStep1Submit}
+                onOpenLegalDoc={(tab) => setLegalModalTab(tab)}
               />
 
               <Suspense fallback={null}>
@@ -4397,6 +4528,14 @@ const PokedexGameApp: React.FC = () => {
                       });
                     }}
                     tabSwitchCount={Math.max(0, tabSwitchCount)}
+                    tabSwitchLimit={Math.max(
+                      0,
+                      resolveTabSwitchLimitForLevel(
+                        tabSwitchLimits,
+                        currentPuzzle?.level,
+                        currentMissionLevel
+                      )
+                    )}
                   />
                 )}
 
@@ -4455,7 +4594,7 @@ const PokedexGameApp: React.FC = () => {
                   syncError={signOutSyncError}
                   canSignOutAnyway={signOutCanAnyway}
                   onConfirm={handleConfirmSignOut}
-                  onSignOutAnyway={() => finishSignOut()}
+                  onSignOutAnyway={handleSignOutAnyway}
                   onCancel={handleCancelSignOut}
                 />
               )}
@@ -4566,6 +4705,21 @@ const PokedexGameApp: React.FC = () => {
       </div>
 
       <PortraitLockOverlay />
+      {legalModalTab !== null && (
+        <LegalDocsPage
+          initialTab={legalModalTab}
+          mode="modal"
+          onClose={() => setLegalModalTab(null)}
+          onAgreeAndReturn={
+            currentStep === 0
+              ? () => {
+                  setExternalConsentTick((n) => n + 1);
+                  setLegalModalTab(null);
+                }
+              : undefined
+          }
+        />
+      )}
       </div>
     </MotionConfig>
   );

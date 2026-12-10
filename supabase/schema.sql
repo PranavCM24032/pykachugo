@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS public.team_sessions (
   session_id TEXT NOT NULL,
   token_digest TEXT NOT NULL,
   issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '12 hours'),
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '7 days'),
   PRIMARY KEY (tid, session_id)
 );
 
@@ -709,7 +709,7 @@ BEGIN
     RETURN jsonb_build_object(
       'authorized', FALSE,
       'reason', 'MULTI_DEVICE_BLOCKED',
-      'blockedReason', 'Multi-device login blocked: this team is already active on another device. Ask an admin to clear the device lock.'
+      'blockedReason', 'Multi-device login blocked: this team is already active on another device. Sign out there or ask an admin to clear the device lock.'
     );
   END IF;
 
@@ -720,10 +720,18 @@ BEGIN
   WHERE tid = v_tid;
 
   IF random() < 0.02 THEN
-    DELETE FROM public.team_sessions
-    WHERE (tid, session_id) IN (
-      SELECT tid, session_id FROM public.team_sessions
-      WHERE expires_at <= NOW()
+    DELETE FROM public.team_sessions s
+    WHERE (s.tid, s.session_id) IN (
+      SELECT s2.tid, s2.session_id
+      FROM public.team_sessions s2
+      WHERE s2.expires_at <= NOW()
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.teams t
+          WHERE t.tid = s2.tid
+            AND LOWER(TRIM(COALESCE(t.locked_session_id, ''))) = s2.session_id
+            AND COALESCE(NULLIF(TRIM(t.locked_device_id), ''), '') <> ''
+        )
       LIMIT 200
     );
   END IF;
@@ -742,7 +750,7 @@ BEGIN
     v_session_id,
     encode(digest(v_token, 'sha256'), 'hex'),
     NOW(),
-    NOW() + INTERVAL '24 hours'
+    NOW() + INTERVAL '7 days'
   )
   ON CONFLICT (tid, session_id) DO UPDATE SET
     token_digest = EXCLUDED.token_digest,
@@ -808,11 +816,55 @@ BEGIN
     IF v_recent_fails >= 10 THEN
       RAISE EXCEPTION 'Too many failed admin sign-in attempts. Please wait % seconds.', v_retry_after;
     END IF;
+  ELSE
+    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
+    IF EXISTS (
+      SELECT 1
+      FROM public.puzzles parent
+      WHERE parent.id <> p_root_id
+        AND p_root_id = ANY(parent.next_puzzle_id)
+    ) THEN
+      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
+        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
+      END IF;
+      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.team_progress tp
+        WHERE tp.tid = v_tid
+          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
+          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
+      ) THEN
+        RAISE EXCEPTION 'Puzzle pool is locked for this team';
+      END IF;
+    END IF;
   END IF;
 
   IF v_admin_found THEN
     IF v_legacy_hash <> '' THEN
       v_match := (crypt(v_pass, v_legacy_hash) = v_legacy_hash);
+    END IF;
+  ELSE
+    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
+    IF EXISTS (
+      SELECT 1
+      FROM public.puzzles parent
+      WHERE parent.id <> p_root_id
+        AND p_root_id = ANY(parent.next_puzzle_id)
+    ) THEN
+      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
+        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
+      END IF;
+      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.team_progress tp
+        WHERE tp.tid = v_tid
+          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
+          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
+      ) THEN
+        RAISE EXCEPTION 'Puzzle pool is locked for this team';
+      END IF;
     END IF;
   END IF;
 
@@ -820,6 +872,28 @@ BEGIN
     v_rl := public._check_sliding_rate_limit(v_fail_bucket, 60, 10);
     IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
       RAISE EXCEPTION 'Too many failed admin sign-in attempts. Please wait % seconds.', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 10);
+    END IF;
+  ELSE
+    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
+    IF EXISTS (
+      SELECT 1
+      FROM public.puzzles parent
+      WHERE parent.id <> p_root_id
+        AND p_root_id = ANY(parent.next_puzzle_id)
+    ) THEN
+      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
+        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
+      END IF;
+      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.team_progress tp
+        WHERE tp.tid = v_tid
+          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
+          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
+      ) THEN
+        RAISE EXCEPTION 'Puzzle pool is locked for this team';
+      END IF;
     END IF;
   END IF;
 
@@ -1150,6 +1224,28 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
       RAISE EXCEPTION 'Unauthorized team access';
     END IF;
+  ELSE
+    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
+    IF EXISTS (
+      SELECT 1
+      FROM public.puzzles parent
+      WHERE parent.id <> p_root_id
+        AND p_root_id = ANY(parent.next_puzzle_id)
+    ) THEN
+      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
+        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
+      END IF;
+      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.team_progress tp
+        WHERE tp.tid = v_tid
+          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
+          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
+      ) THEN
+        RAISE EXCEPTION 'Puzzle pool is locked for this team';
+      END IF;
+    END IF;
   END IF;
 
   v_rl_bucket := 'starter:' || CASE
@@ -1281,6 +1377,28 @@ BEGIN
        AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
       RAISE EXCEPTION 'Unauthorized team access';
     END IF;
+  ELSE
+    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
+    IF EXISTS (
+      SELECT 1
+      FROM public.puzzles parent
+      WHERE parent.id <> p_root_id
+        AND p_root_id = ANY(parent.next_puzzle_id)
+    ) THEN
+      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
+        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
+      END IF;
+      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.team_progress tp
+        WHERE tp.tid = v_tid
+          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
+          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
+      ) THEN
+        RAISE EXCEPTION 'Puzzle pool is locked for this team';
+      END IF;
+    END IF;
   END IF;
 
   SELECT id, start_code, start_code_digest, requires_start_code
@@ -1349,6 +1467,28 @@ BEGIN
           )
       ) THEN
         RAISE EXCEPTION 'Start code has not been verified for this team';
+      END IF;
+    END IF;
+  ELSE
+    -- Intermediate/downstream nodes without their own start code cannot be scraped anonymously.
+    IF EXISTS (
+      SELECT 1
+      FROM public.puzzles parent
+      WHERE parent.id <> p_root_id
+        AND p_root_id = ANY(parent.next_puzzle_id)
+    ) THEN
+      IF v_tid IN ('', 'GUEST', 'EDGE_CACHE') THEN
+        RAISE EXCEPTION 'Team session required for downstream puzzle pool';
+      END IF;
+      PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.team_progress tp
+        WHERE tp.tid = v_tid
+          AND tp.epoch = (SELECT COALESCE(epoch, 1) FROM public.game_meta WHERE id = 1)
+          AND (p_root_id = ANY(tp.unlocked) OR p_root_id = ANY(tp.solved))
+      ) THEN
+        RAISE EXCEPTION 'Puzzle pool is locked for this team';
       END IF;
     END IF;
   END IF;
@@ -1566,7 +1706,7 @@ BEGIN
       END IF;
 
       IF v_action = 'SOLVED' THEN
-        SELECT id, linkid, answer, start_code, start_code_digest, requires_start_code, level, points
+        SELECT id, linkid, answer, start_code, start_code_digest, requires_start_code, level, points, reveal_mode, next_puzzle_id
         INTO v_puzzle
         FROM public.puzzles
         WHERE id = v_puzzle_id;
@@ -1580,6 +1720,23 @@ BEGIN
         -- Server-side authoritative answer check when submittedAnswer is provided (EXITT bypasses with 3x penalty)
         v_submitted_answer := UPPER(TRIM(COALESCE(v_item->>'submittedAnswer', '')));
         v_is_exit := COALESCE((v_item->>'isExit')::BOOLEAN, FALSE) OR (v_submitted_answer = 'EXITT');
+        IF v_is_exit AND (
+          LOWER(TRIM(COALESCE(v_puzzle.reveal_mode, ''))) IN (
+            'mini_celebration', 'minicelebration', 'mini', 'anar', 'mini_celeb',
+            'end_celebration', 'endcelebration', 'isendcelebration', 'is_end_celebration', 'end', 'end_celeb'
+          )
+          OR (
+            LOWER(TRIM(COALESCE(v_puzzle.reveal_mode, ''))) = ''
+            AND NOT COALESCE(v_puzzle.requires_start_code, FALSE)
+            AND COALESCE(TRIM(v_puzzle.start_code), '') = ''
+            AND COALESCE(array_length(v_puzzle.next_puzzle_id, 1), 0) = 0
+          )
+        ) THEN
+          v_results := v_results || jsonb_build_object(
+            'submissionId', v_sub_id, 'ok', FALSE, 'error', 'EXITT is disabled for this puzzle'
+          );
+          CONTINUE;
+        END IF;
         IF NOT v_is_exit AND v_submitted_answer = '' THEN
           v_results := v_results || jsonb_build_object(
             'submissionId', v_sub_id, 'ok', FALSE, 'error', 'Answer is required'
@@ -1978,7 +2135,7 @@ BEGIN
             END;
             v_anchor_id := v_lvl_tag || '_' || v_tid || '_P' || v_puzzle_id::TEXT;
 
-            SELECT epoch, solved, score
+            SELECT epoch, solved, unlocked, score
             INTO v_prog
             FROM public.team_progress
             WHERE tid = v_tid
@@ -1997,20 +2154,26 @@ BEGIN
             v_wrong_attempts := GREATEST(v_existing_wrong, v_wrong_attempts);
             v_unit_penalty := ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 20.0, 2);
 
-            IF NOT v_already_solved AND v_unit_penalty > 0 AND v_wrong_attempts > 0 THEN
-              IF v_starter_unlocked IS NULL THEN
-                SELECT ARRAY(
-                  SELECT DISTINCT p.id
-                  FROM public.puzzles p
-                  WHERE p.requires_start_code = TRUE
-                     OR NOT EXISTS (
-                       SELECT 1 FROM public.puzzles parent
-                       WHERE parent.id <> p.id AND p.id = ANY(parent.next_puzzle_id)
-                     )
-                  ORDER BY p.id
-                ) INTO v_starter_unlocked;
-              END IF;
+            IF v_starter_unlocked IS NULL THEN
+              SELECT ARRAY(
+                SELECT DISTINCT p.id
+                FROM public.puzzles p
+                WHERE p.requires_start_code = TRUE
+                   OR NOT EXISTS (
+                     SELECT 1 FROM public.puzzles parent
+                     WHERE parent.id <> p.id AND p.id = ANY(parent.next_puzzle_id)
+                   )
+                ORDER BY p.id
+              ) INTO v_starter_unlocked;
+            END IF;
 
+            IF NOT v_already_solved
+               AND v_unit_penalty > 0
+               AND v_wrong_attempts > 0
+               AND (
+                 (v_same_epoch AND v_puzzle_id = ANY(COALESCE(v_prog.unlocked, '{}'::BIGINT[])))
+                 OR (NOT v_same_epoch AND v_puzzle_id = ANY(COALESCE(v_starter_unlocked, '{}'::BIGINT[])))
+               ) THEN
               v_total_lost := LEAST(
                 GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC(10,2),
                 ROUND(v_wrong_attempts * v_unit_penalty, 2)
@@ -2020,12 +2183,7 @@ BEGIN
                 (CASE WHEN v_same_epoch THEN COALESCE(v_prog.score, 0) ELSE 0::NUMERIC END) - v_unapplied_lost,
                 2
               );
-              v_next_unlocked := ARRAY(
-                SELECT DISTINCT u
-                FROM UNNEST(COALESCE(v_starter_unlocked, '{}'::BIGINT[]) || ARRAY[v_puzzle_id]) AS u
-                WHERE u IS NOT NULL AND u > 0
-                ORDER BY u
-              );
+              v_next_unlocked := COALESCE(v_starter_unlocked, '{}'::BIGINT[]);
 
               INSERT INTO public.team_progress (
                 tid, team_name, email, mission, language, session_id, score, solved, unlocked,
@@ -2050,6 +2208,34 @@ BEGIN
               )
               ON CONFLICT (tid) DO UPDATE SET
                 score = v_next_score,
+                solved = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.solved
+                  ELSE '{}'::BIGINT[]
+                END,
+                unlocked = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.unlocked
+                  ELSE EXCLUDED.unlocked
+                END,
+                hints_used = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.hints_used
+                  ELSE '{}'::BIGINT[]
+                END,
+                tab_switches = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.tab_switches
+                  ELSE EXCLUDED.tab_switches
+                END,
+                total_solve_seconds = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.total_solve_seconds
+                  ELSE 0
+                END,
+                starter_root_id = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.starter_root_id
+                  ELSE 0
+                END,
+                starter_key_digest = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.starter_key_digest
+                  ELSE ''
+                END,
                 epoch = v_epoch,
                 updated_at = NOW();
             ELSE
@@ -3275,7 +3461,15 @@ BEGIN
   DELETE FROM public.team_registrations WHERE epoch < v_epoch;
   GET DIAGNOSTICS v_deleted_regs = ROW_COUNT;
 
-  DELETE FROM public.team_sessions WHERE expires_at <= NOW();
+  DELETE FROM public.team_sessions s
+  WHERE s.expires_at <= NOW()
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.teams t
+      WHERE t.tid = s.tid
+        AND LOWER(TRIM(COALESCE(t.locked_session_id, ''))) = s.session_id
+        AND COALESCE(NULLIF(TRIM(t.locked_device_id), ''), '') <> ''
+    );
   GET DIAGNOSTICS v_deleted_team_sessions = ROW_COUNT;
 
   DELETE FROM public.admin_sessions WHERE expires_at <= NOW();
@@ -3357,7 +3551,6 @@ GRANT EXECUTE ON FUNCTION
   public.authenticate_team(TEXT, TEXT, TEXT, TEXT),
   public.verify_admin_login(TEXT, TEXT),
   public.sync_registration_record(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, INTEGER, TEXT),
-  public.get_authorized_puzzle_catalog(TEXT, TEXT, TEXT),
   public.get_starter_puzzle_pack(TEXT, TEXT),
   public.get_linked_puzzle_pool(BIGINT, TEXT, TEXT, TEXT, TEXT),
   public.verify_team_start_code(TEXT, TEXT, BIGINT, TEXT, TEXT),
@@ -4010,31 +4203,89 @@ BEGIN
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.clear_team_device_lock(TEXT, TEXT);
+DROP FUNCTION IF EXISTS public.clear_team_device_lock(TEXT, TEXT, TEXT, TEXT, TEXT);
+
 CREATE OR REPLACE FUNCTION public.clear_team_device_lock(
-  p_email TEXT,
-  p_security_key TEXT
+  p_email TEXT DEFAULT '',
+  p_security_key TEXT DEFAULT '',
+  p_tid TEXT DEFAULT '',
+  p_session_id TEXT DEFAULT '',
+  p_session_token TEXT DEFAULT ''
 )
 RETURNS JSONB
 LANGUAGE plpgsql
-STABLE
+SECURITY DEFINER
 SET search_path = public, extensions
 AS $$
 DECLARE
-  v_tid TEXT;
-  v_team_name TEXT;
-  v_key_digest TEXT := sha256_normalized_hex(p_security_key);
+  v_email TEXT := LOWER(TRIM(COALESCE(p_email, '')));
+  v_key TEXT := UPPER(TRIM(COALESCE(p_security_key, '')));
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_sid TEXT := LOWER(TRIM(COALESCE(p_session_id, '')));
+  v_token TEXT := LOWER(TRIM(COALESCE(p_session_token, '')));
+  v_team RECORD;
 BEGIN
-  -- Validate team credentials by checking against stored hash
-  SELECT tid, team INTO v_tid, v_team_name
-  FROM public.teams
-  WHERE LOWER(TRIM(email)) = LOWER(TRIM(p_email))
-    AND security_key = v_key_digest;
+  IF v_tid <> '' AND v_sid <> '' AND v_token <> '' THEN
+    SELECT t.tid, t.team, COALESCE(t.is_blocked, FALSE) AS is_blocked
+    INTO v_team
+    FROM public.team_sessions s
+    JOIN public.teams t ON t.tid = s.tid
+    WHERE s.tid = v_tid
+      AND s.session_id = v_sid
+      AND s.token_digest = encode(digest(v_token, 'sha256'), 'hex')
+      AND LOWER(TRIM(COALESCE(t.locked_session_id, ''))) = v_sid
+    LIMIT 1;
 
-  IF v_tid IS NULL THEN
-    RETURN jsonb_build_object('ok', FALSE, 'error', 'Invalid email or security key.');
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('ok', FALSE, 'error', 'Invalid or expired team session.');
+    END IF;
+
+    IF COALESCE(v_team.is_blocked, FALSE) = TRUE THEN
+      RETURN jsonb_build_object('ok', FALSE, 'error', 'Team is blocked.');
+    END IF;
+  ELSIF v_email <> '' AND v_key <> '' THEN
+    SELECT tid, team, security_key_hash, COALESCE(is_blocked, FALSE) AS is_blocked
+    INTO v_team
+    FROM public.teams
+    WHERE LOWER(email) = v_email
+       OR emails @> ARRAY[v_email]
+    LIMIT 1;
+
+    IF NOT FOUND THEN
+      SELECT tid, team, security_key_hash, COALESCE(is_blocked, FALSE) AS is_blocked
+      INTO v_team
+      FROM public.teams
+      WHERE LOWER(TRIM(COALESCE(email, ''))) = v_email
+         OR v_email = ANY (SELECT LOWER(TRIM(e)) FROM UNNEST(emails) AS e)
+      LIMIT 1;
+    END IF;
+
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('ok', FALSE, 'error', 'Invalid email or security key.');
+    END IF;
+
+    IF COALESCE(NULLIF(TRIM(v_team.security_key_hash), ''), '') = ''
+       OR (
+         crypt(v_key, v_team.security_key_hash) <> v_team.security_key_hash
+         AND (
+           TRIM(COALESCE(p_security_key, '')) = v_key
+           OR crypt(TRIM(COALESCE(p_security_key, '')), v_team.security_key_hash) <> v_team.security_key_hash
+         )
+       ) THEN
+      RETURN jsonb_build_object('ok', FALSE, 'error', 'Invalid email or security key.');
+    END IF;
+
+    IF COALESCE(v_team.is_blocked, FALSE) = TRUE THEN
+      RETURN jsonb_build_object('ok', FALSE, 'error', 'Team is blocked.');
+    END IF;
+
+    v_tid := UPPER(TRIM(v_team.tid));
+  ELSE
+    RETURN jsonb_build_object('ok', FALSE, 'error', 'Active session or email and security key required.');
   END IF;
 
-  -- Clear the device lock for this team
+  -- Clear the device lock & active session for this team so another device can sign in cleanly
   UPDATE public.teams
   SET
     locked_device_id = '',
@@ -4045,10 +4296,13 @@ BEGIN
     updated_at = NOW()
   WHERE tid = v_tid;
 
+  DELETE FROM public.team_sessions
+  WHERE tid = v_tid;
+
   RETURN jsonb_build_object(
     'ok', TRUE,
     'tid', v_tid,
-    'team', v_team_name
+    'team', TRIM(v_team.team)
   );
 END;
 $$;
@@ -4101,6 +4355,7 @@ REVOKE ALL ON FUNCTION
   public.admin_set_tab_switch_limit(TEXT, TEXT, INTEGER, JSONB),
   public.admin_list_device_locks(TEXT, TEXT),
   public.admin_clear_team_device_lock(TEXT, TEXT, TEXT),
+  public.clear_team_device_lock(TEXT, TEXT, TEXT, TEXT, TEXT),
   public.admin_clear_all_device_locks(TEXT, TEXT),
   public.admin_prune_stale_data(TEXT, TEXT)
 FROM PUBLIC, anon, authenticated;
@@ -4120,6 +4375,7 @@ GRANT EXECUTE ON FUNCTION
   public.admin_set_tab_switch_limit(TEXT, TEXT, INTEGER, JSONB),
   public.admin_list_device_locks(TEXT, TEXT),
   public.admin_clear_team_device_lock(TEXT, TEXT, TEXT),
+  public.clear_team_device_lock(TEXT, TEXT, TEXT, TEXT, TEXT),
   public.admin_clear_all_device_locks(TEXT, TEXT),
   public.admin_prune_stale_data(TEXT, TEXT)
 TO anon, authenticated;

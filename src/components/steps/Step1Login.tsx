@@ -21,6 +21,7 @@ interface Step1LoginProps {
   shakeField: 'email' | 'teamSecurityKey' | null;
   isSubmitting: boolean;
   onSubmit: (e: React.FormEvent) => void;
+  onOpenLegalDoc?: (tab: 'terms' | 'privacy') => void;
 }
 
 export const Step1Login: React.FC<Step1LoginProps> = ({
@@ -39,6 +40,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
   shakeField,
   isSubmitting,
   onSubmit,
+  onOpenLegalDoc,
 }) => {
   const [showKey, setShowKey] = useState(false);
   const [showForgotKey, setShowForgotKey] = useState(false);
@@ -245,6 +247,34 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
                 <AppIcon name="play_arrow" className="text-base sm:text-lg" />
                 {isSubmitting ? 'SYNCING...' : 'START GO'}
               </motion.button>
+
+              {onOpenLegalDoc && (
+                <div className="flex items-center justify-center gap-3 pt-0.5 text-[10px] text-slate-400">
+                  <a
+                    href="/terms"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      playSound('click');
+                      onOpenLegalDoc('terms');
+                    }}
+                    className="hover:text-blue-300 underline underline-offset-2 transition-colors"
+                  >
+                    Terms &amp; Conditions
+                  </a>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <a
+                    href="/privacy-policy"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      playSound('click');
+                      onOpenLegalDoc('privacy');
+                    }}
+                    className="hover:text-blue-300 underline underline-offset-2 transition-colors"
+                  >
+                    Privacy Policy
+                  </a>
+                </div>
+              )}
             </form>
           ) : (
             <div className="w-full min-w-0 flex flex-col gap-3 rounded-lg bg-[#070b14] border border-amber-500/40 px-4 py-4 text-center">

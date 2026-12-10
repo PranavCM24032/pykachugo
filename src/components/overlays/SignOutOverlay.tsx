@@ -34,7 +34,7 @@ export const SignOutOverlay: React.FC<SignOutOverlayProps> = ({
   }, [visible, onCancel]);
 
   const hasSyncError = Boolean(syncError && syncError.trim());
-  const confirmLabel = syncing ? 'SYNCING...' : hasSyncError ? 'Retry Sync' : 'SIGN OUT';
+  const confirmLabel = syncing ? 'SYNCING...' : hasSyncError ? 'RETRY' : 'SIGN OUT';
 
   return (
     <AnimatePresence>
