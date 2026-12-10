@@ -105,8 +105,8 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
 
   return (
     <>
-      <div id="step3" className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full overflow-hidden`}>
-        <div className="flex flex-col h-full relative z-10 p-2 sm:p-3 overflow-hidden">
+      <div id="step3" className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full w-full min-w-0 overflow-x-hidden`}>
+        <div className="flex flex-col h-full w-full min-w-0 relative z-10 p-2 sm:p-3 overflow-x-hidden">
           <div className="grid grid-cols-3 items-center gap-2 mb-2 px-1.5 sm:px-2 shrink-0 border-b border-green-500/30 pb-1.5 font-mono min-w-0">
             <div className="flex items-center justify-start min-w-0">
               <span
@@ -144,7 +144,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
           </div>
 
           <div
-            className={`code-terminal${active ? ' glow-active' : ''} flex-1 p-2 sm:p-3 mb-3 transition-shadow duration-200`}
+            className={`code-terminal${active ? ' glow-active' : ''} flex-1 w-full min-w-0 p-2 sm:p-3 mb-3 transition-shadow duration-200`}
           >
             <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-0 opacity-20">
               <div className="cyber-pokeball">
@@ -157,7 +157,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
 
             <pre
               id="puzzleQuestion"
-              className="flex-1 overflow-y-auto scrollable text-emerald-200 text-xs sm:text-sm leading-relaxed font-mono whitespace-pre-wrap break-words unselectable relative z-10 p-1"
+              className="flex-1 w-full min-w-0 max-w-full overflow-y-auto overflow-x-hidden scrollable text-emerald-200 text-xs sm:text-sm leading-relaxed font-mono whitespace-pre-wrap break-words [overflow-wrap:anywhere] unselectable relative z-10 p-1"
             >
               {questionText || 'Loading puzzle data...'}
             </pre>
@@ -168,7 +168,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
             onSubmit={onSubmitAnswer}
             className="shrink-0 w-full mt-auto"
           >
-            <div className="flex flex-row sm:flex-row gap-2 sm:gap-3 items-stretch">
+            <div className="flex flex-row w-full min-w-0 gap-2 sm:gap-3 items-stretch">
               <motion.button
                 type="button"
                 id="hintRequestBtn"
@@ -182,7 +182,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                 }}
                 className={`${
                   hasHint ? '' : 'hidden '
-                }bg-yellow-500/10 border-2 border-yellow-500/50 rounded-xl flex items-center justify-center text-yellow-500 hover:bg-yellow-500/20 hover:text-yellow-400 active:bg-yellow-500/30 transition-colors relative z-20 cursor-pointer py-3 sm:py-0 min-h-[44px] min-w-[44px] order-1`}
+                }bg-yellow-500/10 border-2 border-yellow-500/50 rounded-xl flex items-center justify-center shrink-0 text-yellow-500 hover:bg-yellow-500/20 hover:text-yellow-400 active:bg-yellow-500/30 transition-colors relative z-20 cursor-pointer py-3 sm:py-0 min-h-[44px] min-w-[44px] order-1`}
               >
                 <AppIcon name="lightbulb" className="text-lg sm:text-xl md:text-2xl" />
               </motion.button>
@@ -197,7 +197,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                     if (e.target.value !== answerValue) playSound('keystroke', 0.14);
                     onAnswerChange(e.target.value);
                   }}
-                  className={`w-full h-full bg-[#070b14] border-2 border-gray-700 rounded-lg px-3 sm:px-4 py-3 text-white text-base sm:text-sm focus:border-green-500 outline-none uppercase min-h-[44px]${
+                  className={`w-full min-w-0 h-full bg-[#070b14] border-2 border-gray-700 rounded-lg px-3 sm:px-4 py-3 text-white text-base sm:text-sm focus:border-green-500 outline-none uppercase min-h-[44px]${
                     shakeAnswer ? ' animate-shake' : ''
                   }`}
                   placeholder="ENTER SOLUTION"
@@ -215,7 +215,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                 whileTap={{ scale: 0.94, y: 2 }}
                 transition={{ type: 'spring', stiffness: 450, damping: 24 }}
                 onClick={() => playSound('submit', 0.28)}
-                className="btn-pokedex flex items-center justify-center min-h-[44px] min-w-[44px] order-3 py-3 sm:py-0"
+                className="btn-pokedex flex items-center justify-center shrink-0 min-h-[44px] min-w-[44px] order-3 py-3 sm:py-0"
               >
                 <AppIcon name="send" className="text-lg sm:text-xl md:text-2xl" />
               </motion.button>
