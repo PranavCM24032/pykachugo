@@ -604,8 +604,9 @@
     padding: clamp(8px, 1.6vmin, 14px);
     z-index: 10;
     box-sizing: border-box;
-    transform: translate3d(0, calc(-1 * var(--kbd-pan-y, 0px)), 0);
-    transition: transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform: translate3d(0, var(--kbd-pan-y, 0px), 0);
+    transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform;
   }
 
   .pokedex-viewport[data-kbd-active='on'] {
@@ -615,17 +616,6 @@
   .pokedex-viewport[data-kbd-active='on'] .pokedex-shell {
     height: var(--kbd-shell-h, 100%) !important;
     flex-shrink: 0 !important;
-  }
-
-  #step3 > div {
-    padding-top: calc(0.5rem + var(--step3-kbd-top-pad, 0px));
-    transition: padding-top 190ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  @media (min-width: 640px) {
-    #step3 > div {
-      padding-top: calc(0.75rem + var(--step3-kbd-top-pad, 0px));
-    }
   }
 
   .pokedex-shell::-webkit-scrollbar {

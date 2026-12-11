@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { AppIcon } from '../ui/AppIcon';
 import { playSound } from '../../services/audio';
 import { HINT_SETTINGS, type Puzzle } from '../../types/game';
+import { formatPoints } from '../../utils/formatPoints';
 
 interface Step3PuzzleProps {
   active: boolean;
@@ -112,11 +113,11 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
             <div className="flex items-center justify-start min-w-0">
               <span
                 id="puzzlePointsBadge"
-                title={`Puzzle points: +${puzzlePointsValue}`}
-                aria-label={`Puzzle points: plus ${puzzlePointsValue}`}
+                title={`Puzzle points: +${formatPoints(puzzlePointsValue)}`}
+                aria-label={`Puzzle points: plus ${formatPoints(puzzlePointsValue)}`}
                 className="inline-flex items-center whitespace-nowrap shrink-0 select-none text-xs sm:text-sm font-bold font-mono tabular-nums text-emerald-400 leading-none"
               >
-                +{puzzlePointsValue} PTS
+                +{formatPoints(puzzlePointsValue)} PTS
               </span>
             </div>
             <div className="flex items-center justify-center shrink-0">
@@ -127,8 +128,8 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                 <>
                   <span
                     id="puzzleExitBadge"
-                    title={`EXITT available (-${exitCostValue} PTS)`}
-                    aria-label={`EXITT available, costs ${exitCostValue} points`}
+                    title={`EXITT available (-${formatPoints(exitCostValue)} PTS)`}
+                    aria-label={`EXITT available, costs ${formatPoints(exitCostValue)} points`}
                     className="whitespace-nowrap shrink-0 select-none text-xs sm:text-sm font-bold font-mono tracking-wide text-green-400 leading-none"
                   >
                     EXITT
@@ -212,9 +213,12 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                   }`}
                   placeholder="ENTER SOLUTION"
                   autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
                   required
                   maxLength={50}
                   autoCapitalize="characters"
+                  enterKeyHint="done"
                 />
               </div>
 

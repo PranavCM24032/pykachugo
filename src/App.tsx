@@ -95,6 +95,7 @@ import {
   isExitScoreEligible,
   resolveEffectiveRevealMode,
 } from './utils/revealMode';
+import { formatPoints } from './utils/formatPoints';
 import {
   computeMobileKeyboardPan,
   isEditableMobileInput,
@@ -4352,7 +4353,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
   // Derived HUD strings
   const hudPointsValue = isLoggedIn ? Math.round(score * 100) / 100 : 0;
-  const hudPoints = `${hudPointsValue} PTS`;
+  const hudPoints = `${formatPoints(hudPointsValue)} PTS`;
   const hudTabSwitches = isLoggedIn ? Math.max(0, Math.floor(tabSwitchCount || 0)) : 0;
   const hudTabLimit = isLoggedIn
     ? Math.max(
@@ -4397,16 +4398,13 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     let idleViewportHeight = window.visualViewport?.height || window.innerHeight;
     let idleShellHeight = shell.getBoundingClientRect().height || window.innerHeight;
     let activePanY = 0;
-    let activeStep3Pad = 0;
     let rafId: number | null = null;
 
     const resetPan = () => {
       activePanY = 0;
-      activeStep3Pad = 0;
       viewport.removeAttribute('data-kbd-active');
       viewport.style.removeProperty('--kbd-shell-h');
       viewport.style.removeProperty('--kbd-pan-y');
-      viewport.style.removeProperty('--step3-kbd-top-pad');
     };
 
     const syncRealMobileKeyboard = () => {
@@ -4442,7 +4440,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       viewport.setAttribute('data-kbd-active', 'on');
       viewport.style.setProperty('--kbd-shell-h', `${Math.round(shellH)}px`);
 
-      const { panY, step3TopPad } = computeMobileKeyboardPan({
+      const { panY } = computeMobileKeyboardPan({
         viewportEl: viewport,
         shellEl: shell,
         focusedEl: focused,
@@ -4451,13 +4449,10 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         scale: 1,
         shellUnscaledHeight: shellH,
         currentPanY: activePanY,
-        currentStep3Pad: activeStep3Pad,
       });
 
       activePanY = panY;
-      activeStep3Pad = step3TopPad;
       viewport.style.setProperty('--kbd-pan-y', `${panY}px`);
-      viewport.style.setProperty('--step3-kbd-top-pad', `${step3TopPad}px`);
     };
 
     const scheduleSync = () => {
