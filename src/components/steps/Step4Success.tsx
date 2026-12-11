@@ -731,29 +731,28 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
           </div>
 
           {/* Main Content Section */}
-          <div className="step4-success-content z-10 flex w-full shrink-0 flex-col items-center gap-3 px-2">
-            <div className="flex w-fit max-w-full flex-col items-center gap-2.5 sm:gap-3">
-              <motion.h2
-                key={`title-${revealKey}`}
-                initial={{ opacity: 0, y: 8, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                transition={{ type: 'spring', stiffness: 400, damping: 26, delay: 0.04 }}
-                className={`font-pixel text-xs sm:text-sm tracking-wider uppercase drop-shadow ${
-                  shouldRunExitReveal ? 'text-orange-400' : 'text-green-400'
-                }`}
-              >
-                {shouldRunExitReveal ? 'Signal Bypassed (Exit)' : 'Decryption Successful'}
-              </motion.h2>
+          <div className="step4-success-content z-10 flex w-full shrink-0 flex-col items-center gap-3">
+            <motion.h2
+              key={`title-${revealKey}`}
+              initial={{ opacity: 0, y: 8, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              transition={{ type: 'spring', stiffness: 400, damping: 26, delay: 0.04 }}
+              className={`font-pixel text-xs sm:text-sm tracking-wider uppercase drop-shadow ${
+                shouldRunExitReveal ? 'text-orange-400' : 'text-green-400'
+              }`}
+            >
+              {shouldRunExitReveal ? 'Signal Bypassed (Exit)' : 'Decryption Successful'}
+            </motion.h2>
 
-              {/* Completion Trophy / Mini Celebration Badge Card — matches heading width */}
-              <motion.div
-                id="completionMessage"
-                key={`comp-${revealKey}`}
-                initial={{ opacity: 0, y: 10, scale: 0.94 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                transition={{ type: 'spring', stiffness: 380, damping: 24, delay: 0.08 }}
-                className={`${isTerminalReveal ? '' : 'hidden '}z-20 w-0 min-w-full`}
-              >
+            {/* Completion Trophy / Mini Celebration Badge Card */}
+            <motion.div
+              id="completionMessage"
+              key={`comp-${revealKey}`}
+              initial={{ opacity: 0, y: 10, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 24, delay: 0.08 }}
+              className={`${isTerminalReveal ? '' : 'hidden '}player-cta-width z-20`}
+            >
                 <div className="relative overflow-hidden rounded-xl border border-yellow-500/60 bg-[#070b14]/92 ring-1 ring-inset ring-white/10 px-3.5 py-4 shadow-[0_0_25px_rgba(234,179,8,0.35)]">
                   <div className="flex flex-col items-center text-center">
                     <div className="relative mb-2 flex size-14 sm:size-20 md:size-[88px] items-center justify-center">
@@ -809,7 +808,6 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
                   </div>
                 </div>
               </motion.div>
-            </div>
 
             {/* Single Destination Card */}
             <motion.div
@@ -820,7 +818,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
               transition={{ type: 'spring', stiffness: 380, damping: 26, delay: 0.09 }}
               className={`${
                 !isTerminalReveal && renderNextPuzzles.length === 1 ? '' : 'hidden '
-              }location-card-glow relative w-full max-w-[min(100%,24rem)] sm:max-w-md rounded-xl border border-yellow-500/50 bg-[#111827] px-3 py-2.5 sm:p-3 shadow-2xl overflow-hidden`}
+              }location-card-glow player-cta-width relative rounded-xl border border-yellow-500/50 bg-[#111827] px-3 py-2.5 sm:p-3 shadow-2xl overflow-hidden`}
             >
               <div className="map-grid-bg absolute inset-0 opacity-20"></div>
               <div className="absolute left-0 top-0 size-2.5 rounded-tl-lg border-l-2 border-t-2 border-yellow-400/60"></div>
@@ -854,7 +852,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
               id="nextLocationList"
               className={`${
                 !isTerminalReveal && renderNextPuzzles.length > 1 ? '' : 'hidden '
-              }flex w-full flex-col items-center gap-2`}
+              }player-cta-width flex flex-col items-center gap-2`}
             >
               {renderNextPuzzles.map((np, idx) => (
                 <motion.div
@@ -867,7 +865,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
                     damping: 26,
                     delay: 0.08 + idx * 0.04,
                   }}
-                  className="bg-[#111827] border border-yellow-500/50 rounded-xl px-2.5 py-2 sm:p-3 relative overflow-hidden location-card-glow shadow-2xl mx-auto w-full max-w-[min(100%,24rem)] sm:max-w-md"
+                  className="bg-[#111827] border border-yellow-500/50 rounded-xl px-2.5 py-2 sm:p-3 relative overflow-hidden location-card-glow shadow-2xl w-full"
                 >
                   <div className="absolute inset-0 map-grid-bg opacity-20"></div>
                   <div className="absolute top-0 left-0 w-2.5 h-2.5 border-t-2 border-l-2 border-yellow-400/50 rounded-tl-lg"></div>
@@ -896,25 +894,25 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
                 </motion.div>
               ))}
             </div>
-          </div>
 
-          {/* Primary Call To Action */}
-          {(!isTerminalReveal || (isMiniCelebration && renderNextPuzzles.length > 0)) && (
-            <motion.button
-              type="button"
-              id="nextSignalBtn"
-              whileHover={{ scale: 1.025, y: -1 }}
-              whileTap={{ scale: 0.95, y: 2 }}
-              transition={{ type: 'spring', stiffness: 450, damping: 24 }}
-              onClick={() => {
-                playSound('ok', 0.28);
-                onContinueToQRScan();
-              }}
-              className="btn-pokedex relative z-10 w-full max-w-[min(100%,24rem)] sm:max-w-md shrink-0 py-3 px-3 font-pixel text-[clamp(8.5px,2.3vw,12px)] tracking-normal sm:tracking-wider uppercase whitespace-nowrap"
-            >
-              Scan Next Signal
-            </motion.button>
-          )}
+            {/* Primary Call To Action */}
+            {(!isTerminalReveal || (isMiniCelebration && renderNextPuzzles.length > 0)) && (
+              <motion.button
+                type="button"
+                id="nextSignalBtn"
+                whileHover={{ scale: 1.025, y: -1 }}
+                whileTap={{ scale: 0.95, y: 2 }}
+                transition={{ type: 'spring', stiffness: 450, damping: 24 }}
+                onClick={() => {
+                  playSound('ok', 0.28);
+                  onContinueToQRScan();
+                }}
+                className="btn-pokedex player-cta-width relative z-10 shrink-0 uppercase"
+              >
+                Scan Next Signal
+              </motion.button>
+            )}
+          </div>
         </div>
       </div>
     </>

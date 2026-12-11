@@ -2215,7 +2215,11 @@ export type ElementalSoundKind =
   | 'FIRE_STORM'
   | 'ICE_STORM'
   | 'LEAF_STORM'
-  | 'WATER_STORM';
+  | 'WATER_STORM'
+  | 'SAND_ATTACK'
+  | 'SAND_STORM'
+  | 'SCORCHING_SANDS'
+  | 'POISON_JAB';
 
 export function playElementalErrorSound(element: ElementalSoundKind, volume = 0.34): void {
   if (!soundEnabled || isMutedState) return;
@@ -3399,6 +3403,146 @@ export function playElementalErrorSound(element: ElementalSoundKind, volume = 0.
         });
         break;
       }
+      case 'SAND_ATTACK': {
+        // Kick-up earth thump + sweeping granular sandblast gust & crisp grit spray (1.0s)
+        createFilteredOsc(135, 44, 'triangle', now, 0.16, 0.14, 'lowpass', 420, 120, 0.7, 0.008);
+        createFilteredNoise(now + 0.01, 0.42, 'bandpass', 620, 2250, 1.35, 0.24);
+        createFilteredNoise(now + 0.06, 0.76, 'bandpass', 1450, 3850, 1.65, 0.19);
+        createFilteredNoise(now + 0.12, 0.74, 'highpass', 3200, 5600, 0.9, 0.10);
+        // Scattered flying sand/pebble grit crackles
+        [0.09, 0.16, 0.24, 0.33, 0.44, 0.56].forEach((off, i) => {
+          createFilteredNoise(now + off, 0.042, 'bandpass', 2400 + (i % 3) * 780, 1300, 2.8, 0.09);
+        });
+        break;
+      }
+      case 'SAND_STORM': {
+        // Howling desert sandstorm vortex + sweeping granular sand gusts & sandstone pebble impacts (1.0s)
+        createFilteredNoise(now, 0.96, 'bandpass', 380, 1650, 1.35, 0.25);
+        createFilteredNoise(now + 0.04, 0.90, 'bandpass', 780, 2600, 1.25, 0.16);
+        createFilteredNoise(now + 0.08, 0.86, 'bandpass', 1150, 3200, 1.5, 0.18);
+        createFilteredNoise(now + 0.14, 0.74, 'highpass', 2600, 4800, 1.0, 0.105);
+
+        const desertWind = ctx.createOscillator();
+        const windLfo = ctx.createOscillator();
+        const windLfoGain = ctx.createGain();
+        const dwg = ctx.createGain();
+        desertWind.type = 'sawtooth';
+        desertWind.frequency.setValueAtTime(110, now);
+        desertWind.frequency.exponentialRampToValueAtTime(245, now + 0.44);
+        desertWind.frequency.exponentialRampToValueAtTime(92, now + 0.96);
+
+        windLfo.type = 'sine';
+        windLfo.frequency.setValueAtTime(9.5, now);
+        windLfoGain.gain.setValueAtTime(34, now);
+        windLfo.connect(windLfoGain);
+        windLfoGain.connect(desertWind.frequency);
+
+        const dwLp = ctx.createBiquadFilter();
+        dwLp.type = 'lowpass';
+        dwLp.frequency.setValueAtTime(420, now);
+
+        dwg.gain.setValueAtTime(0.0001, now);
+        dwg.gain.exponentialRampToValueAtTime(0.125, now + 0.16);
+        dwg.gain.exponentialRampToValueAtTime(0.0001, now + 0.97);
+
+        desertWind.connect(dwLp);
+        dwLp.connect(dwg);
+        dwg.connect(sfxMaster);
+        desertWind.start(now);
+        windLfo.start(now);
+        desertWind.stop(now + 0.99);
+        windLfo.stop(now + 0.99);
+
+        [0.10, 0.21, 0.34, 0.47, 0.60, 0.73].forEach((off, i) => {
+          createFilteredNoise(now + off, 0.048, 'bandpass', 1900 + (i % 3) * 720, 880, 2.7, 0.11);
+        });
+        break;
+      }
+      case 'SCORCHING_SANDS': {
+        // Superheated sand ignition crackle + rushing fiery sand-orb whoosh & molten detonation (1.0s)
+        createFilteredNoise(now, 0.32, 'bandpass', 1350, 2900, 1.35, 0.19);
+        createFilteredNoise(now + 0.26, 0.42, 'bandpass', 580, 1950, 1.2, 0.24);
+        createFilteredNoise(now + 0.60, 0.36, 'lowpass', 920, 320, 1.1, 0.26);
+
+        const ignite = ctx.createOscillator();
+        const igGain = ctx.createGain();
+        ignite.type = 'sawtooth';
+        ignite.frequency.setValueAtTime(160, now);
+        ignite.frequency.exponentialRampToValueAtTime(340, now + 0.26);
+        ignite.frequency.exponentialRampToValueAtTime(88, now + 0.65);
+
+        const igLp = ctx.createBiquadFilter();
+        igLp.type = 'lowpass';
+        igLp.frequency.setValueAtTime(850, now);
+
+        igGain.gain.setValueAtTime(0.0001, now);
+        igGain.gain.exponentialRampToValueAtTime(0.14, now + 0.12);
+        igGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.66);
+
+        ignite.connect(igLp);
+        igLp.connect(igGain);
+        igGain.connect(sfxMaster);
+        ignite.start(now);
+        ignite.stop(now + 0.68);
+
+        // Molten sand impact boom at t = 0.62s
+        const boom = ctx.createOscillator();
+        const boomGain = ctx.createGain();
+        boom.type = 'triangle';
+        boom.frequency.setValueAtTime(135, now + 0.61);
+        boom.frequency.exponentialRampToValueAtTime(42, now + 0.96);
+        boomGain.gain.setValueAtTime(0.0001, now + 0.61);
+        boomGain.gain.exponentialRampToValueAtTime(0.24, now + 0.64);
+        boomGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.97);
+        boom.connect(boomGain);
+        boomGain.connect(sfxMaster);
+        boom.start(now + 0.61);
+        boom.stop(now + 0.98);
+
+        [0.08, 0.18, 0.34, 0.48, 0.66, 0.76].forEach((off, i) => {
+          createFilteredNoise(now + off, 0.042, 'bandpass', 2100 + (i % 3) * 750, 960, 2.5, 0.11);
+        });
+        break;
+      }
+      case 'POISON_JAB': {
+        // Bubbling venomous fist charge + razor-sharp jab plasma thrust & toxic liquid splatter (1.0s)
+        [0.02, 0.09, 0.16].forEach((off, i) => {
+          const b = ctx.createOscillator();
+          const bg = ctx.createGain();
+          b.type = 'sine';
+          b.frequency.setValueAtTime(280 + i * 75, now + off);
+          b.frequency.exponentialRampToValueAtTime(520 + i * 95, now + off + 0.06);
+          bg.gain.setValueAtTime(0.0001, now + off);
+          bg.gain.exponentialRampToValueAtTime(0.11, now + off + 0.015);
+          bg.gain.exponentialRampToValueAtTime(0.0001, now + off + 0.07);
+          b.connect(bg);
+          bg.connect(sfxMaster);
+          b.start(now + off);
+          b.stop(now + off + 0.08);
+        });
+
+        // Sharp jab punch transient at t = 0.22s
+        const jab = ctx.createOscillator();
+        const jg = ctx.createGain();
+        jab.type = 'sawtooth';
+        jab.frequency.setValueAtTime(620, now + 0.21);
+        jab.frequency.exponentialRampToValueAtTime(110, now + 0.44);
+        jg.gain.setValueAtTime(0.0001, now + 0.21);
+        jg.gain.exponentialRampToValueAtTime(0.24, now + 0.23);
+        jg.gain.exponentialRampToValueAtTime(0.0001, now + 0.46);
+        jab.connect(jg);
+        jg.connect(sfxMaster);
+        jab.start(now + 0.21);
+        jab.stop(now + 0.48);
+
+        createFilteredNoise(now + 0.21, 0.34, 'bandpass', 1800, 3600, 1.4, 0.23);
+        createFilteredNoise(now + 0.42, 0.50, 'bandpass', 950, 2400, 1.8, 0.21);
+
+        [0.44, 0.53, 0.63, 0.74].forEach((off, i) => {
+          createFilteredNoise(now + off, 0.048, 'bandpass', 2400 + (i % 3) * 620, 1100, 2.4, 0.11);
+        });
+        break;
+      }
     }
 
     if ('vibrate' in navigator) {
@@ -3439,7 +3583,15 @@ export function playElementalErrorSound(element: ElementalSoundKind, volume = 0.
                                           ? [22, 16, 30, 16, 38, 16, 48]
                                           : element === 'WATER_STORM'
                                             ? [35, 18, 70, 20, 60]
-                                            : [50, 50, 50]
+                                            : element === 'SAND_ATTACK'
+                                              ? [30, 18, 55, 20, 40]
+                                              : element === 'SAND_STORM'
+                                                ? [32, 18, 62, 18, 55]
+                                                : element === 'SCORCHING_SANDS'
+                                                  ? [28, 16, 45, 20, 95, 25, 65]
+                                                  : element === 'POISON_JAB'
+                                                    ? [20, 15, 75, 20, 45, 18, 35]
+                                                    : [50, 50, 50]
       );
     }
   } catch {

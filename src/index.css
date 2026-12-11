@@ -14,7 +14,9 @@
     --pokeBlue: #3b82f6;
     --pokeBlueDark: #1e40af;
     --inner-padding: clamp(8px, 1.8vh, 16px);
-    --player-primary-control-height: clamp(52px, 6vh, 58px);
+    --player-primary-control-height: clamp(46px, 5.8vh, 52px);
+    --player-btn-font-size: clamp(9.5px, 2.35vw, 11.5px);
+    --player-cta-max-width: min(100%, 350px);
     --fluid-mb: clamp(8px, 2vh, 20px);
     --fluid-font-pixel: clamp(10px, 2vh, 14px);
     --fluid-font-label: clamp(9px, 1.5vh, 12px);
@@ -602,6 +604,28 @@
     padding: clamp(8px, 1.6vmin, 14px);
     z-index: 10;
     box-sizing: border-box;
+    transform: translate3d(0, calc(-1 * var(--kbd-pan-y, 0px)), 0);
+    transition: transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .pokedex-viewport[data-kbd-active='on'] {
+    align-items: flex-start !important;
+  }
+
+  .pokedex-viewport[data-kbd-active='on'] .pokedex-shell {
+    height: var(--kbd-shell-h, 100%) !important;
+    flex-shrink: 0 !important;
+  }
+
+  #step3 > div {
+    padding-top: calc(0.5rem + var(--step3-kbd-top-pad, 0px));
+    transition: padding-top 190ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @media (min-width: 640px) {
+    #step3 > div {
+      padding-top: calc(0.75rem + var(--step3-kbd-top-pad, 0px));
+    }
   }
 
   .pokedex-shell::-webkit-scrollbar {
@@ -762,20 +786,20 @@
   .btn-pokedex {
     background: linear-gradient(145deg, #3b82f6, #2563eb);
     border: none;
-    border-bottom: clamp(2px, 0.5vmin, 4px) solid #2563eb;
-    border-radius: clamp(6px, 1.5vmin, 10px);
+    border-bottom: clamp(2px, 0.5vmin, 4px) solid #1d4ed8;
+    border-radius: clamp(8px, 1.5vmin, 10px);
     color: white;
     font-family: 'Press Start 2P', cursive;
     transition: transform 0.07s ease, box-shadow 0.07s ease, border-bottom-width 0.07s ease;
     box-shadow:
-      0 4px 8px rgba(0, 0, 0, 0.3),
-      inset 0 1px 0 rgba(255, 255, 255, 0.2);
-    letter-spacing: clamp(0px, 0.12vw, 0.5px);
+      0 4px 10px rgba(37, 99, 235, 0.32),
+      inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    letter-spacing: clamp(0px, 0.08vw, 0.45px);
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
     font-weight: 600;
-    min-height: 44px;
+    min-height: var(--player-primary-control-height);
     min-width: 44px;
-    font-size: clamp(8.5px, 2.3vw, 13px);
+    font-size: var(--player-btn-font-size);
     line-height: 1.15;
     white-space: nowrap;
     overflow: hidden;
@@ -784,11 +808,18 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 0.4em;
-    padding: clamp(8px, 1.6vmin, 13px) clamp(10px, 2.6vw, 16px);
+    gap: 0.45em;
+    padding: 0 clamp(12px, 3vw, 16px);
     cursor: pointer;
     -webkit-appearance: none;
     appearance: none;
+  }
+
+  .player-cta-width {
+    width: 100%;
+    max-width: var(--player-cta-max-width);
+    margin-left: auto;
+    margin-right: auto;
   }
 
   .btn-pokedex:hover {
@@ -809,12 +840,13 @@
   }
 
   #step1 .btn-pokedex {
-    min-height: clamp(42px, 5.4vh, 50px);
     min-width: 0;
-    padding: 8px 10px;
-    font-size: clamp(8px, 2.15vw, 11.5px);
-    white-space: nowrap;
-    border-bottom-width: 2px;
+  }
+
+  #step3 #answerForm .btn-pokedex {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 12px;
   }
 
   #step1 input {
@@ -827,15 +859,7 @@
     font-size: 12px;
   }
 
-  #step0 .oak-ready-button {
-    min-height: var(--player-primary-control-height);
-    padding-top: 10px;
-    padding-bottom: 10px;
-  }
-
-  #step2 .btn-pokedex,
-  #step2 .player-scanner-actions button,
-  #step4 #nextSignalBtn {
+  #step2 .player-scanner-actions button {
     min-height: var(--player-primary-control-height);
   }
 
@@ -855,10 +879,9 @@
   }
 
   @media (min-width: 640px) {
-    #step1 .btn-pokedex {
-      min-height: clamp(44px, 5.5vh, 50px);
-      padding: 8px 14px;
-      font-size: clamp(9px, 1.5vw, 12px);
+    :root {
+      --player-btn-font-size: 11.5px;
+      --player-cta-max-width: min(100%, 376px);
     }
 
     #step1 input,
@@ -1351,16 +1374,18 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: clamp(3px, 1vw, 8px);
     background: #0a0f19;
     border-bottom: 1px solid rgba(59, 130, 246, 0.3);
-    padding: 2px 12px;
+    padding: 2px clamp(6px, 2vw, 12px);
     margin: 0 !important;
     font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
+    font-size: clamp(9px, 2.25vw, 11px);
     text-transform: uppercase;
-    letter-spacing: 0.05em;
+    letter-spacing: 0.02em;
     width: 100%;
     height: 28px;
+    overflow: hidden;
     z-index: 100;
     flex-shrink: 0;
   }
@@ -1396,10 +1421,18 @@
   .status-item {
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 4px;
+    gap: 3px;
+    padding: 0;
     border-radius: 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    line-height: 1;
     transition: color 0.15s ease;
+  }
+
+  .status-item-team {
+    flex-shrink: 1;
+    min-width: 0;
   }
 
   .status-item.is-empty {
@@ -1412,14 +1445,28 @@
     text-shadow: 0 0 8px rgba(52, 211, 153, 0.3);
   }
 
+  .status-item.is-tab-warn {
+    color: #fbbf24;
+    text-shadow: 0 0 6px rgba(251, 191, 36, 0.25);
+  }
+
+  .status-item.is-tab-danger {
+    color: #f87171;
+    text-shadow: 0 0 6px rgba(248, 113, 113, 0.28);
+  }
+
   .status-val {
-    font-weight: 850;
-    font-family: 'Pixelify Sans', cursive;
-    font-size: 10px;
+    font-weight: 700;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: clamp(9px, 2.25vw, 11px);
+    line-height: 1;
+    white-space: nowrap;
   }
 
   .team-val {
-    max-width: 112px;
+    font-size: clamp(9px, 2.25vw, 11px);
+    line-height: 1;
+    max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1440,7 +1487,8 @@
   .status-divider {
     width: 1px;
     height: 10px;
-    background: rgba(255, 255, 255, 0.1);
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.14);
   }
 
   .pokedex-viewport form {
@@ -1463,7 +1511,7 @@
   }
 
   #puzzleTimer {
-    text-align: right;
+    text-align: center;
     font-size: 11px;
     letter-spacing: 0.5px;
     min-width: 45px;
@@ -2401,12 +2449,12 @@
     }
 
     .internal-status-bar {
-      padding: 2px 8px;
-      font-size: 10px;
+      padding: 2px 6px;
+      gap: 3px;
     }
 
     .team-val {
-      max-width: 92px;
+      max-width: 84px;
     }
 
     .crt-container {

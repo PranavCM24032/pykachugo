@@ -482,19 +482,17 @@ export default function SlashAttack({
   const pokeSlash = useMemo(() => {
     const safeX = Math.max(0.05, width * 0.5 - unit * 0.18);
     const safeY = Math.max(0.05, height * 0.5 - unit * 0.18);
-    const slashDx = hit.x - start.x;
-    const slashDy = hit.y - start.y;
+    const slashDx = end.x - start.x;
+    const slashDy = end.y - start.y;
     const slashLen = Math.hypot(slashDx, slashDy) || 1;
     const sux = slashDx / slashLen;
     const suy = slashDy / slashLen;
-    const px = THREE.MathUtils.clamp(start.x - sux * unit * 0.14, -safeX, safeX);
-    const py = THREE.MathUtils.clamp(start.y - suy * unit * 0.1 - height * 0.08, -safeY, safeY);
-    const dx = hit.x - px;
-    const dy = hit.y - py;
-    const len = Math.hypot(dx, dy) || 1;
-    const facingRight = Math.abs(dx) > 0.02 ? dx >= 0 : sux >= 0;
-    return { px, py, ux: dx / len, uy: dy / len, facingRight };
-  }, [start.x, start.y, hit.x, hit.y, width, height, unit]);
+    // Place Pokémon behind the slash impact center rather than off to the side
+    const px = THREE.MathUtils.clamp(hit.x, -safeX, safeX);
+    const py = THREE.MathUtils.clamp(hit.y, -safeY, safeY);
+    const facingRight = sux >= 0;
+    return { px, py, ux: sux, uy: suy, facingRight };
+  }, [start.x, start.y, end.x, end.y, hit.x, hit.y, width, height, unit]);
 
   return (
     <group ref={group}>
@@ -514,7 +512,7 @@ export default function SlashAttack({
         duration={DURATION}
         x={pokeSlash.px}
         y={pokeSlash.py}
-        z={-0.12}
+        z={-0.18}
         size={unit * 0.32}
         castDirX={pokeSlash.ux}
         castDirY={pokeSlash.uy}
@@ -611,8 +609,8 @@ export const LeafBladeCanvasOverlay: React.FC<LeafBladeCanvasOverlayProps> = ({
               mipmapBlur
               levels={4}
               intensity={0.62}
-              luminanceThreshold={0.28}
-              luminanceSmoothing={0.55}
+              luminanceThreshold={0.98}
+              luminanceSmoothing={0.25}
             />
           </EffectComposer>
         )}

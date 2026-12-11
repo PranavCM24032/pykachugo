@@ -36,6 +36,7 @@ const FIRE_STORM_THEME: ConicalStormTheme = {
     'rgba(255, 222, 120, 0.94)',
   ],
   spinBoost: 1.18,
+  disableHalo: true,
 };
 
 export type FireStormCanvasOverlayProps = StormOverlayProps;

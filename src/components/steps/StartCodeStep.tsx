@@ -85,7 +85,7 @@ export const StartCodeStep: React.FC<StartCodeStepProps> = ({
           <p className="hidden text-gray-400 text-[10px] sm:text-xs">Input decryption key to proceed</p>
         </div>
 
-        <form id="unlockForm" onSubmit={onSubmit} className="w-full max-w-xs sm:max-w-sm">
+        <form id="unlockForm" onSubmit={onSubmit} className="player-cta-width">
           <div className="mb-3 sm:mb-4">
             <label className="block text-gray-500 uppercase tracking-widest mb-1 font-bold text-[10px] sm:text-xs">
               Start Key
@@ -135,7 +135,7 @@ export const StartCodeStep: React.FC<StartCodeStepProps> = ({
               whileTap={{ scale: 0.96, y: 2 }}
               transition={{ type: 'spring', stiffness: 450, damping: 24 }}
               onClick={() => playSound('ok', 0.28)}
-              className="btn-pokedex flex-[2] flex items-center justify-center gap-1.5 py-2.5 sm:py-3 text-xs sm:text-sm"
+              className="btn-pokedex flex-[2]"
               style={{
                 background: 'linear-gradient(145deg, #F59E0B, #D97706)',
                 borderBottom: '3px solid #92400E',

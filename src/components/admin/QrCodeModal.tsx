@@ -40,6 +40,21 @@ export function buildQrPayload(item: QrTargetItem, mode: 'URL' | 'CODE' = 'URL')
     : `${QR_BASE_URL}/?memid=${encodeURIComponent(item.code)}`;
 }
 
+export function getSafeQrExternalHref(url: string): string | null {
+  const trimmed = String(url || '').trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+}
+
+export function sanitizeQrDownloadSlug(code: string): string {
+  return (
+    String(code || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'custom'
+  );
+}
+
 function loadCanvasImage(src: string, useCrossOrigin = false): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image();
@@ -292,6 +307,8 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ item, onClose }) => {
     return buildQrPayload(item, 'URL');
   }, [item]);
 
+  const safeFullHref = useMemo(() => getSafeQrExternalHref(fullUrl), [fullUrl]);
+
   useEffect(() => {
     if (!item || !payload) {
       setStickerDataUrl('');
@@ -347,7 +364,7 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ item, onClose }) => {
         }));
       const a = document.createElement('a');
       a.href = cardUrl;
-      a.download = `pykachu_qr_${item.code.toLowerCase()}.png`;
+      a.download = `pykachu_qr_${sanitizeQrDownloadSlug(item.code)}.png`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -486,15 +503,27 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ item, onClose }) => {
 
         {/* Primary Actions */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <a
-            href={fullUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="px-3.5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5"
-          >
-            <ExternalLink className="w-3.5 h-3.5" />
-            <span>Open Link</span>
-          </a>
+          {safeFullHref ? (
+            <a
+              href={safeFullHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3.5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Open Link</span>
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              title="Only http:// and https:// URLs can be opened directly"
+              className="px-3.5 py-2.5 rounded-lg bg-slate-800/50 text-slate-500 text-xs font-medium inline-flex items-center gap-1.5 opacity-60 cursor-not-allowed"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Invalid Link</span>
+            </button>
+          )}
 
           <button
             type="button"

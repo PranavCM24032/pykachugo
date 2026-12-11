@@ -81,7 +81,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenGuide 
                 playSound('ok', 0.25);
                 setShowInstallGuide(false);
               }}
-              className="btn-pokedex mt-4 w-full py-2 text-xs"
+              className="btn-pokedex mt-4 w-full"
             >
               GOT IT
             </button>

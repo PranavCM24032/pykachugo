@@ -22,6 +22,7 @@ const MAX_POOL_BYTES = 8 * 1024 * 1024; // 8 MB UTF-16 budget per edge isolate
 const MAX_LATEST_ENTRIES = 48;
 const MAX_LATEST_BYTES = 4 * 1024 * 1024;
 const MAX_IN_FLIGHT_KEYS = 128;
+const MAX_BODY_BYTES = 2048;
 const ALIGNED_CACHE_CONTROL = 'public, max-age=30, s-maxage=300, stale-while-revalidate=3600';
 const ALIAS_CACHE_CONTROL = 'public, max-age=5, s-maxage=25, stale-while-revalidate=60';
 
@@ -217,7 +218,27 @@ export default async function handler(request: Request): Promise<Response> {
   const url = new URL(request.url);
   let requestBody: { startCode?: unknown };
   try {
-    requestBody = (await request.json()) as { startCode?: unknown };
+    const rawBody = await request.text();
+    if (!rawBody || rawBody.length > MAX_BODY_BYTES) {
+      return buildResponse(
+        request,
+        JSON.stringify({ error: 'JSON request body is empty or too large' }),
+        400,
+        'no-store',
+        'BYPASS'
+      );
+    }
+    const parsed = JSON.parse(rawBody) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return buildResponse(
+        request,
+        JSON.stringify({ error: 'JSON object request body is required' }),
+        400,
+        'no-store',
+        'BYPASS'
+      );
+    }
+    requestBody = parsed as { startCode?: unknown };
   } catch {
     return buildResponse(
       request,

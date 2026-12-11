@@ -880,8 +880,8 @@ export const PikachuElectricCanvasOverlay: React.FC<PikachuElectricCanvasOverlay
               mipmapBlur
               levels={4}
               intensity={0.54}
-              luminanceThreshold={0.44}
-              luminanceSmoothing={0.5}
+              luminanceThreshold={0.98}
+              luminanceSmoothing={0.25}
             />
           </EffectComposer>
         )}

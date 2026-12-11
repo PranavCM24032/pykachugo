@@ -12,9 +12,6 @@ import {
   Film,
   Layers,
   LogOut,
-  Menu,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pause,
   Play,
   Puzzle as PuzzleIcon,
@@ -107,6 +104,7 @@ interface LevelRecord {
   totalScore: number;
   solveSeconds: number;
   unlockedPuzzles: string;
+  isSynthetic?: boolean;
 }
 
 interface TeamMapRecord {
@@ -125,6 +123,7 @@ interface TeamMapRecord {
   totalSolveSeconds: number;
   authoritativeScore?: number;
   hasAuthoritativeScore?: boolean;
+  authoritativeTabSwitches?: number;
   levels: {
     L1: LevelRecord[];
     L2: LevelRecord[];
@@ -246,6 +245,14 @@ function teamMatchesLevel(missions: string[], fallbackMission: string, targetLvl
   return matchesLevel(fallbackMission, targetLvl);
 }
 
+export function normalizeLanguageFilterValue(rawLang: string | null | undefined): string {
+  return String(rawLang || 'PYTHON')
+    .trim()
+    .toUpperCase()
+    .replace(/\+\+/g, 'PP')
+    .replace(/\+/g, '');
+}
+
 function formatTime(ts: string): string {
   if (!ts) return '-';
   const d = new Date(ts);
@@ -357,8 +364,6 @@ export const AdminDashboard: React.FC = () => {
 
   const [activeTab, setActiveTab] = useState<AdminTab>('REG');
   const [creatorMode, setCreatorMode] = useState<CreatorMode>('TEAM');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [typeFilter, setTypeFilter] = useState('ALL');
   const [levelFilter, setLevelFilter] = useState('ALL');
@@ -921,6 +926,10 @@ export const AdminDashboard: React.FC = () => {
       const authScore = Number(prog.score);
       t.authoritativeScore = Number.isFinite(authScore) ? Math.round(authScore * 100) / 100 : 0;
       t.hasAuthoritativeScore = true;
+      t.authoritativeTabSwitches = Math.max(
+        t.authoritativeTabSwitches ?? 0,
+        Math.max(0, Math.floor(Number(prog.tabSwitches || 0)))
+      );
 
       if (!t.regTime) t.regTime = prog.registeredAt || prog.updatedAt || '';
       if (prog.language) t.language = prog.language;
@@ -961,6 +970,7 @@ export const AdminDashboard: React.FC = () => {
             totalScore: prog.score,
             solveSeconds: 0,
             unlockedPuzzles: unlockedStr,
+            isSynthetic: true,
           });
         }
       });
@@ -987,6 +997,7 @@ export const AdminDashboard: React.FC = () => {
             totalScore: prog.score,
             solveSeconds: 0,
             unlockedPuzzles: unlockedStr,
+            isSynthetic: true,
           });
         }
       }
@@ -1035,9 +1046,7 @@ export const AdminDashboard: React.FC = () => {
     }
 
     if (languageFilter !== 'ALL') {
-      list = list.filter(
-        (t) => String(t.language || 'PYTHON').toUpperCase().replace(/\+/g, '') === languageFilter
-      );
+      list = list.filter((t) => normalizeLanguageFilterValue(t.language) === languageFilter);
     }
 
     if (levelFilter !== 'ALL') {
@@ -1117,7 +1126,8 @@ export const AdminDashboard: React.FC = () => {
       const solvedEvents: Array<{ puzzleId: number; timestamp: number; order: number }> = [];
       let solveOrder = 0;
       let totalHints = 0;
-      let totalTabs = 0;
+      let nonSyntheticTabs = 0;
+      let syntheticMaxTabs = 0;
       let pointsFromRecords = 0;
       let solveSecondsFromRecords = 0;
       let hasPointData = false;
@@ -1151,8 +1161,13 @@ export const AdminDashboard: React.FC = () => {
             totalHints++;
             hasHint = true;
           }
-          totalTabs += Math.max(0, r.tabSwitches || 0);
-          if (r.tabSwitches > 0) hasMalpractice = true;
+          const rowTabs = Math.max(0, r.tabSwitches || 0);
+          if (r.isSynthetic) {
+            syntheticMaxTabs = Math.max(syntheticMaxTabs, rowTabs);
+          } else {
+            nonSyntheticTabs += rowTabs;
+          }
+          if (rowTabs > 0) hasMalpractice = true;
 
           if (st === 'SOLVED' || st === 'REPEAT_SOLVE' || st === 'EXIT') {
             pointsFromRecords += Number(r.points || 0);
@@ -1175,6 +1190,10 @@ export const AdminDashboard: React.FC = () => {
       const solved = solvedPuzzles.length;
       if (!latestTimestamp) latestTimestamp = t.regTime || '';
       const useAuthoritativeOverall = levelFilter === 'ALL' && Boolean(t.hasAuthoritativeScore);
+      const totalTabs = useAuthoritativeOverall
+        ? Math.max(nonSyntheticTabs, t.authoritativeTabSwitches ?? 0)
+        : Math.max(nonSyntheticTabs, syntheticMaxTabs);
+      if (totalTabs > 0) hasMalpractice = true;
       const pts = useAuthoritativeOverall
         ? Math.round(Number(t.authoritativeScore ?? 0) * 100) / 100
         : hasPointData
@@ -1242,9 +1261,7 @@ export const AdminDashboard: React.FC = () => {
       rows = rows.filter((r) => teamMatchesTypeFilter(r.missions, r.mission, typeFilter));
     }
     if (languageFilter !== 'ALL') {
-      rows = rows.filter(
-        (r) => r.language.toUpperCase().replace(/\+/g, '') === languageFilter
-      );
+      rows = rows.filter((r) => normalizeLanguageFilterValue(r.language) === languageFilter);
     }
     if (securityFilter.hint) rows = rows.filter((r) => r.hasHint);
     if (securityFilter.malpractice) rows = rows.filter((r) => r.hasMalpractice);
@@ -1860,46 +1877,21 @@ export const AdminDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* Workspace Shell: Collapsible 240px Sidebar + Main Content */}
+      {/* Workspace Shell: Clean 240px Sidebar + Main Content */}
       <div className="flex flex-1 min-h-[100dvh]">
-        {/* Mobile/Tablet Slide-Over Sidebar Backdrop */}
-        {mobileDrawerOpen && (
-          <div
-            className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] lg:hidden"
-            onClick={() => setMobileDrawerOpen(false)}
-            aria-hidden="true"
-          />
-        )}
-
-        {/* Sidebar (Drawer on <lg, Collapsible on lg+) */}
-        <aside
-          className={`fixed inset-y-0 left-0 z-50 w-64 flex flex-col justify-between bg-[#0B101B] border-r border-slate-800/80 transition-all duration-200 ease-out lg:static lg:z-auto lg:shrink-0 ${
-            mobileDrawerOpen ? 'translate-x-0' : '-translate-x-full'
-          } lg:translate-x-0 ${
-            sidebarOpen ? 'lg:w-60 lg:opacity-100' : 'lg:w-0 lg:overflow-hidden lg:border-r-0 lg:opacity-0 lg:pointer-events-none'
-          }`}
-        >
-          <div className="p-5 space-y-7 overflow-y-auto flex-1">
+        {/* Desktop Sidebar */}
+        <aside className="hidden lg:flex w-60 shrink-0 flex-col justify-between bg-[#0B101B] border-r border-slate-800/80">
+          <div className="p-5 space-y-7">
             {/* Brand Zone (Single Line) */}
-            <div className="flex items-center justify-between gap-2 px-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <img
-                  src="/assets/img/pokeball.svg"
-                  alt=""
-                  className="w-5 h-5 object-contain shrink-0"
-                />
-                <span className="text-base font-semibold text-white tracking-tight whitespace-nowrap">
-                  Pykachu Go
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMobileDrawerOpen(false)}
-                className="lg:hidden p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-                aria-label="Close sidebar"
-              >
-                <X className="w-4 h-4" />
-              </button>
+            <div className="flex items-center gap-2.5 px-2">
+              <img
+                src="/assets/img/pokeball.svg"
+                alt=""
+                className="w-5 h-5 object-contain shrink-0"
+              />
+              <span className="text-base font-semibold text-white tracking-tight whitespace-nowrap">
+                Pykachu Go
+              </span>
             </div>
 
             {/* Navigation Groups */}
@@ -1922,10 +1914,7 @@ export const AdminDashboard: React.FC = () => {
                         key={tab}
                         type="button"
                         id={`tab-${tab}`}
-                        onClick={() => {
-                          setActiveTab(tab);
-                          setMobileDrawerOpen(false);
-                        }}
+                        onClick={() => setActiveTab(tab)}
                         className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                           active
                             ? 'bg-indigo-600/15 text-indigo-300'
@@ -1962,7 +1951,6 @@ export const AdminDashboard: React.FC = () => {
                         onClick={() => {
                           setCreatorMode(mode);
                           setActiveTab('CREATE');
-                          setMobileDrawerOpen(false);
                         }}
                         className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                           active
@@ -1981,10 +1969,7 @@ export const AdminDashboard: React.FC = () => {
                   <button
                     type="button"
                     id="tab-PENALTIES"
-                    onClick={() => {
-                      setActiveTab('PENALTIES');
-                      setMobileDrawerOpen(false);
-                    }}
+                    onClick={() => setActiveTab('PENALTIES')}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                       activeTab === 'PENALTIES'
                         ? 'bg-rose-600/15 text-rose-300'
@@ -2004,10 +1989,7 @@ export const AdminDashboard: React.FC = () => {
                   <button
                     type="button"
                     id="tab-DEVICES"
-                    onClick={() => {
-                      setActiveTab('DEVICES');
-                      setMobileDrawerOpen(false);
-                    }}
+                    onClick={() => setActiveTab('DEVICES')}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                       activeTab === 'DEVICES'
                         ? 'bg-amber-600/15 text-amber-300'
@@ -2027,10 +2009,7 @@ export const AdminDashboard: React.FC = () => {
                   <button
                     type="button"
                     id="tab-ADMINS"
-                    onClick={() => {
-                      setActiveTab('ADMINS');
-                      setMobileDrawerOpen(false);
-                    }}
+                    onClick={() => setActiveTab('ADMINS')}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                       activeTab === 'ADMINS'
                         ? 'bg-indigo-600/15 text-indigo-300'
@@ -2045,10 +2024,7 @@ export const AdminDashboard: React.FC = () => {
                   <button
                     type="button"
                     id="tab-ATTACKS"
-                    onClick={() => {
-                      setActiveTab('ATTACKS');
-                      setMobileDrawerOpen(false);
-                    }}
+                    onClick={() => setActiveTab('ATTACKS')}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
                       activeTab === 'ATTACKS'
                         ? 'bg-indigo-600/15 text-indigo-300'
@@ -2073,10 +2049,7 @@ export const AdminDashboard: React.FC = () => {
             <div className="space-y-1">
               <button
                 type="button"
-                onClick={() => {
-                  setConfirmMode('new_start');
-                  setMobileDrawerOpen(false);
-                }}
+                onClick={() => setConfirmMode('new_start')}
                 className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800/50 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
@@ -2086,10 +2059,7 @@ export const AdminDashboard: React.FC = () => {
               <button
                 type="button"
                 disabled={resetting}
-                onClick={() => {
-                  setConfirmMode('reset_1');
-                  setMobileDrawerOpen(false);
-                }}
+                onClick={() => setConfirmMode('reset_1')}
                 className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-xs font-medium text-rose-400 hover:bg-rose-500/10 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -2120,29 +2090,7 @@ export const AdminDashboard: React.FC = () => {
         <div className="flex-1 min-w-0 flex flex-col">
           {/* Top Bar Contract: Single Clean Row */}
           <header className="h-14 sm:h-16 px-3 sm:px-6 lg:px-8 border-b border-slate-800/80 bg-[#090D16] flex items-center justify-between gap-2 sm:gap-4 sticky top-0 z-30">
-            <div className="flex items-center gap-2 sm:gap-2.5 text-sm min-w-0">
-              <button
-                type="button"
-                onClick={() => setMobileDrawerOpen(true)}
-                className="lg:hidden h-9 w-9 rounded-lg border border-slate-800 bg-[#0E1420] hover:bg-slate-800 text-slate-300 hover:text-white inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors"
-                aria-label="Open sidebar"
-                title="Open sidebar"
-              >
-                <Menu className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setSidebarOpen((prev) => !prev)}
-                className="hidden lg:inline-flex h-9 w-9 rounded-lg border border-slate-800 bg-[#0E1420] hover:bg-slate-800 text-slate-300 hover:text-white items-center justify-center shrink-0 cursor-pointer transition-colors"
-                aria-label={sidebarOpen ? 'Close sidebar' : 'Open sidebar'}
-                title={sidebarOpen ? 'Close sidebar' : 'Open sidebar'}
-              >
-                {sidebarOpen ? (
-                  <PanelLeftClose className="w-4 h-4" />
-                ) : (
-                  <PanelLeftOpen className="w-4 h-4" />
-                )}
-              </button>
+            <div className="flex items-center gap-2 text-sm min-w-0">
               <span className="text-slate-500 hidden sm:inline">Console</span>
               <span className="text-slate-600 hidden sm:inline">/</span>
               <h1 className="font-semibold text-white truncate">
@@ -2274,11 +2222,7 @@ export const AdminDashboard: React.FC = () => {
           </div>
 
           {/* Workspace Body */}
-          <main
-            className={`flex-1 w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-4 sm:space-y-6 transition-all duration-200 ${
-              sidebarOpen ? 'max-w-[1360px]' : 'max-w-[1600px]'
-            }`}
-          >
+          <main className="flex-1 max-w-[1360px] w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-4 sm:space-y-6">
             {/* Section Context Header */}
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div>
@@ -2368,8 +2312,8 @@ export const AdminDashboard: React.FC = () => {
                 <AdminAccountsPanel
                   adminEmail={adminSession.email}
                   adminKey={adminKey}
-                  onSelfPasswordChanged={(nextPassword) => {
-                    void verifyAdminCredentials(adminSession.email, nextPassword)
+                  onSelfPasswordChanged={(nextPassword) =>
+                    verifyAdminCredentials(adminSession.email, nextPassword)
                       .then((ok) => {
                         if (ok) {
                           const token = getActiveAdminSessionToken() || '';
@@ -2388,8 +2332,8 @@ export const AdminDashboard: React.FC = () => {
                         clearPersistedAdminSession();
                         setAdminSession((prev) => ({ ...prev, password: '' }));
                         setAdminSessionCredential('');
-                      });
-                  }}
+                      })
+                  }
                 />
               </Suspense>
             ) : activeTab === 'CREATE' ? (

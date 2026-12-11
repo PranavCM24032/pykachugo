@@ -103,6 +103,24 @@ export function isExitAllowedForPuzzle(puzzle: RevealModePuzzle | null | undefin
   return mode !== 'mini_celebration' && mode !== 'end_celebration';
 }
 
+export function isExitScoreEligible(
+  puzzle: Pick<PuzzleSummary, 'points'> | null | undefined,
+  currentScore: number
+): boolean {
+  if (!puzzle) return false;
+  const basePoints = Math.max(0, Number(puzzle.points || 0));
+  const requiredScore = Math.round(basePoints * 3 * 100) / 100;
+  const normalizedScore = Math.round(Number(currentScore || 0) * 100) / 100;
+  return normalizedScore >= requiredScore;
+}
+
+export function canUseExitForPuzzle(
+  puzzle: (RevealModePuzzle & Pick<PuzzleSummary, 'points'>) | null | undefined,
+  currentScore: number
+): boolean {
+  return isExitAllowedForPuzzle(puzzle) && isExitScoreEligible(puzzle, currentScore);
+}
+
 export function getRevealModeMeta(mode: RevealMode) {
   return REVEAL_MODE_OPTIONS.find((opt) => opt.value === mode) || REVEAL_MODE_OPTIONS[0];
 }

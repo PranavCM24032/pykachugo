@@ -350,9 +350,55 @@ export const ATTACK_CATALOG: AttackCatalogItem[] = [
     accentClass: 'text-sky-200',
     badgeBgClass: 'bg-blue-500/25 border-sky-300/75 text-sky-100',
   },
+  {
+    num: 33,
+    code: '33',
+    element: 'SAND_ATTACK',
+    typeName: 'Ground',
+    moveName: 'Sand Attack',
+    styleNote: 'Billowing golden-tan anime sand clouds, swept dust plumes & flying grit pebbles (1s)',
+    accentClass: 'text-amber-200',
+    badgeBgClass: 'bg-amber-500/20 border-amber-300/70 text-amber-100',
+  },
+  {
+    num: 34,
+    code: '34',
+    element: 'SAND_STORM',
+    typeName: 'Ground / Rock',
+    moveName: 'Sandstorm Vortex',
+    styleNote: 'Real granular desert sandstorm vortex, blowing cross-wind sand sheets, quartz streaks & tumbling sandstone shards (1s)',
+    accentClass: 'text-amber-200',
+    badgeBgClass: 'bg-amber-500/25 border-amber-400/75 text-amber-100',
+  },
+  {
+    num: 35,
+    code: '35',
+    element: 'SCORCHING_SANDS',
+    typeName: 'Ground / Fire',
+    moveName: 'Scorching Sands',
+    styleNote: 'Leaping Pokémon hurling giant terracotta-gold molten-sand fireball, yellow anime speed streaks & scorching sand burst (1s)',
+    accentClass: 'text-orange-200',
+    badgeBgClass: 'bg-orange-500/25 border-amber-400/80 text-orange-100',
+  },
+  {
+    num: 36,
+    code: '36',
+    element: 'POISON_JAB',
+    typeName: 'Poison',
+    moveName: 'Poison Jab',
+    styleNote: 'Randomized POV lunge punching toward the viewer with organic violet plasma-flame flares, bubbling fist & fluid venom splatters (1s)',
+    accentClass: 'text-fuchsia-200',
+    badgeBgClass: 'bg-purple-600/25 border-fuchsia-400/80 text-fuchsia-100',
+  },
 ];
 
 const PREVIEW_POKEMON_PRESETS: Array<{ id: number; name: string }> = [
+  { id: 453, name: 'Croagunk' },
+  { id: 57, name: 'Primeape' },
+  { id: 815, name: 'Cinderace' },
+  { id: 248, name: 'Tyranitar' },
+  { id: 28, name: 'Sandslash' },
+  { id: 17, name: 'Pidgeotto' },
   { id: 130, name: 'Gyarados' },
   { id: 18, name: 'Pidgeot' },
   { id: 700, name: 'Sylveon' },
@@ -497,7 +543,7 @@ export const AdminAttackLabPanel: React.FC = () => {
               htmlFor="adminAttackOptionSelect"
               className="block text-[11px] font-medium uppercase tracking-wider text-slate-400 mb-1.5"
             >
-              Attack Option List (01 – 32)
+              Attack Option List (01 – {String(ATTACK_CATALOG.length).padStart(2, '0')})
             </label>
             <CustomSelect
               id="adminAttackOptionSelect"

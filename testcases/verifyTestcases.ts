@@ -77,9 +77,11 @@ import {
   resolveMissionElement,
 } from '../src/utils/elementResolver';
 import {
+  canUseExitForPuzzle,
   getRevealModeMeta,
   isEndRevealPuzzle,
   isExitAllowedForPuzzle,
+  isExitScoreEligible,
   normalizeRevealMode,
   resolveEffectiveRevealMode,
 } from '../src/utils/revealMode';
@@ -108,9 +110,18 @@ import {
   storeStarterCatalogIdb,
 } from '../src/services/localCacheDb';
 import {
+  adminClearTeamDeviceLock,
+  adminListDeviceLocks,
+  authenticateTeamCredentials,
+  clearActiveAdminSession,
+  clearActiveTeamSession,
+  clearTeamDeviceLock,
   extractMissionLevelNumber,
+  fetchTeamBlockStatus,
   normalizeTabSwitchLimits,
   resolveTabSwitchLimitForLevel,
+  retrieveAndCacheStarterPackOnLogin,
+  verifyAdminCredentials,
   wipeAllLocalGameStorage,
 } from '../src/services/gameBackend';
 import starterPackHandler from '../api/starter-pack';
@@ -487,11 +498,14 @@ const tests: Record<string, TestFn> = {
     assert.ok(sql.includes('CREATE OR REPLACE FUNCTION public.sync_submission_batch('));
     assert.ok(sql.includes('WHEN v_is_exit THEN ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC * 3.0, 2)'));
     assert.ok(sql.includes('WHEN v_is_repeat THEN -GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC(10,2)'));
-    assert.ok(sql.includes('ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 20.0, 2)'));
+    assert.ok(sql.includes('ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 50.0, 2)'));
+    assert.ok(sql.includes('EXITT requires at least 3x puzzle points'));
 
     const app = readRepoFile('src/App.tsx');
     assert.ok(app.includes('_rep_'));
     assert.ok(app.includes('REPEAT_ENTRY'));
+    assert.ok(app.includes('basePoints / 50'));
+    assert.ok(app.includes('isExitScoreEligible'));
   },
 
   'TC-GAME-05': async () => {
@@ -933,28 +947,70 @@ const tests: Record<string, TestFn> = {
       isExitAllowedForPuzzle({ revealMode: 'normal', nextPuzzleId: [2] }),
       true
     );
+    assert.equal(isExitScoreEligible({ points: 10 }, 30), true);
+    assert.equal(isExitScoreEligible({ points: 10 }, 20), false);
+    assert.equal(
+      canUseExitForPuzzle({ revealMode: 'normal', nextPuzzleId: [2], points: 10 }, 30),
+      true
+    );
+    assert.equal(
+      canUseExitForPuzzle({ revealMode: 'normal', nextPuzzleId: [2], points: 10 }, 20),
+      false
+    );
+    assert.equal(
+      canUseExitForPuzzle({ revealMode: 'mini_celebration', nextPuzzleId: [2], points: 10 }, 100),
+      false
+    );
+    assert.equal(
+      canUseExitForPuzzle({ revealMode: 'end_celebration', nextPuzzleId: [], points: 10 }, 100),
+      false
+    );
     assert.equal(getRevealModeMeta('mini_celebration').shortLabel, 'Mini Celeb');
   },
 
   'TC-ADM-04': () => {
-    assert.equal(MAX_ATTACK_ID, 32);
-    assert.equal(ATTACK_OPTION_LIST.length, 32);
+    assert.equal(MAX_ATTACK_ID, 36);
+    assert.equal(ATTACK_OPTION_LIST.length, 36);
     const ids = ATTACK_OPTION_LIST.map((a) => a.id);
-    assert.deepEqual(ids, Array.from({ length: 32 }, (_, idx) => idx + 1));
+    assert.deepEqual(ids, Array.from({ length: 36 }, (_, idx) => idx + 1));
     const uniqueElements = new Set(ATTACK_OPTION_LIST.map((a) => a.element));
-    assert.equal(uniqueElements.size, 32);
+    assert.equal(uniqueElements.size, 36);
 
     assert.equal(getAttackMetaById(23)?.element, 'GMAX_WILDFIRE');
+    assert.equal(getAttackMetaById(33)?.element, 'SAND_ATTACK');
+    assert.equal(getAttackMetaById(34)?.element, 'SAND_STORM');
+    assert.equal(getAttackMetaById(35)?.element, 'SCORCHING_SANDS');
+    assert.equal(getAttackMetaById(36)?.element, 'POISON_JAB');
     assert.equal(ATTACK_ELEMENT_BY_ID[22], 'FLAMETHROWER');
+    assert.equal(ATTACK_ELEMENT_BY_ID[33], 'SAND_ATTACK');
+    assert.equal(ATTACK_ELEMENT_BY_ID[34], 'SAND_STORM');
+    assert.equal(ATTACK_ELEMENT_BY_ID[35], 'SCORCHING_SANDS');
+    assert.equal(ATTACK_ELEMENT_BY_ID[36], 'POISON_JAB');
     assert.equal(resolveMissionElement('L1_GRASS', 25, 1, 22), 'FLAMETHROWER');
+    assert.equal(resolveMissionElement('L1_GROUND', 28, 1, 33), 'SAND_ATTACK');
+    assert.equal(resolveMissionElement('L1_GROUND', 248, 2, 34), 'SAND_STORM');
+    assert.equal(resolveMissionElement('L1_GROUND', 815, 2, 35), 'SCORCHING_SANDS');
+    assert.equal(resolveMissionElement('L1_POISON', 453, 2, 36), 'POISON_JAB');
     assert.equal(resolveMissionElement('GMAX_CHARIZARD', 6, 2), 'GMAX_WILDFIRE');
     assert.equal(resolveMissionElement('L3_PIKACHU', 25, 3), 'PIKACHU');
     assert.equal(resolveMissionElement('WHIRLPOOL', 130, 2), 'WATER_STORM');
+    assert.equal(resolveMissionElement('SANDSTORM', 248, 2), 'SAND_STORM');
+    assert.equal(resolveMissionElement('TYRANITAR', 248, 2), 'SAND_STORM');
+    assert.equal(resolveMissionElement('SCORCHING SANDS', 815, 2), 'SCORCHING_SANDS');
+    assert.equal(resolveMissionElement('CINDERACE', 815, 2), 'SCORCHING_SANDS');
+    assert.equal(resolveMissionElement('POISON JAB', 453, 2), 'POISON_JAB');
+    assert.equal(resolveMissionElement('PRIMEAPE', 57, 2), 'POISON_JAB');
+    assert.equal(resolveMissionElement('SANDSLASH', 28, 1), 'SAND_ATTACK');
+    assert.equal(resolveMissionElement('PIDGEOTTO', 17, 1), 'SAND_ATTACK');
   },
 
   'TC-ADM-05': () => {
     assert.equal(fs.existsSync(path.join(ROOT_DIR, 'src/attacks/OneMVoltAttack.tsx')), true);
     assert.equal(fs.existsSync(path.join(ROOT_DIR, 'src/attacks/SolarBeamAttack.tsx')), true);
+    assert.equal(fs.existsSync(path.join(ROOT_DIR, 'src/attacks/SandAttack.tsx')), true);
+    assert.equal(fs.existsSync(path.join(ROOT_DIR, 'src/attacks/SandStormAttack.tsx')), true);
+    assert.equal(fs.existsSync(path.join(ROOT_DIR, 'src/attacks/ScorchingSandsAttack.tsx')), true);
+    assert.equal(fs.existsSync(path.join(ROOT_DIR, 'src/attacks/PoisonJabAttack.tsx')), true);
     assert.equal(fs.existsSync(path.join(ROOT_DIR, 'src/attacks/oneMvolt.tsx')), false);
     assert.equal(fs.existsSync(path.join(ROOT_DIR, 'src/attacks/solarbeam.tsx')), false);
 
@@ -1182,6 +1238,10 @@ const tests: Record<string, TestFn> = {
       'src/attacks/IceShardAttack.tsx',
       'src/attacks/OneMVoltAttack.tsx',
       'src/attacks/PokemonGlassBreakAttack.tsx',
+      'src/attacks/SandAttack.tsx',
+      'src/attacks/SandStormAttack.tsx',
+      'src/attacks/ScorchingSandsAttack.tsx',
+      'src/attacks/PoisonJabAttack.tsx',
       'src/attacks/ScratchAttack.tsx',
       'src/attacks/SmokescreenAttack.tsx',
       'src/attacks/SolarBeamAttack.tsx',
@@ -1442,6 +1502,406 @@ const tests: Record<string, TestFn> = {
       false,
       'Restore paths must never fabricate empty-anchor repeat-solve deductions'
     );
+  },
+
+  'TC-AUDIT-03': async () => {
+    // End-to-end behavioral simulation:
+    // Device 1 login -> Device 2 blocked -> Same Device 1 allowed ->
+    // Admin clears lock -> Device 1 session revoked & alreadyCleared sign-out works ->
+    // Device 2 login succeeds -> Device 1 now blocked
+    const dbTeam = {
+      tid: 'T001',
+      team: 'Team Kanto',
+      email: 'kanto@pykachu.go',
+      emails: ['kanto@pykachu.go'],
+      securityKey: 'KEY999',
+      isBlocked: false,
+      blockedReason: '',
+      lockedDeviceId: '',
+      lockedSessionId: '',
+      deviceLockedAt: null as string | null,
+      multiDeviceAttempts: 0,
+      lastMultiDeviceAt: null as string | null,
+    };
+    const dbTeamSessions = new Map<string, { sessionId: string; token: string }>();
+    const dbAdminTokens = new Map<string, string>();
+
+    const assertAdminRpc = (pEmail?: string, pPassword?: string) => {
+      const e = String(pEmail || '').trim().toLowerCase();
+      const s = String(pPassword || '').trim();
+      if (e !== 'admin@pykachu.go') throw new Error('Unauthorized admin credentials');
+      if (s === 'ADMINPASS' || dbAdminTokens.get(s) === e) return;
+      throw new Error('Unauthorized admin credentials');
+    };
+
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      const jsonRes = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        });
+
+      if (url.endsWith('/rest/v1/rpc/authenticate_team')) {
+        const email = String(body.p_email || '').trim().toLowerCase();
+        const key = String(body.p_security_key || '').trim().toUpperCase();
+        const sid = String(body.p_session_id || '').trim().toLowerCase() || `sid_${crypto.randomBytes(8).toString('hex')}`;
+        const dev = String(body.p_device_id || '').trim().toLowerCase() || sid;
+
+        if (!dbTeam.emails.includes(email)) return jsonRes({ authorized: false, reason: 'NOT_FOUND' });
+        if (key !== dbTeam.securityKey) return jsonRes({ authorized: false, reason: 'INVALID_KEY' });
+        if (dbTeam.isBlocked) return jsonRes({ authorized: false, reason: 'BLOCKED', blockedReason: dbTeam.blockedReason });
+
+        if (dbTeam.lockedDeviceId && dbTeam.lockedDeviceId !== dev) {
+          dbTeam.multiDeviceAttempts += 1;
+          dbTeam.lastMultiDeviceAt = new Date().toISOString();
+          return jsonRes({
+            authorized: false,
+            reason: 'MULTI_DEVICE_BLOCKED',
+            blockedReason: 'Multi-device login blocked: this team is already active on another device. Sign out there or ask an admin to clear the device lock.',
+          });
+        }
+
+        const token = crypto.randomBytes(16).toString('hex');
+        dbTeamSessions.clear();
+        dbTeamSessions.set(dbTeam.tid, { sessionId: sid, token });
+        dbTeam.lockedDeviceId = dev;
+        dbTeam.lockedSessionId = sid;
+        dbTeam.deviceLockedAt = dbTeam.deviceLockedAt || new Date().toISOString();
+        return jsonRes({
+          authorized: true,
+          tid: dbTeam.tid,
+          team: dbTeam.team,
+          email,
+          sessionId: sid,
+          sessionToken: token,
+        });
+      }
+
+      if (url.endsWith('/rest/v1/rpc/check_team_block_status')) {
+        const tid = String(body.p_tid || '').trim().toUpperCase();
+        const sid = String(body.p_session_id || '').trim().toLowerCase();
+        const activeSess = dbTeamSessions.get(tid);
+        const sessionRevoked =
+          Boolean(tid === dbTeam.tid && sid && !dbTeam.isBlocked) &&
+          (dbTeam.lockedSessionId !== sid || !activeSess || activeSess.sessionId !== sid);
+        return jsonRes({
+          isBlocked: dbTeam.isBlocked,
+          blockedReason: dbTeam.blockedReason,
+          sessionRevoked,
+          tabSwitchLimit: 0,
+          tabSwitchLimits: { mode: 'overall', overall: 0, l1: 0, l2: 0, l3: 0 },
+          tabSwitches: 0,
+        });
+      }
+
+      if (url.endsWith('/rest/v1/rpc/clear_team_device_lock')) {
+        const tid = String(body.p_tid || '').trim().toUpperCase();
+        const sid = String(body.p_session_id || '').trim().toLowerCase();
+        const token = String(body.p_session_token || '').trim().toLowerCase();
+        const activeSess = dbTeamSessions.get(tid);
+        if (
+          tid !== dbTeam.tid ||
+          !sid ||
+          !token ||
+          !activeSess ||
+          activeSess.sessionId !== sid ||
+          activeSess.token !== token ||
+          dbTeam.lockedSessionId !== sid
+        ) {
+          return jsonRes({ ok: false, error: 'Invalid or expired team session.' });
+        }
+        dbTeam.lockedDeviceId = '';
+        dbTeam.lockedSessionId = '';
+        dbTeam.deviceLockedAt = null;
+        dbTeam.multiDeviceAttempts = 0;
+        dbTeam.lastMultiDeviceAt = null;
+        dbTeamSessions.delete(tid);
+        return jsonRes({ ok: true, tid: dbTeam.tid, team: dbTeam.team });
+      }
+
+      if (url.endsWith('/rest/v1/rpc/verify_admin_login')) {
+        const e = String(body.p_email || '').trim().toLowerCase();
+        const p = String(body.p_password || '').trim();
+        return jsonRes(e === 'admin@pykachu.go' && p === 'ADMINPASS');
+      }
+
+      if (url.endsWith('/rest/v1/rpc/create_admin_session')) {
+        const e = String(body.p_email || '').trim().toLowerCase();
+        const p = String(body.p_password || '').trim();
+        if (e !== 'admin@pykachu.go' || p !== 'ADMINPASS') return jsonRes({ ok: false });
+        const tok = `adm_${crypto.randomBytes(24).toString('hex')}`;
+        dbAdminTokens.set(tok, e);
+        return jsonRes({ ok: true, token: tok });
+      }
+
+      if (url.endsWith('/rest/v1/rpc/revoke_admin_session')) {
+        const tok = String(body.p_token || '').trim();
+        return jsonRes(dbAdminTokens.delete(tok));
+      }
+
+      if (url.endsWith('/rest/v1/rpc/admin_list_device_locks')) {
+        assertAdminRpc(String(body.p_email || ''), String(body.p_password || ''));
+        return jsonRes([
+          {
+            tid: dbTeam.tid,
+            team: dbTeam.team,
+            email: dbTeam.email,
+            emails: dbTeam.emails,
+            isBlocked: dbTeam.isBlocked,
+            deviceLocked: Boolean(dbTeam.lockedDeviceId),
+            lockedDeviceTag: dbTeam.lockedDeviceId ? dbTeam.lockedDeviceId.slice(-6).toUpperCase() : '',
+            deviceLockedAt: dbTeam.deviceLockedAt,
+            multiDeviceAttempts: dbTeam.multiDeviceAttempts,
+            lastMultiDeviceAt: dbTeam.lastMultiDeviceAt,
+          },
+        ]);
+      }
+
+      if (url.endsWith('/rest/v1/rpc/admin_clear_team_device_lock')) {
+        assertAdminRpc(String(body.p_email || ''), String(body.p_password || ''));
+        const targetTid = String(body.p_tid || '').trim().toUpperCase();
+        if (targetTid !== dbTeam.tid) throw new Error(`Team ${targetTid} not found.`);
+        dbTeam.lockedDeviceId = '';
+        dbTeam.lockedSessionId = '';
+        dbTeam.deviceLockedAt = null;
+        dbTeam.multiDeviceAttempts = 0;
+        dbTeam.lastMultiDeviceAt = null;
+        dbTeamSessions.delete(targetTid);
+        return jsonRes({ ok: true, tid: dbTeam.tid, team: dbTeam.team });
+      }
+
+      throw new Error(`Unexpected RPC call in TC-AUDIT-03: ${url}`);
+    }) as typeof fetch;
+
+    try {
+      clearActiveTeamSession('T001', { scrubPersistentAuth: false });
+      clearActiveAdminSession(false);
+
+      // 1. Device 1 logs in successfully and binds the single-device lock
+      const dev1Login = await authenticateTeamCredentials(
+        'kanto@pykachu.go',
+        'KEY999',
+        'sid_dev1_initial',
+        'dev_device_one_aaaaaa'
+      );
+      assert.equal(dev1Login.ok, true);
+      assert.equal(dev1Login.team?.tid, 'T001');
+      assert.equal(dbTeam.lockedDeviceId, 'dev_device_one_aaaaaa');
+
+      // 2. Device 2 tries to log in with the same team -> strictly blocked & attempt recorded
+      const dev2Blocked = await authenticateTeamCredentials(
+        'kanto@pykachu.go',
+        'KEY999',
+        'sid_dev2_attempt1',
+        'dev_device_two_bbbbbb'
+      );
+      assert.equal(dev2Blocked.ok, false);
+      assert.equal(dev2Blocked.reason, 'MULTI_DEVICE_BLOCKED');
+      assert.equal(dbTeam.multiDeviceAttempts, 1);
+      assert.equal(dbTeam.lockedDeviceId, 'dev_device_one_aaaaaa');
+
+      // 3. Device 1 active session stays valid and same-device re-login is allowed
+      const dev1StatusBeforeClear = await fetchTeamBlockStatus('T001', 'sid_dev1_initial');
+      assert.equal(dev1StatusBeforeClear.fromServer, true);
+      assert.equal(dev1StatusBeforeClear.sessionRevoked, false);
+
+      const dev1ReLogin = await authenticateTeamCredentials(
+        'kanto@pykachu.go',
+        'KEY999',
+        'sid_dev1_renewed',
+        'dev_device_one_aaaaaa'
+      );
+      assert.equal(dev1ReLogin.ok, true);
+      assert.equal(dbTeam.lockedSessionId, 'sid_dev1_renewed');
+
+      // 4. Admin inspects device locks, sees Device 1 + 1 blocked attempt, and clears Device 1's lock
+      const adminOk = await verifyAdminCredentials('admin@pykachu.go', 'ADMINPASS');
+      assert.equal(adminOk, true);
+      const locksBefore = await adminListDeviceLocks();
+      assert.equal(locksBefore.length, 1);
+      assert.equal(locksBefore[0].deviceLocked, true);
+      assert.equal(locksBefore[0].lockedDeviceTag, 'AAAAAA');
+      assert.equal(locksBefore[0].multiDeviceAttempts, 1);
+
+      await adminClearTeamDeviceLock('T001');
+      const locksAfter = await adminListDeviceLocks();
+      assert.equal(locksAfter[0].deviceLocked, false);
+      assert.equal(locksAfter[0].multiDeviceAttempts, 0);
+
+      // 5. Device 1 sees sessionRevoked: true and its stale sign-out handles alreadyCleared cleanly
+      const dev1StatusAfterClear = await fetchTeamBlockStatus('T001', 'sid_dev1_renewed');
+      assert.equal(dev1StatusAfterClear.fromServer, true);
+      assert.equal(dev1StatusAfterClear.sessionRevoked, true);
+
+      const staleSignOutRes = await clearTeamDeviceLock('kanto@pykachu.go', 'KEY999', {
+        tid: 'T001',
+        sessionId: 'sid_dev1_renewed',
+      });
+      assert.equal(staleSignOutRes.ok, false);
+      assert.equal(staleSignOutRes.alreadyCleared, true);
+
+      // 6. Device 2 retries login -> succeeds and takes exclusive single-device lock; Device 1 is now blocked
+      const dev2Allowed = await authenticateTeamCredentials(
+        'kanto@pykachu.go',
+        'KEY999',
+        'sid_dev2_granted',
+        'dev_device_two_bbbbbb'
+      );
+      assert.equal(dev2Allowed.ok, true);
+      assert.equal(dbTeam.lockedDeviceId, 'dev_device_two_bbbbbb');
+
+      const locksFinal = await adminListDeviceLocks();
+      assert.equal(locksFinal[0].deviceLocked, true);
+      assert.equal(locksFinal[0].lockedDeviceTag, 'BBBBBB');
+
+      const dev1NowBlocked = await authenticateTeamCredentials(
+        'kanto@pykachu.go',
+        'KEY999',
+        'sid_dev1_blocked',
+        'dev_device_one_aaaaaa'
+      );
+      assert.equal(dev1NowBlocked.ok, false);
+      assert.equal(dev1NowBlocked.reason, 'MULTI_DEVICE_BLOCKED');
+    } finally {
+      clearActiveTeamSession('T001', { scrubPersistentAuth: false });
+      clearActiveAdminSession(true);
+      globalThis.fetch = prevFetch;
+    }
+  },
+
+  'TC-AUDIT-04': async () => {
+    // 1. AdminDashboard C++ language normalization & synthetic tab-switch deduplication
+    const adminSrc = readRepoFile('src/components/admin/AdminDashboard.tsx');
+    assert.ok(adminSrc.includes("replace(/\\+\\+/g, 'PP')"));
+    assert.equal(adminSrc.includes(".replace(/\\+/g, '') === languageFilter"), false);
+    assert.ok(adminSrc.includes('isSynthetic: true'));
+    assert.ok(adminSrc.includes('authoritativeTabSwitches'));
+
+    // 2. Step2Scanner declarative video autoplay attributes
+    const scannerSrc = readRepoFile('src/components/steps/Step2Scanner.tsx');
+    assert.match(scannerSrc, /<video[^>]*id="qrVideo"[^>]*playsInline[^>]*muted[^>]*autoPlay/);
+
+    // 3. App.tsx loginSessionId fallback on post-auth block check & session resolution
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.ok(appSrc.includes("String(auth.team.sessionId || '').trim() || loginSessionId"));
+    assert.equal(appSrc.includes("String(auth.team.sessionId || '').trim() || sessionId"), false);
+
+    // 4. retrieveAndCacheStarterPackOnLogin rejects stale edge cache when newer catalogVersion is requested
+    await wipeAllLocalGameStorage();
+    await storeStarterCatalogIdb({
+      epoch: 1,
+      catalogVersion: 1,
+      puzzles: [makeSamplePuzzle({ id: 1, linkid: 'OLD_1', requiresStartCode: true, points: 10 })],
+      memes: [],
+      teamTid: 'T001',
+      isPartialCatalog: true,
+    });
+
+    const requestedUrls: string[] = [];
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      requestedUrls.push(url);
+      if (url.includes('/api/starter-pack')) {
+        return new Response(
+          JSON.stringify({
+            epoch: 1,
+            catalogVersion: 1,
+            starterOnly: true,
+            puzzles: [
+              {
+                id: 1,
+                linkid: 'STALE_V1',
+                level: 1,
+                questionPython: 'print(1)',
+                questionCpp: 'cout<<1;',
+                points: 10,
+                isStart: true,
+                nextPuzzleId: [2],
+                pokemonId: 25,
+              },
+            ],
+            memes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/rest/v1/rpc/get_starter_puzzle_pack')) {
+        return new Response(
+          JSON.stringify({
+            epoch: 1,
+            catalogVersion: 2,
+            starterOnly: true,
+            puzzles: [
+              {
+                id: 1,
+                linkid: 'FRESH_V2',
+                level: 1,
+                questionPython: 'print(2)',
+                questionCpp: 'cout<<2;',
+                points: 15,
+                isStart: true,
+                nextPuzzleId: [2],
+                pokemonId: 25,
+                revealMode: 'normal',
+              },
+            ],
+            memes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const refreshed = await retrieveAndCacheStarterPackOnLogin({
+        tid: 'T001',
+        sessionId: 'sid_refresh_v2',
+        epoch: 1,
+        catalogVersion: 2,
+        forceRefresh: true,
+      });
+      assert.equal(refreshed.catalogVersion, 2);
+      assert.equal(refreshed.source, 'supabase');
+      assert.equal(refreshed.summaries[0]?.points, 15);
+      assert.ok(requestedUrls.some((u) => u.includes('/api/starter-pack?epoch=1&v=2')));
+      assert.ok(requestedUrls.some((u) => u.endsWith('/rest/v1/rpc/get_starter_puzzle_pack')));
+
+      // 5. /api/puzzle-pool safely rejects null, array, and oversized bodies with HTTP 400
+      const nullBodyRes = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=1&epoch=1&v=1', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: 'null',
+        })
+      );
+      assert.equal(nullBodyRes.status, 400);
+
+      const arrayBodyRes = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=1&epoch=1&v=1', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '[]',
+        })
+      );
+      assert.equal(arrayBodyRes.status, 400);
+
+      const hugeBodyRes = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=1&epoch=1&v=1', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ startCode: 'A'.repeat(3000) }),
+        })
+      );
+      assert.equal(hugeBodyRes.status, 400);
+    } finally {
+      globalThis.fetch = prevFetch;
+      await wipeAllLocalGameStorage();
+    }
   },
 };
 

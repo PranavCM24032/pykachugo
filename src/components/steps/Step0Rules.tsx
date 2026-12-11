@@ -191,14 +191,14 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({
               : { x: 0 }
           }
           transition={{ duration: 0.32 }}
-          className={`oak-ready-bar w-full max-w-[390px] rounded-[10px] bg-gradient-to-br from-[#3b82f6] to-[#2563eb] border-b-[4px] border-[#1d4ed8] shadow-[0_6px_16px_rgba(37,99,235,0.35),inset_0_1px_0_rgba(255,255,255,0.22)] flex items-stretch overflow-hidden shrink-0 ${
-            blockedAttempt && !consentGiven ? 'ring-2 ring-red-400' : ''
-          }`}
+          className="player-cta-width shrink-0"
         >
           <button
             type="button"
             onClick={handleReadyClick}
-            className="flex-1 min-w-0 min-h-[48px] px-2.5 sm:px-4 py-2.5 bg-transparent hover:bg-white/10 active:bg-black/10 text-white font-pixel text-[8px] min-[360px]:text-[9px] sm:text-[10.5px] tracking-normal flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-white"
+            className={`btn-pokedex w-full ${
+              blockedAttempt && !consentGiven ? 'ring-2 ring-red-400' : ''
+            }`}
           >
             <AppIcon name="check_circle" className="text-base sm:text-lg text-white shrink-0" />
             <span className="truncate">I&apos;M READY, PROFESSOR!</span>
@@ -212,7 +212,7 @@ export const Step0Rules: React.FC<Step0RulesProps> = ({
               initial={{ opacity: 0, y: -4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -4 }}
-              className="w-full max-w-[390px] flex items-center justify-center gap-1.5 rounded-lg bg-red-950/75 border border-red-500/65 px-3 py-2 text-[11px] sm:text-xs text-red-200 leading-snug"
+              className="player-cta-width flex items-center justify-center gap-1.5 rounded-lg bg-red-950/75 border border-red-500/65 px-3 py-2 text-[11px] sm:text-xs text-red-200 leading-snug"
             >
               <AppIcon name="warning" className="text-red-400 text-sm shrink-0" />
               <span>Not working — tick the checkbox above first!</span>

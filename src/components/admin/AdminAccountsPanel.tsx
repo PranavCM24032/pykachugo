@@ -21,7 +21,7 @@ import {
 interface AdminAccountsPanelProps {
   adminEmail: string;
   adminKey: string;
-  onSelfPasswordChanged: (newPassword: string) => void;
+  onSelfPasswordChanged: (newPassword: string) => Promise<void> | void;
 }
 
 export const AdminAccountsPanel: React.FC<AdminAccountsPanelProps> = ({
@@ -91,7 +91,7 @@ export const AdminAccountsPanel: React.FC<AdminAccountsPanelProps> = ({
     try {
       const res = await adminUpsertAdmin(email, pass, adminKey);
       if (res.updatedSelf) {
-        onSelfPasswordChanged(pass);
+        await onSelfPasswordChanged(pass);
       }
       setNewAdminEmail('');
       setNewAdminPassword('');
@@ -126,7 +126,7 @@ export const AdminAccountsPanel: React.FC<AdminAccountsPanelProps> = ({
     try {
       const res = await adminUpsertAdmin(resetAdminEmail, pass, adminKey);
       if (res.updatedSelf) {
-        onSelfPasswordChanged(pass);
+        await onSelfPasswordChanged(pass);
       }
       setResetAdminEmail(null);
       setResetAdminPassword('');

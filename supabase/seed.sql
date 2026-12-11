@@ -329,7 +329,7 @@ ON CONFLICT (id) DO UPDATE SET
 UPDATE public.teams
 SET
   security_key = '[HASHED]',
-  security_key_hash = crypt(UPPER('pika!user'), gen_salt('bf', 10)),
+  security_key_hash = crypt(UPPER('pika!user'), gen_salt('bf', 8)),
   updated_at = NOW()
 WHERE tid IN ('T001','T002','T003','T004','T005','T006');
 

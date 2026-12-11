@@ -70,7 +70,7 @@ import {
   parseTeamsSpreadsheet,
   type ParsedSpreadsheetResult,
 } from '../../utils/excelCatalog';
-import { ATTACK_OPTION_LIST, getAttackMetaById } from '../../utils/elementResolver';
+import { ATTACK_OPTION_LIST, MAX_ATTACK_ID, getAttackMetaById } from '../../utils/elementResolver';
 import {
   MAX_POKEMON_ID,
   MAX_PUZZLE_ID,
@@ -406,7 +406,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
     setPuzzleHintPenalty(String(p.hintPenalty ?? 60));
     setPuzzleTabSwitchPenalty(String(p.tabSwitchPenaltySeconds ?? 15));
     setPuzzleAttackId(
-      p.attackId && p.attackId >= 1 && p.attackId <= 32 ? String(p.attackId) : ''
+      p.attackId && p.attackId >= 1 && p.attackId <= MAX_ATTACK_ID ? String(p.attackId) : ''
     );
     setPuzzleNextIds((p.nextPuzzleId || []).join(', '));
     setPuzzlePython(p.questionPython || '');
@@ -619,7 +619,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
 
     const hintTrim = puzzleHint.trim();
     const parsedAttackId = Math.floor(Number(puzzleAttackId || 0));
-    const attackId = parsedAttackId >= 1 && parsedAttackId <= 32 ? parsedAttackId : undefined;
+    const attackId = parsedAttackId >= 1 && parsedAttackId <= MAX_ATTACK_ID ? parsedAttackId : undefined;
     const isStartMode = puzzleRevealMode === 'start';
     const isMiniMode = puzzleRevealMode === 'mini_celebration';
     const isTerminalMode = isMiniMode || puzzleRevealMode === 'end_celebration';
@@ -1576,7 +1576,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
                     htmlFor="puzzleAttackIdSelect"
                     className="block text-xs font-medium text-slate-300 mb-1.5"
                   >
-                    Attack FX ID (01–32)
+                    Attack FX ID (01–{String(MAX_ATTACK_ID).padStart(2, '0')})
                   </label>
                   <select
                     id="puzzleAttackIdSelect"
@@ -2671,247 +2671,135 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
               </tbody>
             </table>
           ) : (
-            <>
-              {/* Mobile Card View (< md) */}
-              <div className="md:hidden divide-y divide-slate-800/70">
+            <table className="w-full text-left border-collapse min-w-[940px]">
+              <thead>
+                <tr className="border-b border-slate-800/80 bg-slate-900/40 text-xs font-medium text-slate-400">
+                  <th className="py-2.5 px-4 min-w-[88px]">ID</th>
+                  <th className="py-2.5 px-4 w-24">Link ID</th>
+                  <th className="py-2.5 px-4 w-16">Level</th>
+                  <th className="py-2.5 px-4">Location Clue</th>
+                  <th className="py-2.5 px-4 min-w-[112px]">Next Links</th>
+                  <th className="py-2.5 px-4 min-w-[150px]">Pokémon</th>
+                  <th className="py-2.5 px-4 w-32">Attack FX</th>
+                  <th className="py-2.5 px-4 w-28">Reveal</th>
+                  <th className="py-2.5 px-4 text-right w-20">Points</th>
+                  <th className="py-2.5 px-4 w-24">Answer</th>
+                  <th className="py-2.5 px-4 text-right w-48">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60 text-xs">
                 {pagedPuzzles.map((p) => {
                   const atkMeta = getAttackMetaById(p.attackId);
                   const revMeta = getRevealModeMeta(resolveEffectiveRevealMode(p));
                   return (
-                    <div key={`m-${p.id}`} className="p-3.5 space-y-2.5 text-xs">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <AdminPokemonPreview
-                            pokemonId={p.pokemonId}
-                            pokemonName={p.pokemonName}
-                            size="sm"
-                            showEmpty
-                          />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-mono font-semibold text-white">P{p.id}</span>
-                              <span className="font-mono text-cyan-300 font-medium">{p.linkid}</span>
-                              <span className="font-mono text-slate-400">L{p.level}</span>
-                              <span className={`inline-flex items-center px-1.5 py-0.5 rounded border font-mono text-[10px] ${revMeta.badgeClass}`}>
-                                {revMeta.shortLabel}
-                              </span>
-                            </div>
-                            <div className="text-[11px] text-slate-400 truncate">
-                              {p.pokemonId ? `#${p.pokemonId} ${p.pokemonName}` : p.pokemonName || '—'}
-                            </div>
+                  <tr key={p.id} className="hover:bg-slate-800/30 transition-colors">
+                    <td className="py-3 px-4 font-mono tabular-nums text-white font-medium whitespace-nowrap">
+                      P{p.id}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-cyan-300 font-medium whitespace-nowrap">{p.linkid}</td>
+                    <td className="py-3 px-4 font-mono tabular-nums text-slate-400">L{p.level}</td>
+                    <td className="py-3 px-4 text-slate-200 max-w-[200px] truncate">
+                      {p.locationClue}
+                    </td>
+                    <td className="py-3 px-4 font-mono tabular-nums text-slate-300 max-w-[180px] truncate" title={(p.nextPuzzleId || []).length > 0 ? p.nextPuzzleId.map((n) => `P${n}`).join(', ') : 'End'}>
+                      {(p.nextPuzzleId || []).length > 0
+                        ? `→ ${p.nextPuzzleId.map((n) => `P${n}`).join(', ')}`
+                        : 'End'}
+                    </td>
+                    <td className="py-3 px-4 text-slate-300">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AdminPokemonPreview
+                          pokemonId={p.pokemonId}
+                          pokemonName={p.pokemonName}
+                          size="sm"
+                          showEmpty
+                        />
+                        <div className="min-w-0 leading-tight">
+                          <div className="font-mono text-[11px] text-slate-300 truncate">
+                            {p.pokemonId ? `#${p.pokemonId}` : '—'}
+                          </div>
+                          <div className="text-[11px] text-slate-400 truncate max-w-[115px]">
+                            {p.pokemonName}
                           </div>
                         </div>
-                        <div className="text-right shrink-0">
-                          <div className="font-mono tabular-nums text-slate-200 font-semibold">{p.points} pts</div>
-                          <div className="font-mono text-emerald-400 text-[11px]">{p.answer}</div>
-                        </div>
                       </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
-                        <span className="truncate max-w-full">{p.locationClue || '—'}</span>
-                        <span className="font-mono text-slate-400">
-                          {(p.nextPuzzleId || []).length > 0
-                            ? `→ ${p.nextPuzzleId.map((n) => `P${n}`).join(', ')}`
-                            : 'End'}
+                    </td>
+                    <td className="py-3 px-4">
+                      {atkMeta ? (
+                        <span
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/35 text-indigo-200 font-mono text-[11px] max-w-[140px] truncate"
+                          title={`#${atkMeta.code} ${atkMeta.typeName} — ${atkMeta.moveName}`}
+                        >
+                          #{atkMeta.code} {atkMeta.moveName}
                         </span>
+                      ) : (
+                        <span className="font-mono text-[11px] text-slate-500">Auto</span>
+                      )}
+                    </td>
+                    <td className="py-3 px-4">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded border font-mono text-[10px] whitespace-nowrap ${revMeta.badgeClass}`}
+                        title={revMeta.label}
+                      >
+                        {revMeta.shortLabel}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 font-mono tabular-nums text-right text-slate-300">
+                      {p.points}
+                    </td>
+                    <td className="py-3 px-4 font-mono text-emerald-400">{p.answer}</td>
+                    <td className="py-3 px-4 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQrModalItem({
+                              kind: 'PUZZLE',
+                              code: p.linkid,
+                              title: `P${p.id} · ${p.linkid}`,
+                              idLabel: `P${p.id}`,
+                              subtitle: p.locationClue || 'Campus Signal Node',
+                              badgeText: `Level ${p.level} · ${p.points} pts`,
+                              pokemonId: p.pokemonId ?? 25,
+                            })
+                          }
+                          className="px-2.5 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-cyan-300 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <QrCode className="w-3 h-3" />
+                          <span>QR</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openPuzzleEditor(p)}
+                          className="px-2.5 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void handleDeleteCloudItem(`P${p.id}`, () =>
+                              adminDeletePuzzleCatalog(p.id, adminKey)
+                            )
+                          }
+                          className={`px-2.5 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
+                            confirmDeleteKey === `P${p.id}`
+                              ? 'bg-rose-600 text-white'
+                              : 'text-rose-400 hover:bg-rose-500/10'
+                          }`}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>{confirmDeleteKey === `P${p.id}` ? 'Confirm?' : 'Delete'}</span>
+                        </button>
                       </div>
-
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <div className="min-w-0">
-                          {atkMeta ? (
-                            <span className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/35 text-indigo-200 font-mono text-[10px] truncate max-w-[180px]">
-                              #{atkMeta.code} {atkMeta.moveName}
-                            </span>
-                          ) : (
-                            <span className="font-mono text-[11px] text-slate-500">Auto FX</span>
-                          )}
-                        </div>
-                        <div className="inline-flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setQrModalItem({
-                                kind: 'PUZZLE',
-                                code: p.linkid,
-                                title: `P${p.id} · ${p.linkid}`,
-                                idLabel: `P${p.id}`,
-                                subtitle: p.locationClue || 'Campus Signal Node',
-                                badgeText: `Level ${p.level} · ${p.points} pts`,
-                                pokemonId: p.pokemonId ?? 25,
-                              })
-                            }
-                            className="px-2.5 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-cyan-300 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <QrCode className="w-3 h-3" />
-                            <span>QR</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openPuzzleEditor(p)}
-                            className="px-2.5 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <Pencil className="w-3 h-3" />
-                            <span>Edit</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void handleDeleteCloudItem(`P${p.id}`, () =>
-                                adminDeletePuzzleCatalog(p.id, adminKey)
-                              )
-                            }
-                            className={`px-2 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
-                              confirmDeleteKey === `P${p.id}`
-                                ? 'bg-rose-600 text-white'
-                                : 'text-rose-400 hover:bg-rose-500/10'
-                            }`}
-                            aria-label="Delete puzzle"
-                            title="Delete"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            {confirmDeleteKey === `P${p.id}` && <span>Confirm?</span>}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
+                    </td>
+                  </tr>
                   );
                 })}
-              </div>
-
-              {/* Desktop / Tablet Table View (md+) */}
-              <table className="hidden md:table w-full text-left border-collapse min-w-[880px]">
-                <thead>
-                  <tr className="border-b border-slate-800/80 bg-slate-900/40 text-xs font-medium text-slate-400">
-                    <th className="py-2.5 px-2.5 xl:px-3.5">ID</th>
-                    <th className="py-2.5 px-2.5 xl:px-3.5">Link ID</th>
-                    <th className="py-2.5 px-2.5 xl:px-3">Level</th>
-                    <th className="py-2.5 px-2.5 xl:px-3.5">Location Clue</th>
-                    <th className="py-2.5 px-2.5 xl:px-3.5">Next Links</th>
-                    <th className="py-2.5 px-2.5 xl:px-3.5">Pokémon</th>
-                    <th className="py-2.5 px-2.5 xl:px-3.5">Attack FX</th>
-                    <th className="py-2.5 px-2.5 xl:px-3.5">Reveal</th>
-                    <th className="py-2.5 px-2.5 xl:px-3 text-right">Points</th>
-                    <th className="py-2.5 px-2.5 xl:px-3.5">Answer</th>
-                    <th className="py-2.5 px-2.5 xl:px-3.5 text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60 text-xs">
-                  {pagedPuzzles.map((p) => {
-                    const atkMeta = getAttackMetaById(p.attackId);
-                    const revMeta = getRevealModeMeta(resolveEffectiveRevealMode(p));
-                    return (
-                    <tr key={p.id} className="hover:bg-slate-800/30 transition-colors">
-                      <td className="py-2.5 px-2.5 xl:px-3.5 font-mono tabular-nums text-white font-medium whitespace-nowrap">
-                        P{p.id}
-                      </td>
-                      <td className="py-2.5 px-2.5 xl:px-3.5 font-mono text-cyan-300 font-medium whitespace-nowrap">{p.linkid}</td>
-                      <td className="py-2.5 px-2.5 xl:px-3 font-mono tabular-nums text-slate-400 whitespace-nowrap">L{p.level}</td>
-                      <td className="py-2.5 px-2.5 xl:px-3.5 text-slate-200 max-w-[160px] xl:max-w-[200px] truncate" title={p.locationClue}>
-                        {p.locationClue}
-                      </td>
-                      <td className="py-2.5 px-2.5 xl:px-3.5 font-mono tabular-nums text-slate-300 max-w-[130px] xl:max-w-[160px] truncate" title={(p.nextPuzzleId || []).length > 0 ? p.nextPuzzleId.map((n) => `P${n}`).join(', ') : 'End'}>
-                        {(p.nextPuzzleId || []).length > 0
-                          ? `→ ${p.nextPuzzleId.map((n) => `P${n}`).join(', ')}`
-                          : 'End'}
-                      </td>
-                      <td className="py-2.5 px-2.5 xl:px-3.5 text-slate-300">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <AdminPokemonPreview
-                            pokemonId={p.pokemonId}
-                            pokemonName={p.pokemonName}
-                            size="sm"
-                            showEmpty
-                          />
-                          <div className="min-w-0 leading-tight">
-                            <div className="font-mono text-[11px] text-slate-300 truncate">
-                              {p.pokemonId ? `#${p.pokemonId}` : '—'}
-                            </div>
-                            <div className="text-[11px] text-slate-400 truncate max-w-[95px] xl:max-w-[115px]">
-                              {p.pokemonName}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-2.5 xl:px-3.5">
-                        {atkMeta ? (
-                          <span
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/35 text-indigo-200 font-mono text-[11px] max-w-[165px] truncate"
-                            title={`#${atkMeta.code} ${atkMeta.typeName} — ${atkMeta.moveName}`}
-                          >
-                            #{atkMeta.code} {atkMeta.moveName}
-                          </span>
-                        ) : (
-                          <span className="font-mono text-[11px] text-slate-500">Auto</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2.5 xl:px-3.5">
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded border font-mono text-[10px] whitespace-nowrap ${revMeta.badgeClass}`}
-                          title={revMeta.label}
-                        >
-                          {revMeta.shortLabel}
-                        </span>
-                      </td>
-                      <td className="py-2.5 px-2.5 xl:px-3 font-mono tabular-nums text-right text-slate-300 whitespace-nowrap">
-                        {p.points}
-                      </td>
-                      <td className="py-2.5 px-2.5 xl:px-3.5 font-mono text-emerald-400 whitespace-nowrap">{p.answer}</td>
-                      <td className="py-2.5 px-2.5 xl:px-3.5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setQrModalItem({
-                                kind: 'PUZZLE',
-                                code: p.linkid,
-                                title: `P${p.id} · ${p.linkid}`,
-                                idLabel: `P${p.id}`,
-                                subtitle: p.locationClue || 'Campus Signal Node',
-                                badgeText: `Level ${p.level} · ${p.points} pts`,
-                                pokemonId: p.pokemonId ?? 25,
-                              })
-                            }
-                            className="px-2 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-cyan-300 text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <QrCode className="w-3 h-3" />
-                            <span>QR</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openPuzzleEditor(p)}
-                            className="px-2 py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
-                          >
-                            <Pencil className="w-3 h-3" />
-                            <span>Edit</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void handleDeleteCloudItem(`P${p.id}`, () =>
-                                adminDeletePuzzleCatalog(p.id, adminKey)
-                              )
-                            }
-                            className={`px-2 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1 cursor-pointer ${
-                              confirmDeleteKey === `P${p.id}`
-                                ? 'bg-rose-600 text-white'
-                                : 'text-rose-400 hover:bg-rose-500/10'
-                            }`}
-                            aria-label="Delete puzzle"
-                            title="Delete"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            {confirmDeleteKey === `P${p.id}` && <span>Confirm?</span>}
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </>
+              </tbody>
+            </table>
           )}
         </div>
 

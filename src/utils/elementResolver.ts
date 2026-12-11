@@ -30,7 +30,11 @@ export type ElementalAttackKind =
   | 'FIRE_STORM'
   | 'ICE_STORM'
   | 'LEAF_STORM'
-  | 'WATER_STORM';
+  | 'WATER_STORM'
+  | 'SAND_ATTACK'
+  | 'SAND_STORM'
+  | 'SCORCHING_SANDS'
+  | 'POISON_JAB';
 
 export interface AttackOptionMeta {
   id: number;
@@ -73,6 +77,10 @@ export const ATTACK_OPTION_LIST: AttackOptionMeta[] = [
   { id: 30, code: '30', element: 'ICE_STORM', typeName: 'Ice', moveName: 'Blizzard Vortex' },
   { id: 31, code: '31', element: 'LEAF_STORM', typeName: 'Grass', moveName: 'Leaf Storm' },
   { id: 32, code: '32', element: 'WATER_STORM', typeName: 'Water', moveName: 'Whirlpool Vortex' },
+  { id: 33, code: '33', element: 'SAND_ATTACK', typeName: 'Ground', moveName: 'Sand Attack' },
+  { id: 34, code: '34', element: 'SAND_STORM', typeName: 'Ground / Rock', moveName: 'Sandstorm Vortex' },
+  { id: 35, code: '35', element: 'SCORCHING_SANDS', typeName: 'Ground / Fire', moveName: 'Scorching Sands' },
+  { id: 36, code: '36', element: 'POISON_JAB', typeName: 'Poison', moveName: 'Poison Jab' },
 ];
 
 export const ATTACK_ELEMENT_BY_ID: Record<number, ElementalAttackKind> = ATTACK_OPTION_LIST.reduce(
@@ -112,6 +120,35 @@ export function resolveMissionElement(
     m.includes('GYARADOS')
   ) {
     return 'WATER_STORM';
+  }
+  if (
+    m.includes('POISON_JAB') ||
+    m.includes('POISON JAB') ||
+    m.includes('POISONJAB') ||
+    m.includes('CROAGUNK') ||
+    m.includes('TOXICROAK') ||
+    m.includes('PRIMEAPE') ||
+    m.includes('POISON')
+  ) {
+    return 'POISON_JAB';
+  }
+  if (
+    m.includes('SCORCHING_SANDS') ||
+    m.includes('SCORCHING SANDS') ||
+    m.includes('SCORCHINGSANDS') ||
+    m.includes('SCORCHING') ||
+    m.includes('CINDERACE')
+  ) {
+    return 'SCORCHING_SANDS';
+  }
+  if (
+    m.includes('SAND_STORM') ||
+    m.includes('SAND STORM') ||
+    m.includes('SANDSTORM') ||
+    m.includes('TYRANITAR') ||
+    m.includes('HIPPOWDON')
+  ) {
+    return 'SAND_STORM';
   }
   if (
     m.includes('LEAF_STORM') ||
@@ -255,6 +292,17 @@ export function resolveMissionElement(
   if (m.includes('FIRE')) return 'FIRE';
   if (m.includes('WATER_BUBBLE') || m.includes('WATER BUBBLE') || m.includes('BUBBLE') || m.includes('WATER')) {
     return 'WATER';
+  }
+  if (
+    m.includes('SAND_ATTACK') ||
+    m.includes('SAND ATTACK') ||
+    m.includes('SANDATTACK') ||
+    m.includes('SANDSLASH') ||
+    m.includes('SANDSHREW') ||
+    m.includes('PIDGEOTTO') ||
+    m.includes('SAND')
+  ) {
+    return 'SAND_ATTACK';
   }
   if (m.includes('GROUND')) return 'GROUND';
   if (

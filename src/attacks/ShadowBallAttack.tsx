@@ -1079,8 +1079,8 @@ export const ShadowBallCanvasOverlay: React.FC<ShadowBallCanvasOverlayProps> = (
               mipmapBlur
               levels={4}
               intensity={0.58}
-              luminanceThreshold={0.44}
-              luminanceSmoothing={0.5}
+              luminanceThreshold={0.98}
+              luminanceSmoothing={0.25}
             />
           </EffectComposer>
         )}

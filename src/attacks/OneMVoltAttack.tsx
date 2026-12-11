@@ -1996,25 +1996,24 @@ const STARBURST_FRAG = /* glsl */ `
     jaggedRadius *= (0.42 + 0.58 * uExpansion);
 
     float spikeMask = 1.0 - smoothstep(jaggedRadius - 0.035, jaggedRadius + 0.02, r);
-    float softCorona = exp(-pow(r / (0.34 + 0.24 * uExpansion), 2.0));
 
     float rayBand = pow(max(0.0, cos(ang * 12.0 + sin(uTime * 11.0) * 0.4)), 14.0);
     float vertStreak = pow(max(0.0, abs(cos(ang - 1.5708))), 18.0);
     float streakEnergy = (rayBand * 0.45 + vertStreak * 0.85) * exp(-r * 2.3) * (0.3 + 0.7 * uPower);
 
-    float innerCore = exp(-pow(r / 0.24, 2.2));
+    float innerCore = exp(-pow(r / 0.20, 2.2));
     float flicker = 0.92 + 0.08 * sin(uTime * 42.0 + hash11(floor(uTime * 24.0)) * 6.28);
 
-    vec3 golden = vec3(1.55, 1.28, 0.22);
-    vec3 warmWhite = vec3(2.45, 2.38, 1.85);
-    vec3 pureWhite = vec3(3.1, 3.05, 2.75);
+    vec3 electricCyan = vec3(1.15, 1.85, 2.55);
+    vec3 warmWhite = vec3(2.45, 2.45, 2.25);
+    vec3 pureWhite = vec3(3.1, 3.08, 2.95);
 
-    vec3 col = mix(golden, warmWhite, clamp(innerCore * 1.15 + spikeMask * 0.25, 0.0, 1.0));
+    vec3 col = mix(electricCyan, warmWhite, clamp(innerCore * 1.15 + spikeMask * 0.35, 0.0, 1.0));
     col = mix(col, pureWhite, clamp(pow(innerCore, 1.5) * 0.9, 0.0, 1.0));
     col += warmWhite * streakEnergy * 1.1;
 
     float alpha = clamp(
-      (spikeMask * 0.92 + softCorona * 0.55 + streakEnergy * 0.75) *
+      (spikeMask * 0.90 + streakEnergy * 0.75) *
         (0.18 + uCharge * 0.85) *
         flicker,
       0.0,
@@ -2116,7 +2115,6 @@ export const EnergyCore: React.FC = () => {
   const { size } = useThree();
 
   const starburstMeshRef = useRef<THREE.Mesh>(null);
-  const haloMeshRef = useRef<THREE.Mesh>(null);
   const orbitalGroupRef = useRef<THREE.Group>(null);
   const coreLightRef = useRef<THREE.PointLight>(null);
 
@@ -2137,38 +2135,6 @@ export const EnergyCore: React.FC = () => {
       },
       vertexShader: STARBURST_VERT,
       fragmentShader: STARBURST_FRAG,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      toneMapped: false,
-    });
-
-    const outerHaloMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uTime: { value: 0 },
-        uCharge: { value: 0 },
-        uPower: { value: 0 },
-        uExpansion: { value: 0.35 },
-      },
-      vertexShader: STARBURST_VERT,
-      fragmentShader: /* glsl */ `
-        varying vec2 vUv;
-        uniform float uTime;
-        uniform float uCharge;
-        uniform float uPower;
-        uniform float uExpansion;
-
-        void main() {
-          vec2 p = (vUv - 0.5) * 2.0;
-          float r = length(p);
-          if (r > 1.0) discard;
-          float glow = exp(-pow(r / (0.28 + 0.24 * uExpansion), 2.0));
-          float pulse = 0.9 + 0.1 * sin(uTime * 28.0);
-          vec3 col = mix(vec3(1.25, 0.88, 0.12), vec3(2.2, 2.05, 1.35), exp(-r * 4.5));
-          float alpha = glow * (0.14 + uCharge * 0.42 + uPower * 0.28) * pulse;
-          gl_FragColor = vec4(col * alpha, alpha);
-        }
-      `,
       transparent: true,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
@@ -2234,7 +2200,6 @@ export const EnergyCore: React.FC = () => {
     return {
       quadGeo,
       starburstMat,
-      outerHaloMat,
       convBurstMat,
       shockMat1,
       shockMat2,
@@ -2247,7 +2212,6 @@ export const EnergyCore: React.FC = () => {
     return () => {
       resources.quadGeo.dispose();
       resources.starburstMat.dispose();
-      resources.outerHaloMat.dispose();
       resources.convBurstMat.dispose();
       resources.shockMat1.dispose();
       resources.shockMat2.dispose();
@@ -2283,23 +2247,11 @@ export const EnergyCore: React.FC = () => {
     resources.starburstMat.uniforms.uPower.value = s.boltPower;
     resources.starburstMat.uniforms.uExpansion.value = coreExpansion;
 
-    resources.outerHaloMat.uniforms.uTime.value = t;
-    resources.outerHaloMat.uniforms.uCharge.value = s.chargeIntensity;
-    resources.outerHaloMat.uniforms.uPower.value = s.boltPower;
-    resources.outerHaloMat.uniforms.uExpansion.value = coreExpansion;
-
     if (starburstMeshRef.current) {
       starburstMeshRef.current.position.set(_srcPos.x, _srcPos.y, _srcPos.z - 0.16);
       const burstScale = (1.6 + coreExpansion * 1.85) * scaleFactor;
       starburstMeshRef.current.scale.set(burstScale, burstScale, 1);
       starburstMeshRef.current.quaternion.copy(camera.quaternion);
-    }
-
-    if (haloMeshRef.current) {
-      haloMeshRef.current.position.set(_srcPos.x, _srcPos.y, _srcPos.z - 0.22);
-      const haloScale = (2.6 + coreExpansion * 2.5) * scaleFactor;
-      haloMeshRef.current.scale.set(haloScale, haloScale, 1);
-      haloMeshRef.current.quaternion.copy(camera.quaternion);
     }
 
     if (orbitalGroupRef.current) {
@@ -2365,13 +2317,6 @@ export const EnergyCore: React.FC = () => {
 
   return (
     <group name="EnergyCoreGroup">
-      <mesh
-        ref={haloMeshRef}
-        geometry={resources.quadGeo}
-        material={resources.outerHaloMat}
-        renderOrder={1}
-      />
-
       <mesh
         ref={starburstMeshRef}
         geometry={resources.quadGeo}
@@ -2439,17 +2384,8 @@ const SPRITE_FRAG = /* glsl */ `
     vec4 tex = texture2D(uMap, suv);
     if (tex.a < 0.06) discard;
 
-    float aUp = texture2D(uMap, clamp(suv + vec2(0.0, uTexel.y), 0.0, 1.0)).a;
-    float aDn = texture2D(uMap, clamp(suv - vec2(0.0, uTexel.y), 0.0, 1.0)).a;
-    float aLf = texture2D(uMap, clamp(suv - vec2(uTexel.x, 0.0), 0.0, 1.0)).a;
-    float aRt = texture2D(uMap, clamp(suv + vec2(uTexel.x, 0.0), 0.0, 1.0)).a;
-    float rim = clamp((1.0 - min(min(aUp, aDn), min(aLf, aRt))) * tex.a, 0.0, 1.0);
-
-    float pulse = 0.88 + 0.12 * sin(uTime * 34.0);
-    vec3 rimGlow = vec3(1.55, 1.25, 0.25) * rim * (0.25 + uCharge * 0.75 + uPower * 0.45) * pulse;
-    vec3 baseCol = tex.rgb * (1.0 + uCharge * 0.16);
-
-    gl_FragColor = vec4(baseCol + rimGlow, tex.a);
+    vec3 crisp = min(tex.rgb, vec3(0.95));
+    gl_FragColor = vec4(crisp, tex.a);
   }
 `;
 
@@ -2642,8 +2578,8 @@ export const PostProcessing: React.FC = () => {
       <Bloom
         ref={bloomRef}
         mipmapBlur
-        luminanceThreshold={0.55}
-        luminanceSmoothing={0.35}
+        luminanceThreshold={0.98}
+        luminanceSmoothing={0.25}
         intensity={0.72}
         radius={0.68}
       />

@@ -740,8 +740,8 @@ export const WaterBubbleCanvasOverlay: React.FC<WaterBubbleCanvasOverlayProps> =
               mipmapBlur
               levels={4}
               intensity={0.54}
-              luminanceThreshold={0.3}
-              luminanceSmoothing={0.55}
+              luminanceThreshold={0.98}
+              luminanceSmoothing={0.25}
             />
           </EffectComposer>
         )}

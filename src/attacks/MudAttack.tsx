@@ -125,7 +125,7 @@ function MudGlob({ spec, timeRef }: MudGlobProps) {
     const ease = Math.pow(f, 1.75);
     const x = THREE.MathUtils.lerp(spec.startX, spec.hitX, ease);
     const y = THREE.MathUtils.lerp(spec.startY, spec.hitY, ease);
-    const z = THREE.MathUtils.lerp(-3.8, 0.3, ease);
+    const z = THREE.MathUtils.lerp(-0.08, 0.3, ease);
     const sc = spec.size * THREE.MathUtils.lerp(0.18, 1.0, ease);
 
     meshRef.current.position.set(x, y, z);
@@ -669,18 +669,14 @@ export default function MudAttack({
     void trigger;
     const activeCount = 2 + Math.floor(Math.random() * 3);
     const castRight = Math.random() < 0.5;
-    const pocketNx = (castRight ? 1 : -1) * (0.06 + Math.random() * 0.22);
-    const pocketNy = (Math.random() - 0.5) * 0.24;
+    const pocketNx = (Math.random() - 0.5) * 0.18;
+    const pocketNy = (Math.random() - 0.5) * 0.16;
     const seeds = Array.from({ length: MAX_GLOBS }, (_, i) => ({
       active: i < activeCount,
-      hitNx: THREE.MathUtils.clamp(
-        pocketNx + (Math.random() - 0.5) * 0.38,
-        castRight ? -0.05 : -0.38,
-        castRight ? 0.38 : 0.05
-      ),
-      hitNy: THREE.MathUtils.clamp(pocketNy + (Math.random() - 0.5) * 0.42, -0.34, 0.34),
-      startJitterX: (Math.random() - 0.5) * 0.06,
-      startJitterY: (Math.random() - 0.5) * 0.06,
+      hitNx: THREE.MathUtils.clamp(pocketNx + (Math.random() - 0.5) * 0.44, -0.36, 0.36),
+      hitNy: THREE.MathUtils.clamp(pocketNy + (Math.random() - 0.5) * 0.42, -0.32, 0.32),
+      startJitterX: (Math.random() - 0.5) * 0.05,
+      startJitterY: (Math.random() - 0.5) * 0.05,
       delay: i * (0.035 + Math.random() * 0.03),
       sizeMul: 0.16 + Math.random() * 0.11,
       seed: Math.random() * 100,
@@ -695,20 +691,34 @@ export default function MudAttack({
     const spanX = Math.min(width, unit * 1.45);
     const spanY = Math.min(height, unit * 1.35);
     const safePokeX = Math.max(0.05, width * 0.5 - unit * 0.2);
-    const pokeX = THREE.MathUtils.clamp(
-      (globSetup.castRight ? -1 : 1) * Math.min(width * 0.2, unit * 0.26),
-      -safePokeX,
-      safePokeX
-    );
-    const pokeY = -height * 0.15;
-    const pocketX = THREE.MathUtils.clamp(globSetup.pocketNx * spanX, -width * 0.36, width * 0.36);
-    const pocketY = THREE.MathUtils.clamp(globSetup.pocketNy * spanY, -height * 0.34, height * 0.34);
-    const dx = pocketX - pokeX;
-    const dy = pocketY - pokeY;
-    const len = Math.hypot(dx, dy) || 1;
-    const dirX = dx / len;
-    const dirY = dy / len;
-    const facingRight = dx >= 0;
+    const safePokeY = Math.max(0.05, height * 0.5 - unit * 0.2);
+
+    let sumX = 0;
+    let sumY = 0;
+    let activeHits = 0;
+    for (const s of globSetup.seeds) {
+      if (!s.active) continue;
+      const sz = unit * s.sizeMul;
+      const maxHitX = Math.max(0.08, width * 0.48 - sz * 0.45);
+      const maxHitY = Math.max(0.08, height * 0.46 - sz * 0.45);
+      sumX += THREE.MathUtils.clamp(s.hitNx * spanX, -maxHitX, maxHitX);
+      sumY += THREE.MathUtils.clamp(s.hitNy * spanY, -maxHitY, maxHitY);
+      activeHits += 1;
+    }
+
+    const avgHitX = activeHits > 0 ? sumX / activeHits : THREE.MathUtils.clamp(globSetup.pocketNx * spanX, -safePokeX, safePokeX);
+    const avgHitY = activeHits > 0 ? sumY / activeHits : THREE.MathUtils.clamp(globSetup.pocketNy * spanY, -safePokeY, safePokeY);
+    // Perspective depth compensation: sprite sits at z=-0.18 behind splats at z=0.22 (camera z=5)
+    const depthComp = (5 - -0.18) / (5 - 0.22);
+    const pokeX = THREE.MathUtils.clamp(avgHitX * depthComp, -safePokeX, safePokeX);
+    const pokeY = THREE.MathUtils.clamp(avgHitY * depthComp, -safePokeY, safePokeY);
+
+    const facingRight = globSetup.castRight;
+    const rawDirX = facingRight ? 0.94 : -0.94;
+    const rawDirY = 0.34;
+    const len = Math.hypot(rawDirX, rawDirY) || 1;
+    const dirX = rawDirX / len;
+    const dirY = rawDirY / len;
     const mouth = computeThreeCastOrigin(
       pokeX,
       pokeY,

@@ -8,6 +8,7 @@ import {
 } from '../types/game';
 import { normalizeRevealMode } from './revealMode';
 import { getSiteUrl } from '../services/siteUrl';
+import { MAX_ATTACK_ID } from './elementResolver';
 
 export interface ParsedSpreadsheetResult<T> {
   valid: T[];
@@ -511,8 +512,8 @@ export async function parsePuzzlesSpreadsheet(
       const trimmedAttack = String(rawAttackVal).trim().toLowerCase();
       if (trimmedAttack !== 'auto' && trimmedAttack !== '0') {
         const parsedAttack = parseStrictInt(rawAttackVal);
-        if (parsedAttack === null || parsedAttack < 1 || parsedAttack > 32) {
-          rowIssues.push('Invalid attackId (must be 1–32, or 0/blank for Auto)');
+        if (parsedAttack === null || parsedAttack < 1 || parsedAttack > MAX_ATTACK_ID) {
+          rowIssues.push(`Invalid attackId (must be 1–${MAX_ATTACK_ID}, or 0/blank for Auto)`);
         } else {
           attackId = parsedAttack;
         }

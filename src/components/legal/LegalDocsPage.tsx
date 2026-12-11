@@ -49,7 +49,7 @@ const TERMS_SECTIONS = [
     id: 'scoring',
     title: '5. Scoring, Winner Announcement & College Docs',
     body: [
-      'All official team scores are calculated on the backend server. Hints apply processing delays/penalties, wrong answers apply a -5% penalty per wrong attempt, repeat solves incur repeat penalties, and exiting an active puzzle applies the exit penalty.',
+      'All official team scores are calculated on the backend server. Hints apply processing delays/penalties, wrong answers apply a -2% penalty per wrong attempt, repeat solves incur repeat penalties, and exiting an active puzzle applies the exit penalty.',
       'After the event concludes, final winners are announced on the basis of verified gameplay performance, completion, official scores, and rule compliance.',
       'Team registration details, participation logs, and final results are used to document the event for official college records, reports, certificates, and winner recognition.',
     ],

@@ -665,8 +665,8 @@ export const DazzlingGleamCanvasOverlay: React.FC<DazzlingGleamCanvasOverlayProp
               mipmapBlur
               levels={4}
               intensity={0.62}
-              luminanceThreshold={0.42}
-              luminanceSmoothing={0.5}
+              luminanceThreshold={0.98}
+              luminanceSmoothing={0.25}
             />
           </EffectComposer>
         )}

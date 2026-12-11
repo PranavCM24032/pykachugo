@@ -27,7 +27,8 @@ export type StormDebrisShape =
   | 'ember'
   | 'crystal'
   | 'dense_leaf'
-  | 'droplet';
+  | 'droplet'
+  | 'sand';
 
 export interface ConicalStormTheme {
   cacheKey: string;
@@ -47,6 +48,7 @@ export interface ConicalStormTheme {
   debrisCount: number;
   debrisColors: string[];
   spinBoost: number;
+  disableHalo?: boolean;
 }
 
 export interface StormOverlayProps {
@@ -456,6 +458,30 @@ function drawDebrisParticle(
     return;
   }
 
+  if (shape === 'sand') {
+    if (d.subKind === 0) {
+      const r = clamp(minDim * 0.011 * d.size, 3.0, 10);
+      ctx.beginPath();
+      ctx.moveTo(r, -r * 0.25);
+      ctx.lineTo(r * 0.2, r * 0.85);
+      ctx.lineTo(-r * 0.9, r * 0.3);
+      ctx.lineTo(-r * 0.35, -r * 0.78);
+      ctx.closePath();
+      ctx.fill();
+    } else if (d.subKind === 1) {
+      const len = clamp(minDim * 0.017 * d.size, 4.5, 14);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, len, len * 0.3, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      const r = clamp(minDim * 0.0052 * d.size, 1.6, 4.8);
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    return;
+  }
+
   if (d.subKind === 0) {
     const len = clamp(minDim * 0.014 * d.size, 4, 12);
     ctx.beginPath();
@@ -810,7 +836,7 @@ export const ConicalStormBase: React.FC<ConicalStormBaseProps> = ({
         const flipX = computePokemonFlipX(sweepDir > 0, sourceFacesRight);
 
         const haloR = targetVisSize * 0.74;
-        if (stormAssets?.haloSprite) {
+        if (!activeTheme.disableHalo && stormAssets?.haloSprite) {
           ctx.save();
           ctx.globalAlpha = 0.44 * spriteAlpha;
           ctx.drawImage(stormAssets.haloSprite, px - haloR, py - haloR, haloR * 2, haloR * 2);

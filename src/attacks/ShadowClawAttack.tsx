@@ -97,9 +97,9 @@ const clawFrag = /* glsl */ `
     vec3 hotWhitePink = vec3(1.45, 0.78, 1.55);
     vec3 pitchVoid = vec3(0.012, 0.002, 0.028);
 
-    vec3 glowCol = deepPurple * purpleStreak * 1.25
+    vec3 glowCol = (deepPurple * purpleStreak * 1.25
                  + vividMagenta * magentaRim * 1.65
-                 + hotWhitePink * hotPinkHighlight * 1.35;
+                 + hotWhitePink * hotPinkHighlight * 1.35) * 1.35;
 
     // Pitch-black shadow core punches crisply in front of the glowing purple/magenta streaks
     vec3 col = mix(glowCol, pitchVoid, clamp(blackMask * 0.98, 0.0, 0.98));
@@ -570,8 +570,8 @@ export const ShadowClawCanvasOverlay: React.FC<ShadowClawCanvasOverlayProps> = (
               mipmapBlur
               levels={4}
               intensity={0.58}
-              luminanceThreshold={0.44}
-              luminanceSmoothing={0.5}
+              luminanceThreshold={0.98}
+              luminanceSmoothing={0.25}
             />
           </EffectComposer>
         )}

@@ -447,7 +447,7 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
           </div>
         </motion.div>
 
-        <div className="player-scanner-actions w-full max-w-xs sm:max-w-sm space-y-2.5 shrink-0">
+        <div className="player-scanner-actions player-cta-width space-y-2.5 shrink-0">
           <motion.button
             type="button"
             whileHover={{ scale: 1.02, y: -1 }}
@@ -457,9 +457,9 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
               playSound('ok', 0.28);
               void startScanner();
             }}
-            className="btn-pokedex w-full flex items-center justify-center gap-2 py-3.5 text-xs sm:text-sm"
+            className="btn-pokedex w-full"
           >
-            <AppIcon name="radar" className="text-base sm:text-lg md:text-xl" />
+            <AppIcon name="radar" className="text-base sm:text-lg" />
             ACTIVATE SENSORS
           </motion.button>
           <motion.button
@@ -468,7 +468,7 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
             whileTap={{ scale: 0.97 }}
             transition={{ type: 'spring', stiffness: 450, damping: 24 }}
             onClick={handleOpenManual}
-            className="w-full min-h-[44px] flex items-center justify-center py-3 text-[10px] sm:text-xs text-slate-400 hover:text-slate-200 font-pixel bg-[#0c111b]/70 border border-slate-700/60 hover:border-slate-600 rounded-xl hover:bg-[#111827]/70 transition-colors uppercase tracking-tighter cursor-pointer"
+            className="w-full flex items-center justify-center px-3 text-[length:var(--player-btn-font-size)] text-slate-300 hover:text-white font-pixel bg-[#0c111b]/80 border border-slate-700/70 hover:border-slate-500 rounded-xl hover:bg-[#111827]/85 transition-colors uppercase tracking-normal cursor-pointer"
           >
             Manual Override
           </motion.button>
@@ -503,7 +503,7 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
         }}
       >
         <div className="relative h-full w-full overflow-hidden flex flex-col">
-          <video ref={videoRef} id="qrVideo" className="w-full h-full object-cover" />
+          <video ref={videoRef} id="qrVideo" playsInline muted autoPlay className="w-full h-full object-cover" />
           <canvas ref={canvasRef} id="qrCanvas" className="hidden" />
           <div className="absolute inset-0 flex flex-col">
             <div className="flex justify-between items-start p-3 sm:p-4">
@@ -627,7 +627,7 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
               <button
                 type="button"
                 onClick={handleSubmitManual}
-                className="btn-pokedex flex-1 py-3 rounded-lg text-xs sm:text-sm min-h-[46px] uppercase tracking-wider"
+                className="btn-pokedex flex-1 uppercase"
               >
                 DECODE
               </button>

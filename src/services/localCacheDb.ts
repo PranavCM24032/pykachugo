@@ -1,4 +1,5 @@
 import { getCacheConfig, getSyncConfig } from './configService';
+import { MAX_ATTACK_ID } from '../utils/elementResolver';
 import type {
   CachedRegistrationRecord,
   CachedSubmissionRecord,
@@ -287,7 +288,7 @@ function toPuzzleSummary(p: Puzzle): PuzzleSummary {
     pokemonId: p.pokemonId,
     pokemonName: p.pokemonName,
     attackId:
-      p.attackId && Number(p.attackId) >= 1 && Number(p.attackId) <= 32
+      p.attackId && Number(p.attackId) >= 1 && Number(p.attackId) <= MAX_ATTACK_ID
         ? Math.floor(Number(p.attackId))
         : undefined,
     revealMode: p.revealMode,

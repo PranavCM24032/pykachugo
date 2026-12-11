@@ -7,7 +7,7 @@
 
 ### TC-ADM-02: Teams, Memes & Puzzles CSV Import Validation
 - **Preconditions:** `parseTeamsSpreadsheet`, `parseMemesSpreadsheet`, and `parsePuzzlesSpreadsheet`.
-- **Steps:** Import valid + malformed rows (missing key/email, duplicate puzzle IDs/linkIds, invalid attack ID > 32, terminal reveal mode clearing `nextPuzzleId`).
+- **Steps:** Import valid + malformed rows (missing key/email, duplicate puzzle IDs/linkIds, invalid attack ID > 36, terminal reveal mode clearing `nextPuzzleId`).
 - **Expected:** Valid rows normalize TIDs, multi-emails, and types cleanly; invalid rows report exact row number & reason; terminal modes enforce `nextPuzzleId: []`.
 
 ### TC-ADM-03: Reveal Mode Normalization & Exit Eligibility
@@ -15,14 +15,14 @@
 - **Steps:** Test `normalizeRevealMode`, `resolveEffectiveRevealMode`, `isEndRevealPuzzle`, and `isExitAllowedForPuzzle` across explicit aliases (`isEndCelebration`, `anar`, `start selection`) and implicit fallbacks (`requiresStartCode`, empty `nextPuzzleId`).
 - **Expected:** Aliases normalize deterministically; terminal puzzles (`mini_celebration`, `end_celebration`, or empty `nextPuzzleId`) flag `isEndRevealPuzzle = true` and disallow `EXITT` bypass.
 
-### TC-ADM-04: Elemental Attack Registry (32 Unique Moves) & Mission Resolver
+### TC-ADM-04: Elemental Attack Registry (36 Unique Moves) & Mission Resolver
 - **Preconditions:** `src/utils/elementResolver.ts`.
-- **Steps:** Inspect `ATTACK_OPTION_LIST` (`1..32`), `ATTACK_ELEMENT_BY_ID`, `getAttackMetaById()`, and `resolveMissionElement()`.
-- **Expected:** Exactly 32 contiguous attack options (`id` 1..32) with unique elements; explicit `attackId` overrides mission text; Charizard/Mega X/G-Max Wildfire/Pikachu/Storm aliases resolve accurately.
+- **Steps:** Inspect `ATTACK_OPTION_LIST` (`1..36`), `ATTACK_ELEMENT_BY_ID`, `getAttackMetaById()`, and `resolveMissionElement()`.
+- **Expected:** Exactly 36 contiguous attack options (`id` 1..36) with unique elements; explicit `attackId` overrides mission text; Charizard/Mega X/G-Max Wildfire/Pikachu/Storm/Sand Attack/Sandstorm/Scorching Sands/Poison Jab aliases resolve accurately.
 
 ### TC-ADM-05: Attack Stage Artwork Facing & Component Integrity
-- **Preconditions:** `src/attacks/FlamethrowerAttack.tsx`, `GMaxWildfireAttack.tsx`, `OneMVoltAttack.tsx`, `SolarBeamAttack.tsx`, and `src/components/admin/AdminAttackLabPanel.tsx`.
-- **Steps:** Verify all 32 `ElementalAttackKind` files/variants resolve cleanly in codebase and check Charizard orientation fix in `FlamethrowerAttack.tsx` / `GMaxWildfireAttack.tsx`.
+- **Preconditions:** `src/attacks/FlamethrowerAttack.tsx`, `GMaxWildfireAttack.tsx`, `OneMVoltAttack.tsx`, `SolarBeamAttack.tsx`, `SandAttack.tsx`, `SandStormAttack.tsx`, `ScorchingSandsAttack.tsx`, `PoisonJabAttack.tsx`, and `src/components/admin/AdminAttackLabPanel.tsx`.
+- **Steps:** Verify all 36 `ElementalAttackKind` files/variants resolve cleanly in codebase and check Charizard orientation fix in `FlamethrowerAttack.tsx` / `GMaxWildfireAttack.tsx`.
 - **Expected:** Every attack kind compiles cleanly under `tsc`, legacy lowercase duplicates (`oneMvolt.tsx`/`solarbeam.tsx`) are absent, and artwork facing helpers exist.
 
 ### TC-ADM-06: Authoritative SQL Schema & Catalog Digest Triggers

@@ -307,7 +307,7 @@ export const MemePlayerOverlay: React.FC<MemePlayerOverlayProps> = ({
               playSound('cancel', 0.25);
               onClose();
             }}
-            className="btn-pokedex pointer-events-auto flex items-center justify-center gap-2 py-2.5 px-4 sm:py-3 sm:px-6 text-[10px] sm:text-xs"
+            className="btn-pokedex player-cta-width pointer-events-auto"
           >
             <AppIcon name="arrow_back" className="text-base sm:text-lg" />
             BACK TO SCANNER

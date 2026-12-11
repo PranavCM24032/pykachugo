@@ -65,7 +65,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
   return (
     <div id="step1" className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full`}>
       <div className="step1-scroll-wrap min-h-full w-full flex flex-col items-center justify-center px-2 py-1.5 sm:px-4 sm:py-3">
-        <div className="step1-inner my-auto w-full max-w-[380px] sm:max-w-[560px] lg:max-w-[620px] flex flex-col sm:grid sm:grid-cols-[150px_minmax(0,1fr)] md:grid-cols-[172px_minmax(0,1fr)] sm:items-center gap-1.5 sm:gap-4 md:gap-5">
+        <div className="step1-inner my-auto w-full max-w-[350px] sm:max-w-[542px] md:max-w-[568px] flex flex-col sm:grid sm:grid-cols-[150px_minmax(0,1fr)] md:grid-cols-[172px_minmax(0,1fr)] sm:items-center gap-1.5 sm:gap-4 md:gap-5">
           <div className="text-center w-full shrink-0 flex flex-row sm:flex-col items-center justify-center gap-2.5 sm:gap-2.5 sm:pr-4 sm:border-r sm:border-slate-800/75">
             <motion.div
               initial={false}
@@ -242,7 +242,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
                 whileTap={isSubmitting ? undefined : { scale: 0.96, y: 2 }}
                 transition={{ type: 'spring', stiffness: 450, damping: 24 }}
                 onClick={() => playSound('ok', 0.28)}
-                className="btn-pokedex w-full mt-0.5 flex items-center justify-center gap-1.5 sm:gap-2 py-2 sm:py-2.5 text-xs sm:text-sm whitespace-nowrap shrink-0 disabled:opacity-50"
+                className="btn-pokedex w-full mt-0.5 whitespace-nowrap shrink-0 disabled:opacity-50"
               >
                 <AppIcon name="play_arrow" className="text-base sm:text-lg" />
                 {isSubmitting ? 'SYNCING...' : 'START GO'}
@@ -292,7 +292,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
                   playSound('click');
                   setShowForgotKey(false);
                 }}
-                className="btn-pokedex w-full py-2 px-3 whitespace-nowrap text-[clamp(8px,2.2vw,11px)] tracking-normal sm:tracking-wide cursor-pointer"
+                className="btn-pokedex w-full whitespace-nowrap cursor-pointer"
               >
                 BACK TO SIGN IN
               </motion.button>

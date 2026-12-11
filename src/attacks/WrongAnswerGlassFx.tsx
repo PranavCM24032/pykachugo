@@ -69,6 +69,12 @@ const loadFireStorm = () => preloadModuleOnce('fx:fireStorm', () => import('./Fi
 const loadIceStorm = () => preloadModuleOnce('fx:iceStorm', () => import('./IceStormAttack'));
 const loadLeafStorm = () => preloadModuleOnce('fx:leafStorm', () => import('./LeafStormAttack'));
 const loadWaterStorm = () => preloadModuleOnce('fx:waterStorm', () => import('./WaterStormAttack'));
+const loadSandAttack = () => preloadModuleOnce('fx:sandAttack', () => import('./SandAttack'));
+const loadSandStorm = () => preloadModuleOnce('fx:sandStorm', () => import('./SandStormAttack'));
+const loadScorchingSands = () =>
+  preloadModuleOnce('fx:scorchingSands', () => import('./ScorchingSandsAttack'));
+const loadPoisonJab = () =>
+  preloadModuleOnce('fx:poisonJab', () => import('./PoisonJabAttack'));
 
 const OVERLAY_COMPONENTS: Record<ElementalAttackKind, LazyAttackComponent> = {
   GRASS: lazy(() => loadLeafBlade().then((m) => ({ default: m.LeafBladeCanvasOverlay }))),
@@ -115,6 +121,14 @@ const OVERLAY_COMPONENTS: Record<ElementalAttackKind, LazyAttackComponent> = {
   ICE_STORM: lazy(() => loadIceStorm().then((m) => ({ default: m.IceStormCanvasOverlay }))),
   LEAF_STORM: lazy(() => loadLeafStorm().then((m) => ({ default: m.LeafStormCanvasOverlay }))),
   WATER_STORM: lazy(() => loadWaterStorm().then((m) => ({ default: m.WaterStormCanvasOverlay }))),
+  SAND_ATTACK: lazy(() => loadSandAttack().then((m) => ({ default: m.SandAttackCanvasOverlay }))),
+  SAND_STORM: lazy(() => loadSandStorm().then((m) => ({ default: m.SandStormCanvasOverlay }))),
+  SCORCHING_SANDS: lazy(() =>
+    loadScorchingSands().then((m) => ({ default: m.ScorchingSandsCanvasOverlay }))
+  ),
+  POISON_JAB: lazy(() =>
+    loadPoisonJab().then((m) => ({ default: m.PoisonJabCanvasOverlay }))
+  ),
 };
 
 /** 2D Canvas attacks that run cleanly without WebGL support. */
@@ -129,13 +143,15 @@ const NON_WEBGL_ELEMENTS: ReadonlySet<ElementalAttackKind> = new Set([
   'AURORA_BEAM',
   'DARK_PULSE',
   'WATER_PULSE',
-  'SMOKESCREEN',
   'HURRICANE',
   'FAIRY_STORM',
   'FIRE_STORM',
   'ICE_STORM',
   'LEAF_STORM',
   'WATER_STORM',
+  'SAND_STORM',
+  'SCORCHING_SANDS',
+  'POISON_JAB',
 ]);
 
 function canRenderElement(element: ElementalAttackKind, webglAvailable: boolean): boolean {
@@ -271,6 +287,30 @@ export function preloadElementChunk(
         warmSprite,
       ]).then(() => undefined);
       break;
+    case 'SAND_ATTACK':
+      task = Promise.all([
+        loadSandAttack().then((m) => m.prewarmSandAttackAssets(pokemonId)),
+        warmTexture(),
+      ]).then(() => undefined);
+      break;
+    case 'SAND_STORM':
+      task = Promise.all([
+        loadSandStorm().then((m) => m.prewarmSandStormAssets(pokemonId)),
+        warmSprite,
+      ]).then(() => undefined);
+      break;
+    case 'SCORCHING_SANDS':
+      task = Promise.all([
+        loadScorchingSands().then((m) => m.prewarmScorchingSandsAssets(pokemonId)),
+        warmSprite,
+      ]).then(() => undefined);
+      break;
+    case 'POISON_JAB':
+      task = Promise.all([
+        loadPoisonJab().then((m) => m.prewarmPoisonJabAssets(pokemonId)),
+        warmSprite,
+      ]).then(() => undefined);
+      break;
     case 'SCRATCH':
       task = Promise.all([loadScratch(), warmSprite]).then(() => undefined);
       break;
@@ -331,7 +371,7 @@ export function preloadElementChunk(
     case 'SMOKESCREEN':
       task = Promise.all([
         loadSmokescreen().then((m) => m.prewarmSmokescreenAssets(pokemonId)),
-        warmSprite,
+        warmTexture(),
       ]).then(() => undefined);
       break;
     case 'PIKACHU':
@@ -495,6 +535,10 @@ const ELEMENT_BADGE_STYLE: Record<
   ICE_STORM: { badgeText: 'text-cyan-100', badgeBg: 'bg-sky-950/95', badgeBorder: 'border-cyan-300/90' },
   LEAF_STORM: { badgeText: 'text-lime-100', badgeBg: 'bg-emerald-950/95', badgeBorder: 'border-emerald-400/90' },
   WATER_STORM: { badgeText: 'text-sky-100', badgeBg: 'bg-blue-950/95', badgeBorder: 'border-sky-400/90' },
+  SAND_ATTACK: { badgeText: 'text-amber-100', badgeBg: 'bg-amber-950/95', badgeBorder: 'border-amber-300/85' },
+  SAND_STORM: { badgeText: 'text-amber-100', badgeBg: 'bg-amber-950/95', badgeBorder: 'border-amber-400/90' },
+  SCORCHING_SANDS: { badgeText: 'text-orange-100', badgeBg: 'bg-orange-950/95', badgeBorder: 'border-amber-400/95' },
+  POISON_JAB: { badgeText: 'text-fuchsia-100', badgeBg: 'bg-purple-950/95', badgeBorder: 'border-fuchsia-400/95' },
 };
 
 function formatPenaltyAmount(val: number): string {

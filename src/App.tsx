@@ -88,7 +88,17 @@ import {
   verifyPuzzleStartCode,
   wipeAllLocalGameStorage,
 } from './services/gameBackend';
-import { isEndRevealPuzzle, isExitAllowedForPuzzle, resolveEffectiveRevealMode } from './utils/revealMode';
+import {
+  canUseExitForPuzzle,
+  isEndRevealPuzzle,
+  isExitAllowedForPuzzle,
+  isExitScoreEligible,
+  resolveEffectiveRevealMode,
+} from './utils/revealMode';
+import {
+  computeMobileKeyboardPan,
+  isEditableMobileInput,
+} from './utils/mobileKeyboardPan';
 import {
   preloadGameAssets,
   preloadPuzzleFocusAssets,
@@ -477,6 +487,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   const screenGlowTimerRef = useRef<number | null>(null);
 
   // Hardware & DOM Refs
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const screenRef = useRef<HTMLDivElement | null>(null);
   const celebrationCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const powerTimerRef = useRef<number | null>(null);
@@ -638,8 +650,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       const activeTid = currentTeamTidRef.current.trim().toUpperCase();
       if (!activeTid || prog.tid !== activeTid || Number(prog.epoch || 1) !== epoch) return;
       if (isRegSubmittingRef.current || answerLockedRef.current) return;
-      // Points are calculated and cached locally during active gameplay and reconciled
-      // with the server during restore (boot/login) to prevent mid-session overwrites.
+      const nextScore = Math.round(Number(prog.score || 0) * 100) / 100;
+      scoreRef.current = nextScore;
+      setScore(nextScore);
       setSolvedIds((prev) =>
         prev.length === prog.solved.length && prev.every((id, idx) => id === prog.solved[idx])
           ? prev
@@ -650,6 +663,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           ? prev
           : prog.unlocked
       );
+      saveTeamScoreStateLocal(activeTid, {
+        score: nextScore,
+        solved: prog.solved,
+        unlocked: prog.unlocked,
+        hintsUsed: prog.hintsUsed,
+      });
     });
   }, [booted, epoch]);
 
@@ -716,7 +735,6 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       currentMissionLevel,
       currentLanguage,
       sessionId,
-      score: scoreRef.current,
       tabSwitchCount,
       currentPuzzleId: currentPuzzle ? currentPuzzle.id : null,
       lastSolveExit,
@@ -1271,15 +1289,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           const hasQueuedBootPoints = remoteProg
             ? await hasPendingPointMutationsIdb(tid, activeBootEpoch)
             : false;
-          const restoredScore =
-            remoteProg && !hasQueuedBootPoints
-              ? remoteProg.score
-              : typeof savedState.score === 'number' &&
-                  Number.isFinite(savedState.score) &&
-                  localScoreState.solved.length === 0 &&
-                  localScoreState.score === 0
-                ? savedState.score
-                : localScoreState.score;
+          const restoredScore = remoteProg && !hasQueuedBootPoints ? remoteProg.score : localScoreState.score;
           scoreRef.current = restoredScore;
           const restoredTabSwitches = Math.max(
             Number(savedState.tabSwitchCount || 0),
@@ -2579,10 +2589,17 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
       const resolvedTid = String(auth.team.tid || '').trim().toUpperCase();
       let serverZeroedTabSwitches = false;
-      if (isBrowserOnline() && resolvedTid) {
+      if (auth.team.tabSwitchLimits) {
+        setTabSwitchLimits(auth.team.tabSwitchLimits);
+        if (auth.team.tabSwitches === 0) {
+          serverZeroedTabSwitches = true;
+          tabSwitchCountRef.current = 0;
+          setTabSwitchCount(0);
+        }
+      } else if (isBrowserOnline() && resolvedTid) {
         const blockCheck = await fetchTeamBlockStatus(
           resolvedTid,
-          String(auth.team.sessionId || '').trim()
+          String(auth.team.sessionId || '').trim() || loginSessionId
         );
         if (loginToken !== loginSyncTokenRef.current) return;
         setTabSwitchLimits(blockCheck.tabSwitchLimits);
@@ -2606,7 +2623,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       }
       const resolvedTeamName = String(auth.team.team || '').trim() || resolvedTid;
       const resolvedSessionId =
-        String(auth.team.sessionId || '').trim() || sessionId;
+        String(auth.team.sessionId || '').trim() || loginSessionId;
       const resolvedSessionToken =
         String(auth.team.sessionToken || '').trim();
       setSessionId(resolvedSessionId);
@@ -2686,9 +2703,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         .catch(() => null)
         .finally(bumpLoginTask);
 
-      // Call lightweight /api/restore-state in parallel at registration time for instant device-switch resume
+      // Call lightweight /api/restore-state in parallel for returning teams or unknown state (skip on fresh start)
       const basicRestorePromise =
-        isBrowserOnline() && resolvedSessionToken
+        isBrowserOnline() && resolvedSessionToken && auth.team.hasProgress !== false
           ? restoreTeamBasicStateViaApi({
               tid: resolvedTid,
               sessionId: nextSessionId,
@@ -2702,7 +2719,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         regPromise,
         Promise.race([
           basicRestorePromise,
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 700)),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
         ]),
       ]);
       const catalogResult = hasCachedCatalogLocally
@@ -3097,32 +3114,44 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         '0',
         '',
       ].join('|');
-      void saveTeamGameplayStateToDb({
-        tid: resolvedTid,
-        teamName: resolvedTeamName,
-        mission: formMissionLevel,
-        language: formLanguage,
-        sessionId: nextSessionId,
-        epoch: effectiveEpoch,
-        currentStep: 2,
-        currentPuzzleId: null,
-        starterRootId: starterRootIdRef.current,
-        starterKeyDigest: starterKeyDigestRef.current,
-        score: resolvedProgress.score,
-        solved: resolvedProgress.solved,
-        unlocked: resolvedProgress.unlocked,
-        hintsUsed: resolvedProgress.hintsUsed,
-        tabSwitches: resolvedProgress.tabSwitches,
-        gameplayState: {
-          notebook: getPuzzleNotebook(resolvedTid),
-          penalty: null,
-          lastSolveExit: false,
-          lastSolveRepeatPenaltyPoints: 0,
-          revealKey: 0,
-          updatedAtClient: Date.now(),
-        },
-        immediate: false,
-      }).catch(() => {});
+      const localNotebook = getPuzzleNotebook(resolvedTid);
+      const needsLoginStateSave =
+        !regResult.synced ||
+        epochBumpedMidLogin ||
+        (resolvedProgress.currentStep !== undefined &&
+          resolvedProgress.currentStep !== 2 &&
+          String(resolvedProgress.currentStep) !== '2') ||
+        Number(resolvedProgress.currentPuzzle || 0) > 0 ||
+        Boolean(resolvedProgress.gameplayState?.penalty) ||
+        Object.keys(localNotebook).length > 0;
+      if (needsLoginStateSave) {
+        void saveTeamGameplayStateToDb({
+          tid: resolvedTid,
+          teamName: resolvedTeamName,
+          mission: formMissionLevel,
+          language: formLanguage,
+          sessionId: nextSessionId,
+          epoch: effectiveEpoch,
+          currentStep: 2,
+          currentPuzzleId: null,
+          starterRootId: starterRootIdRef.current,
+          starterKeyDigest: starterKeyDigestRef.current,
+          score: resolvedProgress.score,
+          solved: resolvedProgress.solved,
+          unlocked: resolvedProgress.unlocked,
+          hintsUsed: resolvedProgress.hintsUsed,
+          tabSwitches: resolvedProgress.tabSwitches,
+          gameplayState: {
+            notebook: localNotebook,
+            penalty: null,
+            lastSolveExit: false,
+            lastSolveRepeatPenaltyPoints: 0,
+            revealKey: 0,
+            updatedAtClient: Date.now(),
+          },
+          immediate: true,
+        }).catch(() => {});
+      }
       setCurrentStep(2);
     } catch (err) {
       resetSyncBar();
@@ -3654,6 +3683,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       setAnswerValue('');
       return;
     }
+    if (isExit && !isExitScoreEligible(currentPuzzle, scoreRef.current)) {
+      const requiredScore = Math.round(Math.max(0, Number(currentPuzzle.points || 0)) * 3 * 100) / 100;
+      showToast(`EXITT requires ${requiredScore} pts`, 'error');
+      setAnswerValue('');
+      return;
+    }
 
     if (!isExit && !verifyPuzzleAnswer(currentPuzzle, raw)) {
       const fxElement = resolveMissionElement(
@@ -3749,7 +3784,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     const maxWrongPenaltyCap = Math.round(basePoints * (maxWrongPct / 100) * 100) / 100;
     const wrongPenalty = Math.min(
       maxWrongPenaltyCap,
-      Math.round(wrongAttempts * (basePoints / 20) * 100) / 100
+      Math.round(wrongAttempts * (basePoints / 50) * 100) / 100
     );
     const repeatPenalty = Math.round(basePoints * 100) / 100;
     const exitPenalty = Math.round(basePoints * 3 * 100) / 100;
@@ -3761,9 +3796,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     repeatEntryDeductedRef.current = null;
 
     // Strict precedence (only ONE penalty applies — no stacking):
-    // 1. Exit Bypass (-3x) overrides Repeat Solve & Wrong Answer
+    // 1. Exit Bypass (-3x, requires score >= 3x) overrides Repeat Solve & Wrong Answer
     // 2. Repeat Solve (-1x, deducted on puzzle entry) overrides Wrong Answer
-    // 3. Wrong Answer (-5% per wrong attempt) applies only on first-time normal solve
+    // 3. Wrong Answer (-2% per wrong attempt until 0) applies only on first-time normal solve
     const pointsDelta = isExit
       ? -exitPenalty
       : repeat
@@ -3802,12 +3837,6 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     setLastSolveRepeatPenaltyPoints(repeat && !isExit ? repeatPenalty : 0);
 
     if (teamKey) {
-      saveTeamScoreStateLocal(teamKey, {
-        score: newScore,
-        solved: nextSolved,
-        unlocked: nextUnlocked,
-        hintsUsed: hintsUsedIds,
-      });
       deletePuzzleNotebookEntry(teamKey, pid);
     }
 
@@ -3920,7 +3949,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           activeRepeatAnchor: null,
           updatedAtClient: Date.now(),
         },
-        immediate: false,
+        immediate: true,
       }).catch(() => {});
     }
   };
@@ -4153,6 +4182,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     let signOutToast: { message: string; type: 'info' | 'success' | 'error' } | undefined;
     if (isBrowserOnline() && hasRemoteBackend() && currentTeamTid) {
       let lockCleared = false;
+      let sessionAlreadyCleared = false;
       try {
         const signOutEmail = formEmail || getRememberedTeamInfo()?.email || '';
         const clearRes = await clearTeamDeviceLock(signOutEmail, formSecurityKey, {
@@ -4161,12 +4191,13 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         });
         if (attemptId !== signOutAttemptRef.current) return;
         lockCleared = Boolean(clearRes.ok);
+        sessionAlreadyCleared = Boolean(clearRes.alreadyCleared);
       } catch {
         if (attemptId !== signOutAttemptRef.current) return;
         lockCleared = false;
       }
 
-      if (!lockCleared) {
+      if (!lockCleared && !sessionAlreadyCleared) {
         setSignOutSyncing(false);
         setSignOutSyncError(
           'Could not clear device lock. Retry, or sign out anyway and ask admin.'
@@ -4174,7 +4205,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         setSignOutCanAnyway(true);
         return;
       }
-      signOutToast = { message: 'Signed out', type: 'success' };
+      signOutToast = sessionAlreadyCleared
+        ? { message: 'Session already cleared', type: 'info' }
+        : { message: 'Signed out', type: 'success' };
     } else if (!isBrowserOnline() && hasRemoteBackend() && currentTeamTid) {
       signOutToast = { message: 'Offline: lock kept', type: 'info' };
     }
@@ -4201,6 +4234,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         if (attemptId !== signOutAttemptRef.current) return;
         if (clearRes?.ok) {
           signOutToast = { message: 'Signed out', type: 'success' };
+        } else if (clearRes?.alreadyCleared) {
+          signOutToast = { message: 'Session already cleared', type: 'info' };
         } else {
           signOutToast = {
             message: 'Lock active; ask admin',
@@ -4318,21 +4353,149 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   // Derived HUD strings
   const hudPointsValue = isLoggedIn ? Math.round(score * 100) / 100 : 0;
   const hudPoints = `${hudPointsValue} PTS`;
+  const hudTabSwitches = isLoggedIn ? Math.max(0, Math.floor(tabSwitchCount || 0)) : 0;
+  const hudTabLimit = isLoggedIn
+    ? Math.max(
+        0,
+        resolveTabSwitchLimitForLevel(
+          tabSwitchLimits,
+          currentPuzzle?.level,
+          currentMissionLevel
+        )
+      )
+    : 0;
+  const hudLang = isLoggedIn ? (currentLanguage === 'CPP' ? 'CPP' : 'PY') : '--';
   const hudType =
     isLoggedIn && currentMissionLevel
-      ? currentMissionLevel.split('_')[1] || 'NORMAL'
+      ? currentMissionLevel.trim().replace(/[_\s]+/g, '-').toUpperCase()
       : 'SYS';
-  const hudTeamLabel = currentTeam || teamKey;
+  const hudTeamLabel = (currentTeam || teamKey).trim();
   const hudTeamName = isLoggedIn
-    ? hudTeamLabel.length > 20
-      ? `${hudTeamLabel.substring(0, 20)}...`
+    ? hudTeamLabel.length > 8
+      ? `${hudTeamLabel.slice(0, 7)}...`
       : hudTeamLabel
     : 'NO TEAM';
+  const currentPuzzleWrongAttempts =
+    teamKey && currentPuzzle
+      ? Math.max(
+          0,
+          Math.floor(
+            Number(
+              getPuzzleNotebook(teamKey)[String(currentPuzzle.id)]?.wrongAttempts ?? 0
+            )
+          )
+        )
+      : 0;
+
+  // Keep Pokédex un-squished and cleanly panned above the soft keyboard on real mobile devices
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const viewport = viewportRef.current;
+    const shell = shellRef.current;
+    if (!viewport || !shell) return;
+
+    let idleViewportHeight = window.visualViewport?.height || window.innerHeight;
+    let idleShellHeight = shell.getBoundingClientRect().height || window.innerHeight;
+    let activePanY = 0;
+    let activeStep3Pad = 0;
+    let rafId: number | null = null;
+
+    const resetPan = () => {
+      activePanY = 0;
+      activeStep3Pad = 0;
+      viewport.removeAttribute('data-kbd-active');
+      viewport.style.removeProperty('--kbd-shell-h');
+      viewport.style.removeProperty('--kbd-pan-y');
+      viewport.style.removeProperty('--step3-kbd-top-pad');
+    };
+
+    const syncRealMobileKeyboard = () => {
+      const vv = window.visualViewport;
+      const vvHeight = vv ? vv.height : window.innerHeight;
+      const vvOffsetTop = vv ? vv.offsetTop : 0;
+      const focused = document.activeElement;
+      const hasInputFocus =
+        focused instanceof HTMLElement &&
+        viewport.contains(focused) &&
+        isEditableMobileInput(focused);
+
+      if (!hasInputFocus) {
+        idleViewportHeight = Math.max(window.innerHeight, vvHeight);
+        if (activePanY !== 0 || viewport.hasAttribute('data-kbd-active')) {
+          resetPan();
+        }
+        idleShellHeight = shell.getBoundingClientRect().height || idleShellHeight;
+        return;
+      }
+
+      const kbdDiff = idleViewportHeight - vvHeight;
+      if (kbdDiff < 110) {
+        idleViewportHeight = Math.max(idleViewportHeight, vvHeight);
+        if (activePanY !== 0 || viewport.hasAttribute('data-kbd-active')) {
+          resetPan();
+        }
+        idleShellHeight = shell.getBoundingClientRect().height || idleShellHeight;
+        return;
+      }
+
+      const shellH = Math.max(idleShellHeight, 480);
+      viewport.setAttribute('data-kbd-active', 'on');
+      viewport.style.setProperty('--kbd-shell-h', `${Math.round(shellH)}px`);
+
+      const { panY, step3TopPad } = computeMobileKeyboardPan({
+        viewportEl: viewport,
+        shellEl: shell,
+        focusedEl: focused,
+        visibleTopEdge: vvOffsetTop,
+        visibleBottomEdge: vvOffsetTop + vvHeight,
+        scale: 1,
+        shellUnscaledHeight: shellH,
+        currentPanY: activePanY,
+        currentStep3Pad: activeStep3Pad,
+      });
+
+      activePanY = panY;
+      activeStep3Pad = step3TopPad;
+      viewport.style.setProperty('--kbd-pan-y', `${panY}px`);
+      viewport.style.setProperty('--step3-kbd-top-pad', `${step3TopPad}px`);
+    };
+
+    const scheduleSync = () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        syncRealMobileKeyboard();
+      });
+    };
+
+    const onFocusOut = () => {
+      window.setTimeout(scheduleSync, 90);
+    };
+
+    window.visualViewport?.addEventListener('resize', scheduleSync);
+    window.visualViewport?.addEventListener('scroll', scheduleSync);
+    window.addEventListener('resize', scheduleSync);
+    viewport.addEventListener('focusin', scheduleSync);
+    viewport.addEventListener('focusout', onFocusOut);
+
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.visualViewport?.removeEventListener('resize', scheduleSync);
+      window.visualViewport?.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('resize', scheduleSync);
+      viewport.removeEventListener('focusin', scheduleSync);
+      viewport.removeEventListener('focusout', onFocusOut);
+      resetPan();
+    };
+  }, []);
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="pokedex-viewport bg-[#050810] font-mono overflow-x-hidden touch-manipulation">
-      <div className="pokedex-shell flex flex-col">
+      <div
+        ref={viewportRef}
+        className="pokedex-viewport bg-[#050810] font-mono overflow-x-hidden touch-manipulation"
+      >
+      <div ref={shellRef} className="pokedex-shell flex flex-col">
         {/* Top Header Section */}
         <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-1.5 sm:gap-3 mb-1 sm:mb-2.5 px-1 sm:px-2 pt-0.5 sm:pt-1 flex-shrink-0">
           {/* Blue Camera Orb */}
@@ -4412,37 +4575,74 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             <div className="internal-status-bar">
               <div
                 id="statusPoints"
-                className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'} !p-0 !gap-1`}
-                title="Team Points"
+                className={`status-item ${!isLoggedIn || hudPointsValue < 0 ? 'is-empty' : 'is-filled'}`}
+                title="Total Current Points"
               >
-                <AppIcon name="analytics" className="text-xs sm:text-sm" />
-                <span id="teamPointsDisplay" className="status-val tabular-nums text-[10px] sm:text-[11px]">
+                <span id="teamPointsDisplay" className="status-val tabular-nums">
                   {hudPoints}
                 </span>
               </div>
 
-              <div className="status-divider"></div>
+              <div className="status-divider" aria-hidden="true"></div>
+
+              <div
+                id="statusLang"
+                className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
+                title="Language"
+              >
+                <span id="teamLangDisplay" className="status-val">
+                  {hudLang}
+                </span>
+              </div>
+
+              <div className="status-divider" aria-hidden="true"></div>
 
               <div
                 id="statusTeam"
-                className={`status-item min-w-0 ${isLoggedIn ? 'is-filled' : 'is-empty'} !p-0 !gap-1`}
+                className={`status-item status-item-team min-w-0 ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
+                title={isLoggedIn ? hudTeamLabel : 'NO TEAM'}
               >
-                <AppIcon name={isLoggedIn ? 'verified_user' : 'shield_person'} className="text-sm sm:text-base shrink-0" />
-                <span id="teamNameInput" className="team-val font-bold text-[10px] sm:text-[11px]">
+                <AppIcon name={isLoggedIn ? 'verified_user' : 'shield_person'} className="text-xs sm:text-sm" />
+                <span id="teamNameInput" className="team-val font-bold">
                   {hudTeamName}
                 </span>
               </div>
 
-              <div className="status-divider"></div>
+              <div className="status-divider" aria-hidden="true"></div>
 
               <div
                 id="statusType"
-                className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'} !p-0 !gap-1`}
+                className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
+                title="Active Mission"
               >
-                <span id="teamTypeDisplay" className="status-val text-[10px] sm:text-[11px]">
+                <span id="teamTypeDisplay" className="status-val">
                   {hudType}
                 </span>
-                <AppIcon name="dynamic_form" className="text-xs sm:text-sm" />
+              </div>
+
+              <div className="status-divider" aria-hidden="true"></div>
+
+              <div
+                id="statusTabSwitches"
+                className={`status-item ${
+                  !isLoggedIn
+                    ? 'is-empty'
+                    : hudTabSwitches === 0
+                      ? 'is-filled'
+                      : (hudTabLimit > 0 && hudTabSwitches >= hudTabLimit) || hudTabSwitches >= 2
+                        ? 'is-tab-danger'
+                        : 'is-tab-warn'
+                }`}
+                title={`Tab switches: ${hudTabSwitches}`}
+                aria-label={`Tab switches: ${hudTabSwitches}`}
+              >
+                <AppIcon
+                  name={isLoggedIn && hudTabSwitches > 0 ? 'warning' : 'shield_person'}
+                  className="text-[11px] sm:text-xs"
+                />
+                <span id="teamTabSwitchesDisplay" className="status-val tabular-nums">
+                  {hudTabSwitches}
+                </span>
               </div>
 
               {(currentStep === 1 || syncBarPhase !== 'idle') && (
@@ -4542,7 +4742,6 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                     active={currentStep === 3}
                     exiting={exitingStep === 3}
                     puzzle={currentPuzzle}
-                    language={currentLanguage}
                     questionText={getPuzzleQuestion(currentPuzzle, currentLanguage)}
                     puzzleStartMs={puzzleStartMs}
                     answerValue={answerValue}
@@ -4572,15 +4771,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                         answerInputRef.current?.focus();
                       });
                     }}
-                    tabSwitchCount={Math.max(0, tabSwitchCount)}
-                    tabSwitchLimit={Math.max(
-                      0,
-                      resolveTabSwitchLimitForLevel(
-                        tabSwitchLimits,
-                        currentPuzzle?.level,
-                        currentMissionLevel
-                      )
-                    )}
+                    wrongAttempts={currentPuzzleWrongAttempts}
+                    canUseExit={canUseExitForPuzzle(currentPuzzle, isLoggedIn ? score : 0)}
                   />
                 )}
 
@@ -4712,7 +4904,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                       playSound('ok', 0.25);
                       setInstallGuideState((prev) => ({ ...prev, visible: false }));
                     }}
-                    className="btn-pokedex mt-4 w-full py-2 text-xs"
+                    className="btn-pokedex mt-4 w-full"
                   >
                     GOT IT
                   </button>

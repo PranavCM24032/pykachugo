@@ -636,8 +636,8 @@ export const FairyMoonblastCanvasOverlay: React.FC<FairyMoonblastCanvasOverlayPr
               mipmapBlur
               levels={4}
               intensity={0.54}
-              luminanceThreshold={0.4}
-              luminanceSmoothing={0.5}
+              luminanceThreshold={0.98}
+              luminanceSmoothing={0.25}
             />
           </EffectComposer>
         )}

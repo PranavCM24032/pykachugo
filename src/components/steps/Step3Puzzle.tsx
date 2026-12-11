@@ -2,13 +2,12 @@ import React from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { AppIcon } from '../ui/AppIcon';
 import { playSound } from '../../services/audio';
-import { HINT_SETTINGS, type LanguageCode, type Puzzle } from '../../types/game';
+import { HINT_SETTINGS, type Puzzle } from '../../types/game';
 
 interface Step3PuzzleProps {
   active: boolean;
   exiting?: boolean;
   puzzle: Puzzle | null;
-  language: LanguageCode;
   questionText: string;
   puzzleStartMs: number;
   answerValue: string;
@@ -29,8 +28,8 @@ interface Step3PuzzleProps {
   onConfirmHintRequest: () => void;
   onCancelHintRequest: () => void;
   onCloseHintPopup: () => void;
-  tabSwitchCount?: number;
-  tabSwitchLimit?: number;
+  wrongAttempts?: number;
+  canUseExit?: boolean;
 }
 
 function formatMMSS(totalSec: number): string {
@@ -72,7 +71,6 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
   active,
   exiting = false,
   puzzle,
-  language,
   questionText,
   puzzleStartMs,
   answerValue,
@@ -93,53 +91,65 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
   onConfirmHintRequest,
   onCancelHintRequest,
   onCloseHintPopup,
-  tabSwitchCount = 0,
-  tabSwitchLimit = 0,
+  wrongAttempts = 0,
+  canUseExit = false,
 }) => {
   const penaltyTotal =
     puzzle?.hintPenalty && puzzle.hintPenalty > 0
       ? puzzle.hintPenalty
       : HINT_SETTINGS.defaultPenalty;
 
+  const puzzlePointsValue = Math.round(Math.max(0, Number(puzzle?.points || 0)) * 100) / 100;
+  const safeWrongAttempts = Math.max(0, Math.floor(Number(wrongAttempts || 0)));
+  const exitCostValue = Math.round(puzzlePointsValue * 3 * 100) / 100;
   const anyHintOverlayVisible = hintRequestOpen || hintPenaltyOpen || hintDisplayOpen;
 
   return (
     <>
       <div id="step3" className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full w-full min-w-0 overflow-x-hidden`}>
         <div className="flex flex-col h-full w-full min-w-0 relative z-10 p-2 sm:p-3 overflow-x-hidden">
-          <div className="grid grid-cols-3 items-center gap-2 mb-2 px-1.5 sm:px-2 shrink-0 border-b border-green-500/30 pb-1.5 font-mono min-w-0">
+          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 mb-2 px-1.5 sm:px-2 shrink-0 border-b border-green-500/30 pb-1.5 font-mono min-w-0">
             <div className="flex items-center justify-start min-w-0">
               <span
-                id="terminalTabSwitchBadge"
-                title={`Tab switches: ${tabSwitchCount} / ${tabSwitchLimit}`}
-                aria-label={`Tab switches: ${tabSwitchCount} / ${tabSwitchLimit}`}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 select-none text-[11px] sm:text-xs font-mono transition-colors ${
-                  tabSwitchCount === 0
+                id="puzzlePointsBadge"
+                title={`Puzzle points: +${puzzlePointsValue}`}
+                aria-label={`Puzzle points: plus ${puzzlePointsValue}`}
+                className="inline-flex items-center whitespace-nowrap shrink-0 select-none text-xs sm:text-sm font-bold font-mono tabular-nums text-emerald-400 leading-none"
+              >
+                +{puzzlePointsValue} PTS
+              </span>
+            </div>
+            <div className="flex items-center justify-center shrink-0">
+              <PuzzleElapsedTimer active={active && Boolean(puzzle)} puzzleStartMs={puzzleStartMs} />
+            </div>
+            <div className="flex items-center justify-end gap-1.5 min-w-0">
+              {canUseExit && (
+                <>
+                  <span
+                    id="puzzleExitBadge"
+                    title={`EXITT available (-${exitCostValue} PTS)`}
+                    aria-label={`EXITT available, costs ${exitCostValue} points`}
+                    className="whitespace-nowrap shrink-0 select-none text-xs sm:text-sm font-bold font-mono tracking-wide text-green-400 leading-none"
+                  >
+                    EXITT
+                  </span>
+                  <span className="text-slate-600 select-none leading-none" aria-hidden="true">·</span>
+                </>
+              )}
+              <span
+                id="puzzleWrongAttemptsBadge"
+                title={`Wrong attempts: ${safeWrongAttempts}`}
+                aria-label={`Wrong attempts: ${safeWrongAttempts}`}
+                className={`inline-flex items-center whitespace-nowrap shrink-0 select-none text-xs sm:text-sm font-mono tabular-nums leading-none transition-colors ${
+                  safeWrongAttempts === 0
                     ? 'text-slate-400'
-                    : (tabSwitchLimit > 0 && tabSwitchCount >= tabSwitchLimit) || tabSwitchCount >= 2
-                      ? 'text-red-400'
-                      : 'text-amber-400'
+                    : safeWrongAttempts >= 2
+                      ? 'text-red-400 font-bold'
+                      : 'text-amber-400 font-bold'
                 }`}
               >
-                <AppIcon
-                  name={tabSwitchCount === 0 ? 'shield_person' : 'warning'}
-                  className="text-xs sm:text-sm opacity-90"
-                />
-                <span className="text-xs sm:text-sm font-bold tabular-nums leading-none">
-                  {tabSwitchCount} / {tabSwitchLimit}
-                </span>
+                {safeWrongAttempts} WRONG
               </span>
-            </div>
-            <div className="flex items-center justify-center">
-              <span
-                id="langBadge"
-                className="text-[8px] sm:text-[9px] px-1.5 py-0.5 rounded bg-green-500/10 text-green-400 border border-green-500/20 font-bold shrink-0 whitespace-nowrap"
-              >
-                {language === 'CPP' ? 'C++' : 'PYTHON'}
-              </span>
-            </div>
-            <div className="flex items-center justify-end gap-2 shrink-0">
-              <PuzzleElapsedTimer active={active && Boolean(puzzle)} puzzleStartMs={puzzleStartMs} />
             </div>
           </div>
 

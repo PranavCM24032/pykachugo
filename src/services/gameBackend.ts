@@ -22,6 +22,7 @@ import {
 } from '../types/game';
 import { getCacheConfig, getGameConfig, getGameplayConfig } from './configService';
 import { normalizeRevealMode } from '../utils/revealMode';
+import { MAX_ATTACK_ID } from '../utils/elementResolver';
 import {
   claimReadySubmissionsBatchIdb,
   clearEpochProgressInIdb,
@@ -518,7 +519,7 @@ function normalizeLoadedPuzzle(raw: Partial<Puzzle>, isCustom = false): Puzzle {
       : 15,
     pokemonId: Math.min(MAX_POKEMON_ID, Math.max(0, Math.floor(Number(raw.pokemonId ?? 25)))),
     pokemonName: String(raw.pokemonName || 'Pikachu'),
-    attackId: rawAttackId >= 1 && rawAttackId <= 32 ? rawAttackId : undefined,
+    attackId: rawAttackId >= 1 && rawAttackId <= MAX_ATTACK_ID ? rawAttackId : undefined,
     revealMode: normalizeRevealMode(raw.revealMode),
     isCustom,
   };
@@ -694,7 +695,7 @@ function toSupabasePuzzleRow(puzzle: Puzzle): Record<string, unknown> {
       : 15,
     pokemon_id: Math.min(MAX_POKEMON_ID, Math.max(0, Math.floor(Number(puzzle.pokemonId ?? 25)))),
     pokemon_name: String(puzzle.pokemonName || 'Pikachu'),
-    attack_id: attackIdNum >= 1 && attackIdNum <= 32 ? attackIdNum : null,
+    attack_id: attackIdNum >= 1 && attackIdNum <= MAX_ATTACK_ID ? attackIdNum : null,
     reveal_mode: normalizeRevealMode(puzzle.revealMode) ?? null,
     updated_at: new Date().toISOString(),
   };
@@ -854,7 +855,17 @@ export async function authenticateTeamCredentials(
   reason?: TeamAuthFailureReason;
   errorMessage?: string;
   retryAfterSeconds?: number;
-  team?: { tid: string; team: string; email: string; sessionId?: string; sessionToken?: string };
+  team?: {
+    tid: string;
+    team: string;
+    email: string;
+    sessionId?: string;
+    sessionToken?: string;
+    epoch?: number;
+    tabSwitchLimits?: TabSwitchLimitsConfig;
+    tabSwitches?: number;
+    hasProgress?: boolean;
+  };
 }> {
   const cleanEmail = normalizeEmail(emailInput);
   const cleanKey = String(securityKeyInput || '').trim();
@@ -913,7 +924,17 @@ export async function authenticateTeamCredentials(
   type AuthRpcOutcome =
     | {
         ok: true;
-        team: { tid: string; team: string; email: string; sessionId?: string; sessionToken?: string };
+        team: {
+          tid: string;
+          team: string;
+          email: string;
+          sessionId?: string;
+          sessionToken?: string;
+          epoch?: number;
+          tabSwitchLimits?: TabSwitchLimitsConfig;
+          tabSwitches?: number;
+          hasProgress?: boolean;
+        };
       }
     | {
         ok: false;
@@ -926,7 +947,7 @@ export async function authenticateTeamCredentials(
     `auth:${cleanEmail}:${keyDigest}`,
     async () => {
       return requestScheduler.schedule(RequestPriority.CRITICAL, async () => {
-        const rpcTimeoutMs = networkMonitor.getAdaptiveRpcTimeoutMs(8500);
+        const rpcTimeoutMs = networkMonitor.getAdaptiveRpcTimeoutMs(12000);
         let lastFailure: AuthRpcOutcome = {
           ok: false,
           reason: 'UNAVAILABLE',
@@ -992,6 +1013,11 @@ export async function authenticateTeamCredentials(
                 email?: string;
                 sessionId?: string;
                 sessionToken?: string;
+                epoch?: number;
+                tabSwitchLimit?: number;
+                tabSwitchLimits?: unknown;
+                tabSwitches?: number;
+                hasProgress?: boolean;
               };
               if (payload.authorized && payload.tid && payload.team) {
                 const normTid = String(payload.tid).trim().toUpperCase();
@@ -999,6 +1025,24 @@ export async function authenticateTeamCredentials(
                 if (payload.sessionToken) {
                   setActiveTeamSession(normTid, payload.sessionToken, payload.sessionId || '');
                 }
+                const hasInlineLimits =
+                  payload.tabSwitchLimits !== undefined || payload.tabSwitchLimit !== undefined;
+                const parsedLimits = hasInlineLimits
+                  ? normalizeTabSwitchLimits(
+                      payload.tabSwitchLimits,
+                      clampTabLimit(payload.tabSwitchLimit)
+                    )
+                  : undefined;
+                if (parsedLimits) {
+                  writeLocalTabSwitchLimits(parsedLimits);
+                }
+                const parsedEpoch = Number(payload.epoch);
+                const parsedTabSwitches =
+                  payload.tabSwitches !== undefined
+                    ? Math.max(0, Math.floor(Number(payload.tabSwitches || 0)))
+                    : undefined;
+                const parsedHasProgress =
+                  typeof payload.hasProgress === 'boolean' ? payload.hasProgress : undefined;
                 void setSessionStateIdb(authCacheKey, {
                   tid: normTid,
                   team: payload.team,
@@ -1016,6 +1060,10 @@ export async function authenticateTeamCredentials(
                     email: cleanEmail,
                     sessionId: payload.sessionId,
                     sessionToken: payload.sessionToken,
+                    epoch: Number.isFinite(parsedEpoch) && parsedEpoch >= 1 ? Math.floor(parsedEpoch) : undefined,
+                    tabSwitchLimits: parsedLimits,
+                    tabSwitches: parsedTabSwitches,
+                    hasProgress: parsedHasProgress,
                   },
                 };
               }
@@ -1104,7 +1152,7 @@ export async function clearTeamDeviceLock(
   email: string,
   securityKey: string,
   sessionFallback?: { tid?: string; sessionId?: string }
-): Promise<{ ok: boolean; tid?: string; team?: string; error?: string }> {
+): Promise<{ ok: boolean; alreadyCleared?: boolean; tid?: string; team?: string; error?: string }> {
   const cleanEmail = String(email || '').trim().toLowerCase();
   const cleanKey = String(securityKey || '').trim();
   const cleanTid = String(sessionFallback?.tid || '').trim().toUpperCase();
@@ -1204,7 +1252,9 @@ export async function clearTeamDeviceLock(
     error?: string;
   };
   const resolvedTid = String(payload.tid || cleanTid || '').trim().toUpperCase();
-  if (payload.ok === true) {
+  const errStr = payload.error ? String(payload.error) : '';
+  const alreadyCleared = payload.ok !== true && /invalid or expired team session/i.test(errStr);
+  if (payload.ok === true || alreadyCleared) {
     await invalidateCachedTeamAuth({
       tid: resolvedTid,
       emails: cleanEmail ? [cleanEmail] : [],
@@ -1212,9 +1262,10 @@ export async function clearTeamDeviceLock(
   }
   return {
     ok: payload.ok === true,
+    alreadyCleared,
     tid: resolvedTid,
     team: String(payload.team || '').trim(),
-    error: payload.error ? String(payload.error) : undefined,
+    error: errStr || undefined,
   };
 }
 
@@ -1401,6 +1452,7 @@ export async function retrieveAndCacheStarterPackOnLogin(params: {
   sessionId: string;
   sessionToken?: string;
   epoch: number;
+  catalogVersion?: number;
   forceRefresh?: boolean;
 }): Promise<{
   summaries: PuzzleSummary[];
@@ -1433,6 +1485,7 @@ export async function retrieveAndCacheStarterPackOnLogin(params: {
                 sessionId: params.sessionId,
                 sessionToken: params.sessionToken,
                 epoch: meta.epoch,
+                catalogVersion: meta.catalogVersion,
                 forceRefresh: true,
               });
             }
@@ -1474,7 +1527,11 @@ export async function retrieveAndCacheStarterPackOnLogin(params: {
       let fetchedPuzzles: Puzzle[] = [];
       let fetchedMemes: MemeEntry[] = [];
       let resolvedEpoch = targetEpoch;
-      let resolvedVersion = existingMeta?.catalogVersion || 1;
+      const minCatalogVersion = Math.max(
+        existingMeta?.catalogVersion || 1,
+        Math.floor(params.catalogVersion || 0)
+      );
+      let resolvedVersion = minCatalogVersion;
       let starterOnly = true;
       let source: 'edge-cache' | 'supabase' = 'supabase';
 
@@ -1488,7 +1545,7 @@ export async function retrieveAndCacheStarterPackOnLogin(params: {
         if (!Array.isArray(data.puzzles) || data.puzzles.length === 0) return false;
         const payloadEpoch = Math.max(1, Number(data.epoch || targetEpoch));
         const payloadVersion = Math.max(1, Number(data.catalogVersion || 1));
-        if (payloadEpoch < targetEpoch || (payloadEpoch === targetEpoch && payloadVersion < resolvedVersion)) {
+        if (payloadEpoch < targetEpoch || (payloadEpoch === targetEpoch && payloadVersion < minCatalogVersion)) {
           return false;
         }
         resolvedEpoch = payloadEpoch;
@@ -1706,7 +1763,8 @@ export async function preloadLinkedPuzzlePool(params: {
       let resolvedEpoch = targetEpoch;
       let resolvedVersion = Math.max(
         1,
-        params.catalogVersion || existingMeta?.catalogVersion || 1
+        existingMeta?.catalogVersion || 1,
+        Math.floor(params.catalogVersion || 0)
       );
       let fetchedPuzzles: Puzzle[] = [];
       let isPartial = true;
@@ -1829,6 +1887,9 @@ export async function preloadLinkedPuzzlePool(params: {
                     }
                   }
                   break;
+                }
+                if (/unauthorized team session/i.test(String(rpcRes.error.message || '')) && cleanTid) {
+                  emitTeamSessionRevoked(cleanTid);
                 }
                 recordSupabaseCallFailure(
                   Date.now() - startedAt,
@@ -2192,7 +2253,6 @@ export interface SavedGameState {
   currentMissionLevel: string;
   currentLanguage: LanguageCode;
   sessionId: string;
-  score?: number;
   tabSwitchCount: number;
   currentPuzzleId: number | null;
   lastSolveExit?: boolean;
@@ -2326,8 +2386,8 @@ export function clearActiveTeamSession(
     activeTeamSessionTokens.clear();
     activeTeamSessionIds.clear();
   }
-  if (options?.scrubPersistentAuth !== false && cleanTid) {
-    void scrubPersistedTeamAuth(cleanTid);
+  if (options?.scrubPersistentAuth !== false) {
+    void scrubPersistedTeamAuth(cleanTid || undefined);
   }
 }
 
@@ -2878,7 +2938,7 @@ function toNumericLevel(levelNum: number | string | undefined, mission?: string)
 async function dispatchRegistrationRecordToSupabase(
   reg: CachedRegistrationRecord,
   _teamProgress: TeamProgressDoc,
-  sessionToken = reg.sessionToken || ''
+  sessionToken?: string
 ): Promise<{
   epoch: number;
   teamState: Partial<TeamProgressDoc> | null;
@@ -2887,6 +2947,14 @@ async function dispatchRegistrationRecordToSupabase(
   if (!client || !isBrowserOnline()) {
     throw new Error('Offline — registration saved locally in IndexedDB and queued for sync.');
   }
+
+  const cleanTid = String(reg.tid || '').trim().toUpperCase();
+  const effectiveSessionId = (cleanTid && activeTeamSessionIds.get(cleanTid)) || reg.sessionId;
+  const effectiveSessionToken =
+    sessionToken ||
+    (cleanTid ? activeTeamSessionTokens.get(cleanTid) || '' : '') ||
+    reg.sessionToken ||
+    '';
 
   // 1. Prefer idempotent PostgreSQL RPC with 1 jittered retry and AbortController cancellation (skip if known unmigrated)
   if (!unavailableRpcs.has('sync_registration_record')) {
@@ -2910,9 +2978,9 @@ async function dispatchRegistrationRecordToSupabase(
                   p_email: reg.email,
                   p_mission: reg.mission,
                   p_language: toFirestoreLanguage(reg.language),
-                  p_session_id: reg.sessionId,
+                  p_session_id: effectiveSessionId,
                   p_client_epoch: reg.epoch,
-                  p_session_token: sessionToken,
+                  p_session_token: effectiveSessionToken,
                 })
                 .abortSignal(signal),
             rpcTimeoutMs,
@@ -2948,6 +3016,9 @@ async function dispatchRegistrationRecordToSupabase(
             if (isRpcMissingError(rpcRes.error)) {
               markRpcUnavailable('sync_registration_record');
               break;
+            }
+            if (/unauthorized team session/i.test(String(rpcRes.error.message || '')) && reg.tid) {
+              emitTeamSessionRevoked(reg.tid);
             }
             recordSupabaseCallFailure(
               Date.now() - startedAt,
@@ -3070,7 +3141,7 @@ export async function submitAndSyncRegistration(params: {
     language: params.language,
     mission: cleanMission,
     sessionId: params.sessionId,
-    sessionToken: params.sessionToken,
+    sessionToken: params.sessionToken || activeTeamSessionTokens.get(cleanTid) || '',
     epoch: localEpoch,
     isValidated: true,
     status: 'pending',
@@ -3696,12 +3767,12 @@ export async function recordPuzzleSolveToDb(params: {
     Math.max(0, Number(params.maxWrongPenaltyPercent ?? getGameplayConfig().maxWrongPenaltyPercent ?? 100))
   );
   const maxWrongPenaltyCap = Math.round(rawPoints * (maxWrongPct / 100) * 100) / 100;
-  const rawWrongPenaltyTotal = Math.round(wrongAttempts * (rawPoints / 20) * 100) / 100;
+  const rawWrongPenaltyTotal = Math.round(wrongAttempts * (rawPoints / 50) * 100) / 100;
   const wrongPenaltyTotal = Math.min(maxWrongPenaltyCap, rawWrongPenaltyTotal);
   const repeatPenaltyTotal = Math.round(rawPoints * 100) / 100;
   const exitPenaltyTotal = Math.round(rawPoints * 3 * 100) / 100;
   // Strict priority (only ONE penalty applies, no stacking):
-  // Exit Bypass (-3x) > Repeat Solve (-1x) > Wrong Answer (-5% per wrong attempt)
+  // Exit Bypass (-3x, requires score >= 3x) > Repeat Solve (-1x) > Wrong Answer (-2% per wrong attempt until 0)
   const pointsEarned = isExit || params.repeat ? 0 : rawPoints;
   const pointsLost = isExit
     ? exitPenaltyTotal
@@ -4791,7 +4862,9 @@ function getStoredAdminCredentials(passwordOverride?: string): { email: string; 
     ) {
       return { email: activeAdminCredentials.email, password: activeAdminCredentials.sessionToken };
     }
-    const password = overridePass || activeAdminCredentials.password;
+    // Never forward a stale/revoked adm_ token from React state once activeAdminCredentials.sessionToken was cleared
+    const safeOverridePass = overridePass.startsWith('adm_') ? '' : overridePass;
+    const password = safeOverridePass || activeAdminCredentials.password;
     if (password) {
       return { email: activeAdminCredentials.email, password };
     }
@@ -6501,7 +6574,13 @@ export async function reportTeamTabSwitchBlock(params: {
       8000,
       'report_team_tab_switch_block'
     );
-    if (rpcRes.error || !rpcRes.data || typeof rpcRes.data !== 'object') {
+    if (rpcRes.error) {
+      if (/unauthorized team session/i.test(String(rpcRes.error.message || ''))) {
+        emitTeamSessionRevoked(cleanTid);
+      }
+      return { ok: false, blocked: false, tabSwitchLimit: 0 };
+    }
+    if (!rpcRes.data || typeof rpcRes.data !== 'object') {
       return { ok: false, blocked: false, tabSwitchLimit: 0 };
     }
     const payload = rpcRes.data as { ok?: boolean; blocked?: boolean; tabSwitchLimit?: number };

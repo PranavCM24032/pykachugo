@@ -15,10 +15,10 @@
 - **Steps:** Evaluate `'overall'` and `'level'` configurations across puzzle levels `1..3` and mission codes `'L1_FIRE'`, `'L2_GHOST'`, `'L3_PIKACHU'`, plus out-of-bounds clamping (`-5`, `150`).
 - **Expected:** Limits clamp cleanly to `[0, 99]`; `'overall'` returns overall limit everywhere; `'level'` picks `l1`/`l2`/`l3` accurately with `0` meaning penalty-only (no auto-block).
 
-### TC-GAME-04: Server Scoring Precedence (Exit `-3x`, Repeat `-1x`, Wrong Attempt `-5%`)
+### TC-GAME-04: Server Scoring Precedence (Exit `-3x` Requires `3x` Score, Repeat `-1x`, Wrong Attempt `-2%` Until `0`)
 - **Preconditions:** `sync_submission_batch` in `supabase/schema.sql` and scoring logic in `src/App.tsx`.
-- **Steps:** Inspect SQL batch processor rules for `EXITT`, `REPEAT_ENTRY` anchor (`_rep_`), and normal solve `ROUND(points / 20.0, 2)` deduction.
-- **Expected:** `EXITT` bypasses repeat/wrong stacking and deducts `3 * points` (adjusting `+v_existing_lost`); repeat entries reuse `_rep_` anchor so net deduction is `-1 * points`; normal wrong penalties cap at `points`.
+- **Steps:** Inspect SQL batch processor rules for `EXITT` (`score >= 3x`, blocked on mini/end celebration), `REPEAT_ENTRY` anchor (`_rep_`), and normal solve `ROUND(points / 50.0, 2)` deduction capped at `points`.
+- **Expected:** `EXITT` requires score >= `3 * points`, is disabled on mini/end celebrations, and deducts `3 * points`; repeat entries deduct `-1 * points` cleanly; normal wrong penalties deduct `2%` per wrong attempt capped at `points` (until puzzle gain reaches `0`).
 
 ### TC-GAME-05: Negative Signed Scores Without Zero Clamping
 - **Preconditions:** `api/restore-state.ts`, `supabase/schema.sql` (`team_progress.score`), and `src/App.tsx`.

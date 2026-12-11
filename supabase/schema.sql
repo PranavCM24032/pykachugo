@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS public.puzzles (
   tab_switch_penalty_seconds INTEGER NOT NULL DEFAULT 15 CHECK (tab_switch_penalty_seconds >= 0),
   pokemon_id BIGINT NOT NULL DEFAULT 25,
   pokemon_name TEXT NOT NULL DEFAULT 'Pikachu',
-  attack_id INTEGER CHECK (attack_id IS NULL OR (attack_id >= 1 AND attack_id <= 32)),
+  attack_id INTEGER CHECK (attack_id IS NULL OR (attack_id >= 1 AND attack_id <= 36)),
   reveal_mode TEXT CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'end_celebration')),
   answer_digest TEXT,
   start_code_digest TEXT,
@@ -184,7 +184,35 @@ ALTER TABLE public.puzzles
   ADD COLUMN IF NOT EXISTS start_code_digest TEXT;
 
 ALTER TABLE public.puzzles
-  ADD COLUMN IF NOT EXISTS attack_id INTEGER CHECK (attack_id IS NULL OR (attack_id >= 1 AND attack_id <= 32));
+  ADD COLUMN IF NOT EXISTS attack_id INTEGER CHECK (attack_id IS NULL OR (attack_id >= 1 AND attack_id <= 36));
+
+DO $$
+DECLARE
+  v_cname TEXT;
+BEGIN
+  FOR v_cname IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.puzzles'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ~* 'attack_id'
+      AND pg_get_constraintdef(oid) !~* '36'
+  LOOP
+    EXECUTE format('ALTER TABLE public.puzzles DROP CONSTRAINT IF EXISTS %I', v_cname);
+  END LOOP;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'public.puzzles'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ~* 'attack_id'
+      AND pg_get_constraintdef(oid) ~* '36'
+  ) THEN
+    ALTER TABLE public.puzzles
+      ADD CONSTRAINT puzzles_attack_id_check
+      CHECK (attack_id IS NULL OR (attack_id >= 1 AND attack_id <= 36));
+  END IF;
+END $$;
 
 ALTER TABLE public.puzzles
   ADD COLUMN IF NOT EXISTS reveal_mode TEXT CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'end_celebration'));
@@ -635,6 +663,12 @@ DECLARE
   v_device_id TEXT := LEFT(LOWER(TRIM(COALESCE(p_device_id, ''))), 128);
   v_token TEXT;
   v_tid TEXT;
+  v_epoch INTEGER := 1;
+  v_limit INTEGER := 0;
+  v_limits JSONB := '{"mode":"overall","overall":0,"l1":0,"l2":0,"l3":0}'::JSONB;
+  v_tab_switches INTEGER := 0;
+  v_has_progress BOOLEAN := FALSE;
+  v_tp RECORD;
 BEGIN
   IF v_email = '' OR v_key = '' THEN
     RETURN jsonb_build_object('authorized', FALSE, 'reason', 'MISSING_CREDENTIALS');
@@ -778,13 +812,69 @@ BEGIN
     issued_at = EXCLUDED.issued_at,
     expires_at = EXCLUDED.expires_at;
 
+  SELECT
+    GREATEST(1, COALESCE(epoch, 1)),
+    GREATEST(0, COALESCE(tab_switch_limit, 0)),
+    COALESCE(
+      tab_switch_limits,
+      jsonb_build_object(
+        'mode', 'overall',
+        'overall', GREATEST(0, COALESCE(tab_switch_limit, 0)),
+        'l1', 0,
+        'l2', 0,
+        'l3', 0
+      )
+    )
+  INTO v_epoch, v_limit, v_limits
+  FROM public.game_meta
+  WHERE id = 1;
+
+  SELECT
+    COALESCE(tp.tab_switches, 0) AS tab_switches,
+    COALESCE(tp.score, 0) AS score,
+    tp.solved,
+    tp.hints_used,
+    COALESCE(tp.state_version, 1) AS state_version,
+    COALESCE(tp.starter_root_id, 0) AS starter_root_id,
+    COALESCE(tp.current_puzzle, 0) AS current_puzzle
+  INTO v_tp
+  FROM public.team_progress tp
+  WHERE tp.tid = v_tid
+    AND tp.epoch = v_epoch
+  LIMIT 1;
+
+  IF FOUND THEN
+    v_tab_switches := GREATEST(0, COALESCE(v_tp.tab_switches, 0));
+    v_has_progress :=
+      COALESCE(v_tp.score, 0) <> 0
+      OR COALESCE(ARRAY_LENGTH(v_tp.solved, 1), 0) > 0
+      OR COALESCE(ARRAY_LENGTH(v_tp.hints_used, 1), 0) > 0
+      OR v_tab_switches > 0
+      OR COALESCE(v_tp.state_version, 1) > 1
+      OR COALESCE(v_tp.starter_root_id, 0) > 0
+      OR COALESCE(v_tp.current_puzzle, 0) > 0;
+  ELSE
+    v_has_progress := EXISTS (
+      SELECT 1
+      FROM public.puzzle_logs pl
+      WHERE pl.tid = v_tid
+        AND pl.epoch = v_epoch
+      LIMIT 1
+    );
+  END IF;
+
   RETURN jsonb_build_object(
     'authorized', TRUE,
     'tid', v_tid,
     'team', TRIM(v_team.team),
     'email', v_email,
     'sessionId', v_session_id,
-    'sessionToken', v_token
+    'sessionToken', v_token,
+    'epoch', v_epoch,
+    'tabSwitchLimit', v_limit,
+    'tabSwitchLimits', v_limits,
+    'tabSwitches', v_tab_switches,
+    'hasProgress', v_has_progress
   );
 END;
 $$;
@@ -1778,11 +1868,20 @@ BEGIN
         v_existing_lost := COALESCE(v_existing_lost, 0);
         v_existing_wrong := COALESCE(v_existing_wrong, 0);
 
+        IF v_is_exit AND (
+          CASE WHEN v_same_epoch THEN COALESCE(v_prog.score, 0) ELSE 0::NUMERIC END
+        ) < ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC * 3.0, 2) THEN
+          v_results := v_results || jsonb_build_object(
+            'submissionId', v_sub_id, 'ok', FALSE, 'error', 'EXITT requires at least 3x puzzle points'
+          );
+          CONTINUE;
+        END IF;
+
         v_wrong_attempts := GREATEST(
           v_existing_wrong,
           LEAST(10000, GREATEST(0, COALESCE((v_item->>'wrongAttempts')::INTEGER, 0)))
         );
-        v_unit_penalty := ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 20.0, 2);
+        v_unit_penalty := ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 50.0, 2);
         v_total_lost := CASE
           WHEN v_is_exit THEN ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC * 3.0, 2)
           WHEN v_is_repeat THEN GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC(10,2)
@@ -1974,7 +2073,7 @@ BEGIN
           'totalSolveSeconds', v_next_solve_seconds
         );
       ELSE
-        -- Telemetry / Repeat Entry (-1x) / Wrong Attempt (points / 20 deduction) / Penalty / Hint / Abandon event
+        -- Telemetry / Repeat Entry (-1x) / Wrong Attempt (points / 50 deduction) / Penalty / Hint / Abandon event
         v_lvl_tag := COALESCE(NULLIF(UPPER(v_item->>'levelTag'), ''), 'L1');
         v_anchor_id := COALESCE(
           NULLIF(v_item->>'logId', ''),
@@ -2063,7 +2162,7 @@ BEGIN
             v_existing_lost := COALESCE(v_existing_lost, 0);
             v_existing_wrong := COALESCE(v_existing_wrong, 0);
             v_wrong_attempts := GREATEST(v_existing_wrong, v_wrong_attempts);
-            v_unit_penalty := ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 20.0, 2);
+            v_unit_penalty := ROUND(GREATEST(0, COALESCE(v_puzzle.points, 0))::NUMERIC / 50.0, 2);
 
             IF v_starter_unlocked IS NULL THEN
               SELECT ARRAY(
@@ -3247,7 +3346,7 @@ BEGIN
       GREATEST(0::BIGINT, COALESCE((v_item->>'pokemon_id')::BIGINT, 25::BIGINT)),
       COALESCE(NULLIF(TRIM(v_item->>'pokemon_name'), ''), 'Pikachu'),
       CASE
-        WHEN COALESCE((v_item->>'attack_id')::INTEGER, 0) BETWEEN 1 AND 32
+        WHEN COALESCE((v_item->>'attack_id')::INTEGER, 0) BETWEEN 1 AND 36
         THEN (v_item->>'attack_id')::INTEGER
         ELSE NULL
       END,
@@ -3697,8 +3796,6 @@ BEGIN
   DELETE FROM public.team_sessions
   WHERE tid = v_tid;
 
-  PERFORM public._admin_bump_catalog_ver();
-
   RETURN jsonb_build_object('ok', TRUE, 'tid', v_tid, 'team', v_team_name);
 END;
 $$;
@@ -3898,8 +3995,6 @@ BEGIN
   DELETE FROM public.team_sessions
   WHERE tid = v_tid;
 
-  PERFORM public._admin_bump_catalog_ver();
-
   RETURN jsonb_build_object(
     'ok', TRUE,
     'blocked', TRUE,
@@ -3980,8 +4075,6 @@ BEGIN
       AND tab_switches > 0;
   END IF;
 
-  PERFORM public._admin_bump_catalog_ver();
-
   RETURN jsonb_build_object(
     'ok', TRUE,
     'tid', v_tid,
@@ -4037,8 +4130,6 @@ BEGIN
     tab_switch_limit = EXCLUDED.tab_switch_limit,
     tab_switch_limits = EXCLUDED.tab_switch_limits,
     updated_at = NOW();
-
-  PERFORM public._admin_bump_catalog_ver();
 
   RETURN jsonb_build_object(
     'ok', TRUE,
