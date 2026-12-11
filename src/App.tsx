@@ -4448,7 +4448,6 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         visibleBottomEdge: vvOffsetTop + vvHeight,
         scale: 1,
         shellUnscaledHeight: shellH,
-        currentPanY: activePanY,
       });
 
       activePanY = panY;
