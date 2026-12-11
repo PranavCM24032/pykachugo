@@ -4425,6 +4425,24 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       }
 
       const kbdDiff = idleViewportHeight - vvHeight;
+      // Keep the login screen in place; scroll only its focused field into the
+      // visible part of the CRT while the keyboard is open.
+      if (currentStep === 1) {
+        if (viewport.hasAttribute('data-kbd-active')) resetPan();
+        if (kbdDiff >= 110 && focused instanceof HTMLElement) {
+          const flowStep = focused.closest<HTMLElement>('.flow-step');
+          if (flowStep) {
+            scrollFocusedInputIntoView(
+              focused,
+              flowStep,
+              vvOffsetTop,
+              vvOffsetTop + vvHeight
+            );
+          }
+        }
+        return;
+      }
+
       if (kbdDiff < 110) {
         idleViewportHeight = Math.max(idleViewportHeight, vvHeight);
         if (viewport.hasAttribute('data-kbd-active')) {
@@ -4446,8 +4464,11 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       if (focused instanceof HTMLElement) {
         const flowStep = focused.closest<HTMLElement>('.flow-step');
         if (flowStep) {
+          const visibleControl = focused.id === 'puzzleAnswer'
+            ? focused.closest<HTMLElement>('#answerForm') || focused
+            : focused;
           scrollFocusedInputIntoView(
-            focused,
+            visibleControl,
             flowStep,
             vvOffsetTop,
             vvOffsetTop + vvHeight
@@ -4483,7 +4504,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       viewport.removeEventListener('focusout', onFocusOut);
       resetPan();
     };
-  }, []);
+  }, [currentStep]);
 
   return (
     <MotionConfig reducedMotion="user">

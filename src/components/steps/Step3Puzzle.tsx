@@ -113,11 +113,11 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
             <div className="order-1 flex items-center justify-start min-w-0">
               <span
                 id="puzzlePointsBadge"
-                title={`Puzzle points: +${formatPoints(puzzlePointsValue)}`}
-                aria-label={`Puzzle points: plus ${formatPoints(puzzlePointsValue)}`}
+                title={`Puzzle points: +${Math.round(puzzlePointsValue)}`}
+                aria-label={`Puzzle points: plus ${Math.round(puzzlePointsValue)}`}
                 className="inline-flex items-center whitespace-nowrap shrink-0 select-none text-[length:var(--hud-font-size)] font-bold font-mono tabular-nums text-emerald-400 leading-none"
               >
-                +{formatPoints(puzzlePointsValue)} PTS
+                +{Math.round(puzzlePointsValue)}
               </span>
             </div>
             <div className="order-3 flex items-center justify-start min-w-0">
