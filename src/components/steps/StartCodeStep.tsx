@@ -87,7 +87,6 @@ export const StartCodeStep: React.FC<StartCodeStepProps> = ({
 
         <form
           id="unlockForm"
-          data-kbd-pan-target="panel"
           onSubmit={onSubmit}
           className="player-cta-width"
         >

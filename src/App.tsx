@@ -97,8 +97,8 @@ import {
 } from './utils/revealMode';
 import { formatPoints } from './utils/formatPoints';
 import {
-  computeMobileKeyboardPan,
   isEditableMobileInput,
+  scrollFocusedInputIntoView,
 } from './utils/mobileKeyboardPan';
 import {
   preloadGameAssets,
@@ -4388,7 +4388,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         )
       : 0;
 
-  // Keep Pokédex un-squished and cleanly panned above the soft keyboard on real mobile devices
+  // Keep the shell full-size and give the screen a keyboard-sized scroll area on mobile.
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const viewport = viewportRef.current;
@@ -4397,17 +4397,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
     let idleViewportHeight = window.visualViewport?.height || window.innerHeight;
     let idleShellHeight = shell.getBoundingClientRect().height || window.innerHeight;
-    let activePanY = 0;
-    let activeKeyboardPanTarget: HTMLElement | null = null;
     let rafId: number | null = null;
 
     const resetPan = () => {
-      activePanY = 0;
-      activeKeyboardPanTarget?.style.removeProperty('--panel-kbd-pan-y');
-      activeKeyboardPanTarget = null;
       viewport.removeAttribute('data-kbd-active');
       viewport.style.removeProperty('--kbd-shell-h');
-      viewport.style.removeProperty('--kbd-pan-y');
+      viewport.style.removeProperty('--kbd-crt-height');
     };
 
     const syncRealMobileKeyboard = () => {
@@ -4422,7 +4417,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
       if (!hasInputFocus) {
         idleViewportHeight = Math.max(window.innerHeight, vvHeight);
-        if (activePanY !== 0 || viewport.hasAttribute('data-kbd-active')) {
+        if (viewport.hasAttribute('data-kbd-active')) {
           resetPan();
         }
         idleShellHeight = shell.getBoundingClientRect().height || idleShellHeight;
@@ -4432,7 +4427,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       const kbdDiff = idleViewportHeight - vvHeight;
       if (kbdDiff < 110) {
         idleViewportHeight = Math.max(idleViewportHeight, vvHeight);
-        if (activePanY !== 0 || viewport.hasAttribute('data-kbd-active')) {
+        if (viewport.hasAttribute('data-kbd-active')) {
           resetPan();
         }
         idleShellHeight = shell.getBoundingClientRect().height || idleShellHeight;
@@ -4442,32 +4437,22 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       const shellH = Math.max(idleShellHeight, 480);
       viewport.setAttribute('data-kbd-active', 'on');
       viewport.style.setProperty('--kbd-shell-h', `${Math.round(shellH)}px`);
+      const crtContainer = shell.querySelector<HTMLElement>('.crt-container');
+      if (!crtContainer) return;
+      const crtTop = crtContainer.getBoundingClientRect().top;
+      const availableCrtHeight = Math.max(180, vvOffsetTop + vvHeight - crtTop - 8);
+      viewport.style.setProperty('--kbd-crt-height', `${Math.round(availableCrtHeight)}px`);
 
-      const keyboardPanel =
-        focused instanceof HTMLElement
-          ? focused.closest<HTMLElement>('[data-kbd-pan-target="panel"]')
-          : null;
-      if (activeKeyboardPanTarget && activeKeyboardPanTarget !== keyboardPanel) {
-        activeKeyboardPanTarget.style.removeProperty('--panel-kbd-pan-y');
-      }
-      activeKeyboardPanTarget = keyboardPanel;
-
-      const { panY } = computeMobileKeyboardPan({
-        viewportEl: viewport,
-        shellEl: shell,
-        focusedEl: keyboardPanel || (focused as HTMLElement),
-        visibleTopEdge: vvOffsetTop,
-        visibleBottomEdge: vvOffsetTop + vvHeight,
-        scale: 1,
-        shellUnscaledHeight: shellH,
-      });
-
-      activePanY = panY;
-      if (keyboardPanel) {
-        viewport.style.setProperty('--kbd-pan-y', '0px');
-        keyboardPanel.style.setProperty('--panel-kbd-pan-y', `${panY}px`);
-      } else {
-        viewport.style.setProperty('--kbd-pan-y', `${panY}px`);
+      if (focused instanceof HTMLElement) {
+        const flowStep = focused.closest<HTMLElement>('.flow-step');
+        if (flowStep) {
+          scrollFocusedInputIntoView(
+            focused,
+            flowStep,
+            vvOffsetTop,
+            vvOffsetTop + vvHeight
+          );
+        }
       }
     };
 
