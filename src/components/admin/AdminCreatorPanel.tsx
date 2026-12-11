@@ -30,6 +30,7 @@ import {
   getRevealModeMeta,
   resolveEffectiveRevealMode,
 } from '../../utils/revealMode';
+import { formatPoints } from '../../utils/formatPoints';
 import type { RevealMode } from '../../types/game';
 import { SITE_URL as QR_BASE_URL } from '../../services/siteUrl';
 import type { QrTargetItem } from './QrCodeModal';
@@ -2341,7 +2342,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
                 title: `P${p.id} · ${p.linkid}`,
                 idLabel: `P${p.id}`,
                 subtitle: p.locationClue || 'Campus Signal Node',
-                badgeText: `Level ${p.level} · ${p.points} pts`,
+                badgeText: `Level ${p.level} · ${formatPoints(p.points)} pts`,
                 pokemonId: p.pokemonId ?? 25,
               })
             }
@@ -2745,7 +2746,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
                       </span>
                     </td>
                     <td className="py-3 px-4 font-mono tabular-nums text-right text-slate-300">
-                      {p.points}
+                      {formatPoints(p.points)}
                     </td>
                     <td className="py-3 px-4 font-mono text-emerald-400">{p.answer}</td>
                     <td className="py-3 px-4 text-right">
@@ -2759,7 +2760,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
                               title: `P${p.id} · ${p.linkid}`,
                               idLabel: `P${p.id}`,
                               subtitle: p.locationClue || 'Campus Signal Node',
-                              badgeText: `Level ${p.level} · ${p.points} pts`,
+                              badgeText: `Level ${p.level} · ${formatPoints(p.points)} pts`,
                               pokemonId: p.pokemonId ?? 25,
                             })
                           }

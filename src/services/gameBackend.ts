@@ -25,6 +25,7 @@ import { normalizeRevealMode } from '../utils/revealMode';
 import { MAX_ATTACK_ID } from '../utils/elementResolver';
 import {
   claimReadySubmissionsBatchIdb,
+  clearAllLocalCacheIdb,
   clearEpochProgressInIdb,
   deleteRegistrationRecordIdb,
   deleteSessionStateIdb,
@@ -2803,6 +2804,7 @@ export function wipeAllLocalGameStorage(
     localStorage.removeItem(STORAGE_KEYS.pendingSyncQueue);
     localStorage.removeItem(STORAGE_KEYS.teamsCache);
     localStorage.removeItem(STORAGE_KEYS.catalogCache);
+    localStorage.removeItem(STORAGE_KEYS.adminsCache);
     localStorage.removeItem(STORAGE_KEYS.signedOutLock);
     localStorage.removeItem(STORAGE_KEYS.signedOutResume);
     if (clearSessionIdentity || includeCatalogOverrides) {
@@ -5594,10 +5596,7 @@ export async function adminResetAllData(
   }
 
   wipeAllLocalGameStorage(nextEpoch, clearCustomCatalog, true);
-  await Promise.all([
-    clearEpochProgressInIdb(nextEpoch, clearCustomCatalog, true),
-    invalidateCatalogCacheIdb(),
-  ]);
+  await clearAllLocalCacheIdb();
   await refreshSyncStatus();
   return nextEpoch;
 }

@@ -3686,7 +3686,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     }
     if (isExit && !isExitScoreEligible(currentPuzzle, scoreRef.current)) {
       const requiredScore = Math.round(Math.max(0, Number(currentPuzzle.points || 0)) * 3 * 100) / 100;
-      showToast(`EXITT requires ${requiredScore} pts`, 'error');
+      showToast(`EXITT requires ${formatPoints(requiredScore)} pts`, 'error');
       setAnswerValue('');
       return;
     }
@@ -3843,14 +3843,14 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
     if (isExit) {
       playSound('penalty', 0.3);
-      showToast(`PUZZLE EXITED: ${pointsDelta} pts`, 'error');
+      showToast(`PUZZLE EXITED: ${formatPoints(pointsDelta)} pts`, 'error');
     } else {
       playSound('victory');
       if (!repeat) {
         showToast(
           wrongPenalty > 0
-            ? `SIGNAL DECRYPTED! +${pointsDelta} pts (-${wrongPenalty} wrong)`
-            : `SIGNAL DECRYPTED! +${pointsDelta} pts`,
+            ? `SIGNAL DECRYPTED! +${formatPoints(pointsDelta)} pts (-${wrongPenalty} wrong)`
+            : `SIGNAL DECRYPTED! +${formatPoints(pointsDelta)} pts`,
           'success'
         );
       }
@@ -4398,13 +4398,13 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     let idleViewportHeight = window.visualViewport?.height || window.innerHeight;
     let idleShellHeight = shell.getBoundingClientRect().height || window.innerHeight;
     let activePanY = 0;
-    let activeManualPanTarget: HTMLElement | null = null;
+    let activeKeyboardPanTarget: HTMLElement | null = null;
     let rafId: number | null = null;
 
     const resetPan = () => {
       activePanY = 0;
-      activeManualPanTarget?.style.removeProperty('--manual-kbd-pan-y');
-      activeManualPanTarget = null;
+      activeKeyboardPanTarget?.style.removeProperty('--panel-kbd-pan-y');
+      activeKeyboardPanTarget = null;
       viewport.removeAttribute('data-kbd-active');
       viewport.style.removeProperty('--kbd-shell-h');
       viewport.style.removeProperty('--kbd-pan-y');
@@ -4443,19 +4443,19 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       viewport.setAttribute('data-kbd-active', 'on');
       viewport.style.setProperty('--kbd-shell-h', `${Math.round(shellH)}px`);
 
-      const manualPanel =
+      const keyboardPanel =
         focused instanceof HTMLElement
-          ? focused.closest<HTMLElement>('[data-kbd-pan-target="manual-panel"]')
+          ? focused.closest<HTMLElement>('[data-kbd-pan-target="panel"]')
           : null;
-      if (activeManualPanTarget && activeManualPanTarget !== manualPanel) {
-        activeManualPanTarget.style.removeProperty('--manual-kbd-pan-y');
+      if (activeKeyboardPanTarget && activeKeyboardPanTarget !== keyboardPanel) {
+        activeKeyboardPanTarget.style.removeProperty('--panel-kbd-pan-y');
       }
-      activeManualPanTarget = manualPanel;
+      activeKeyboardPanTarget = keyboardPanel;
 
       const { panY } = computeMobileKeyboardPan({
         viewportEl: viewport,
         shellEl: shell,
-        focusedEl: manualPanel || (focused as HTMLElement),
+        focusedEl: keyboardPanel || (focused as HTMLElement),
         visibleTopEdge: vvOffsetTop,
         visibleBottomEdge: vvOffsetTop + vvHeight,
         scale: 1,
@@ -4463,9 +4463,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       });
 
       activePanY = panY;
-      if (manualPanel) {
+      if (keyboardPanel) {
         viewport.style.setProperty('--kbd-pan-y', '0px');
-        manualPanel.style.setProperty('--manual-kbd-pan-y', `${panY}px`);
+        keyboardPanel.style.setProperty('--panel-kbd-pan-y', `${panY}px`);
       } else {
         viewport.style.setProperty('--kbd-pan-y', `${panY}px`);
       }

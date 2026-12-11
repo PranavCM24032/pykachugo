@@ -17,6 +17,7 @@ import { getBadgeUrl, getPokemonArtworkUrl } from '../../services/gameBackend';
 import type { Puzzle } from '../../types/game';
 import { isEndRevealPuzzle, isExitAllowedForPuzzle, resolveEffectiveRevealMode } from '../../utils/revealMode';
 import { isSoftwareWebGl } from '../../utils/webglCapabilities';
+import { formatPoints } from '../../utils/formatPoints';
 import {
   BALL_DROP_1_S,
   BALL_DROP_2_S,
@@ -132,7 +133,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     if (repeatPenaltyToastKeyRef.current === toastKey) return;
 
     repeatPenaltyToastKeyRef.current = toastKey;
-    onShowToast(`REPEAT SOLVE: -${repeatPenaltyPoints} PTS DEDUCTED`, 'info');
+    onShowToast(`REPEAT SOLVE: -${formatPoints(repeatPenaltyPoints)} PTS DEDUCTED`, 'info');
   }, [active, onShowToast, puzzle, repeatPenaltyPoints, revealKey, shouldRunExitReveal]);
 
   const miniBadgeUrl =

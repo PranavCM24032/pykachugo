@@ -99,6 +99,7 @@ import {
 } from '../src/services/core/networkResilience';
 import {
   claimReadySubmissionsBatchIdb,
+  clearAllLocalCacheIdb,
   clearEpochProgressInIdb,
   enqueueSubmissionIdb,
   getCacheDiagnosticsIdb,
@@ -134,6 +135,7 @@ import {
   type CachedSubmissionRecord,
   type Puzzle,
 } from '../src/types/game';
+import { formatPoints } from '../src/utils/formatPoints';
 import {
   KNOWN_LEFT_FACING_POKEMON_IDS,
   KNOWN_RIGHT_FACING_POKEMON_IDS,
@@ -509,6 +511,11 @@ const tests: Record<string, TestFn> = {
   },
 
   'TC-GAME-05': async () => {
+    assert.equal(formatPoints(0), '0.00');
+    assert.equal(formatPoints(7), '7.00');
+    assert.equal(formatPoints(7.126), '7.13');
+    assert.equal(formatPoints(-0.5), '-0.50');
+
     const prevFetch = globalThis.fetch;
     try {
       globalThis.fetch = (async () =>
@@ -1107,9 +1114,18 @@ const tests: Record<string, TestFn> = {
     await setSessionStateIdb('hint_used_keys', ['T01:1']);
     await setSessionStateIdb('unlocked_roots:1', [{ rootId: 1, digest: 'abc' }]);
     await setSessionStateIdb('teams_fallback', [{ tid: 'T01', team: 'Alpha', isBlocked: true }]);
+    await storeStarterCatalogIdb({
+      epoch: 4,
+      catalogVersion: 2,
+      puzzles: [makeSamplePuzzle({ id: 501, linkid: 'RESET_CACHE_501', points: 10 })],
+      memes: [],
+      teamTid: 'T01',
+      isPartialCatalog: true,
+    });
 
     wipeAllLocalGameStorage(5, false, true);
     await clearEpochProgressInIdb(5, false, true);
+    await clearAllLocalCacheIdb();
 
     assert.equal(localStorage.getItem(STORAGE_KEYS.hintState), null);
     assert.equal(localStorage.getItem(STORAGE_KEYS.gameState), null);
@@ -1124,6 +1140,11 @@ const tests: Record<string, TestFn> = {
     assert.equal(await getSessionStateIdb('hint_used_keys'), null);
     assert.equal(await getSessionStateIdb('unlocked_roots:1'), null);
     assert.equal(await getSessionStateIdb('teams_fallback'), null);
+    const cacheAfterReset = await getCacheDiagnosticsIdb();
+    assert.equal(cacheAfterReset.registrationsCount, 0);
+    assert.equal(cacheAfterReset.puzzlesCount, 0);
+    assert.equal(cacheAfterReset.memesCount, 0);
+    assert.equal(cacheAfterReset.pendingSubmissions, 0);
   },
 
   'TC-ADM-08': () => {

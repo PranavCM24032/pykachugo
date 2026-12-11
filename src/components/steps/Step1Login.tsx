@@ -98,6 +98,7 @@ export const Step1Login: React.FC<Step1LoginProps> = ({
           {!showForgotKey ? (
             <form
               id="registrationForm"
+              data-kbd-pan-target="panel"
               onSubmit={onSubmit}
               className="w-full min-w-0 flex flex-col gap-1.5 sm:gap-2"
             >

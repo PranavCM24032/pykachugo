@@ -45,6 +45,7 @@ import {
   type NormalizedAdminLogRow,
   type TeamDeviceLockRow,
 } from '../../services/gameBackend';
+import { formatPoints } from '../../utils/formatPoints';
 import { MAX_ATTACK_ID } from '../../utils/elementResolver';
 import { CustomSelect } from '../ui/CustomSelect';
 import type { CreatorMode } from './AdminCreatorPanel';
@@ -2663,7 +2664,7 @@ export const AdminDashboard: React.FC = () => {
                                         : 'text-slate-500'
                                     }`}
                                   >
-                                    {r.solved > 0 || r.hasPointData || r.pts !== 0 ? r.pts : '-'}
+                                    {r.solved > 0 || r.hasPointData || r.pts !== 0 ? formatPoints(r.pts) : '-'}
                                   </td>
                                 </tr>
                               );
@@ -2843,10 +2844,10 @@ export const AdminDashboard: React.FC = () => {
                                       : 'text-slate-600'
                                   }`}
                                 >
-                                  {isOutcomeWithScore && netPts !== null ? netPts : '-'}
+                                  {isOutcomeWithScore && netPts !== null ? formatPoints(netPts) : '-'}
                                 </td>
                                 <td className="py-2.5 px-3 font-mono tabular-nums text-right text-slate-200 font-medium">
-                                  {lvlData.totalScore || 0}
+                                  {formatPoints(lvlData.totalScore || 0)}
                                 </td>
                                 <td className="py-2.5 px-3 font-mono text-slate-400 truncate max-w-[100px]">
                                   {lvlData.unlockedPuzzles || '-'}

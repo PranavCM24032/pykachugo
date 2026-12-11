@@ -8,6 +8,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import type { Puzzle } from '../../types/game';
+import { formatPoints } from '../../utils/formatPoints';
 import { AdminPokemonPreview } from './AdminPokemonPreview';
 
 interface PuzzleConnectionMapProps {
@@ -560,7 +561,7 @@ export const PuzzleConnectionMap: React.FC<PuzzleConnectionMapProps> = ({
                         P{activeNode.puzzle.id} · {activeNode.puzzle.linkid}
                       </span>
                       <span className="text-xs text-slate-400 font-mono tabular-nums">
-                        L{activeNode.puzzle.level} · {activeNode.puzzle.points} pts
+                        L{activeNode.puzzle.level} · {formatPoints(activeNode.puzzle.points)} pts
                       </span>
                     </div>
                     <p className="text-xs text-slate-300 mt-1">

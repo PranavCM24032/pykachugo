@@ -85,7 +85,12 @@ export const StartCodeStep: React.FC<StartCodeStepProps> = ({
           <p className="hidden text-gray-400 text-[10px] sm:text-xs">Input decryption key to proceed</p>
         </div>
 
-        <form id="unlockForm" onSubmit={onSubmit} className="player-cta-width">
+        <form
+          id="unlockForm"
+          data-kbd-pan-target="panel"
+          onSubmit={onSubmit}
+          className="player-cta-width"
+        >
           <div className="mb-3 sm:mb-4">
             <label className="block text-gray-500 uppercase tracking-widest mb-1 font-bold text-[10px] sm:text-xs">
               Start Key

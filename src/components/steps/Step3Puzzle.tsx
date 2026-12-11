@@ -61,7 +61,7 @@ const PuzzleElapsedTimer = React.memo<{ active: boolean; puzzleStartMs: number }
     }, [active, puzzleStartMs]);
 
     return (
-      <span id="puzzleTimer" className="text-green-500 text-xs sm:text-sm font-mono tabular-nums">
+      <span id="puzzleTimer" className="text-xs sm:text-sm font-mono tabular-nums">
         {formatMMSS(elapsedSeconds)}
       </span>
     );

@@ -149,6 +149,8 @@ export function sha256NormalizedHex(input: unknown): string {
 // ==========================================
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 let memoryFallbackActive = false;
+let fullCacheResetInProgress = false;
+let sessionWriteGeneration = 0;
 const memoryFallbackStores = {
   registrations: new Map<string, CachedRegistrationRecord>(),
   puzzles: new Map<string, StoredPuzzleRow>(),
@@ -1475,7 +1477,8 @@ function setBoundedSessionReadCache(stateKey: string, row: StoredSessionStateRow
 }
 
 export async function getSessionStateIdb<T>(stateKey: string): Promise<T | null> {
-  if (!stateKey) return null;
+  if (!stateKey || fullCacheResetInProgress) return null;
+  const readGeneration = sessionWriteGeneration;
   const cached = sessionStateReadCache.get(stateKey);
   if (cached) {
     sessionStateReadCache.delete(stateKey);
@@ -1484,6 +1487,7 @@ export async function getSessionStateIdb<T>(stateKey: string): Promise<T | null>
   }
 
   const db = await openCacheDb();
+  if (fullCacheResetInProgress || readGeneration !== sessionWriteGeneration) return null;
   if (!db) {
     const hit = memoryFallbackStores.sessionState.get(stateKey);
     if (hit) setBoundedSessionReadCache(stateKey, hit);
@@ -1493,6 +1497,7 @@ export async function getSessionStateIdb<T>(stateKey: string): Promise<T | null>
   const row = await idbReq<StoredSessionStateRow | undefined>(
     tx.objectStore(STORE_SESSION_STATE).get(stateKey)
   );
+  if (fullCacheResetInProgress || readGeneration !== sessionWriteGeneration) return null;
   if (row) {
     setBoundedSessionReadCache(stateKey, row);
     return row.value as T;
@@ -1501,12 +1506,14 @@ export async function getSessionStateIdb<T>(stateKey: string): Promise<T | null>
 }
 
 export async function setSessionStateIdb<T>(stateKey: string, value: T): Promise<void> {
-  if (!stateKey) return;
+  if (!stateKey || fullCacheResetInProgress) return;
+  const writeGeneration = sessionWriteGeneration;
   const row: StoredSessionStateRow = { stateKey, value, updatedAt: Date.now() };
   setBoundedSessionReadCache(stateKey, row);
   pendingSessionWrites.set(stateKey, row);
 
   const db = await openCacheDb();
+  if (fullCacheResetInProgress || writeGeneration !== sessionWriteGeneration) return;
   if (!db) {
     pendingSessionWrites.delete(stateKey);
     memoryFallbackStores.sessionState.set(stateKey, row);
@@ -1517,11 +1524,19 @@ export async function setSessionStateIdb<T>(stateKey: string, value: T): Promise
   const inFlight = sessionWriteFlushers.get(stateKey);
   if (inFlight) {
     await inFlight;
-    if (!pendingSessionWrites.has(stateKey)) return;
+    if (
+      fullCacheResetInProgress ||
+      writeGeneration !== sessionWriteGeneration ||
+      !pendingSessionWrites.has(stateKey)
+    ) return;
   }
 
   const flushTask = (async () => {
     while (pendingSessionWrites.has(stateKey)) {
+      if (fullCacheResetInProgress || writeGeneration !== sessionWriteGeneration) {
+        pendingSessionWrites.delete(stateKey);
+        break;
+      }
       const nextRow = pendingSessionWrites.get(stateKey)!;
       pendingSessionWrites.delete(stateKey);
       const tx = db.transaction(STORE_SESSION_STATE, 'readwrite');
@@ -1682,6 +1697,39 @@ export async function clearEpochProgressInIdb(
     tx.objectStore(STORE_CATALOG_META).clear();
   }
   await idbTxDone(tx);
+}
+
+/** Clear every local cache store without changing locally configured catalog overrides. */
+export async function clearAllLocalCacheIdb(): Promise<void> {
+  fullCacheResetInProgress = true;
+  sessionWriteGeneration += 1;
+  try {
+    await Promise.allSettled(Array.from(sessionWriteFlushers.values()));
+    sessionStateReadCache.clear();
+    pendingSessionWrites.clear();
+    memoryFallbackStores.registrations.clear();
+    memoryFallbackStores.puzzles.clear();
+    memoryFallbackStores.memes.clear();
+    memoryFallbackStores.catalogMeta.clear();
+    memoryFallbackStores.submissions.clear();
+    memoryFallbackStores.sessionState.clear();
+
+    const db = await openCacheDb();
+    if (!db) return;
+    const storeNames = [
+      STORE_REGISTRATIONS,
+      STORE_PUZZLES,
+      STORE_MEMES,
+      STORE_CATALOG_META,
+      STORE_SUBMISSIONS,
+      STORE_SESSION_STATE,
+    ];
+    const tx = db.transaction(storeNames, 'readwrite');
+    storeNames.forEach((storeName) => tx.objectStore(storeName).clear());
+    await idbTxDone(tx);
+  } finally {
+    fullCacheResetInProgress = false;
+  }
 }
 
 export async function getCacheDiagnosticsIdb(): Promise<CacheDiagnostics> {
