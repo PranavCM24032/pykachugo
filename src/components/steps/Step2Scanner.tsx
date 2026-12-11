@@ -598,50 +598,51 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
               MANUAL ENTRY
             </h3>
 
-            <div className="mb-4">
-              <input
-                ref={manualInputRef}
-                type="text"
-                id="manualSignalId"
-                aria-label="Enter Signal ID"
-                value={manualSignal}
-                onChange={(e) => {
-                  if (e.target.value !== manualSignal) playSound('keystroke', 0.14);
-                  setManualSignal(e.target.value);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    handleSubmitManual();
-                  }
-                }}
-                className="w-full bg-[#060a14]/90 border border-slate-700/80 rounded-lg px-3.5 py-3 text-white font-mono text-base sm:text-sm tracking-wider placeholder:text-slate-400 focus:border-blue-500 outline-none uppercase min-h-[44px] transition-colors text-left"
-                placeholder="ENTER SIGNAL ID"
-                autoComplete="off"
-                maxLength={50}
-                autoCapitalize="characters"
-              />
-            </div>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                handleSubmitManual();
+              }}
+            >
+              <div className="mb-4">
+                <input
+                  ref={manualInputRef}
+                  type="text"
+                  id="manualSignalId"
+                  aria-label="Enter Signal ID"
+                  value={manualSignal}
+                  onChange={(e) => {
+                    if (e.target.value !== manualSignal) playSound('keystroke', 0.14);
+                    setManualSignal(e.target.value);
+                  }}
+                  className="w-full bg-[#060a14]/90 border border-slate-700/80 rounded-lg px-3.5 py-3 text-white font-mono text-base sm:text-sm tracking-wider placeholder:text-slate-400 focus:border-blue-500 outline-none uppercase min-h-[44px] transition-colors text-left"
+                  placeholder="ENTER SIGNAL ID"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  maxLength={50}
+                  autoCapitalize="characters"
+                  inputMode="text"
+                  enterKeyHint="go"
+                />
+              </div>
 
-            <div className="flex gap-3 items-stretch">
-              <button
-                type="button"
-                onClick={handleSubmitManual}
-                className="btn-pokedex flex-1 uppercase"
-              >
-                DECODE
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  playSound('cancel', 0.25);
-                  setManualOpen(false);
-                }}
-                className="flex-1 bg-slate-800/75 hover:bg-slate-700/80 border border-slate-700/60 text-slate-300 hover:text-white font-mono uppercase tracking-wider py-3 rounded-lg text-xs sm:text-sm transition-colors min-h-[46px] cursor-pointer"
-              >
-                CANCEL
-              </button>
-            </div>
+              <div className="flex gap-3 items-stretch">
+                <button type="submit" className="btn-pokedex flex-1 uppercase">
+                  DECODE
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    playSound('cancel', 0.25);
+                    setManualOpen(false);
+                  }}
+                  className="flex-1 bg-slate-800/75 hover:bg-slate-700/80 border border-slate-700/60 text-slate-300 hover:text-white font-mono uppercase tracking-wider py-3 rounded-lg text-xs sm:text-sm transition-colors min-h-[46px] cursor-pointer"
+                >
+                  CANCEL
+                </button>
+              </div>
+            </form>
             </div>
           </motion.div>
         </motion.div>

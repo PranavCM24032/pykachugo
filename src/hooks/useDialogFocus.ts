@@ -34,7 +34,7 @@ export function useDialogFocus(
       );
 
     const firstFocus = initialFocusRef?.current || getFocusable()[0] || dialog;
-    firstFocus.focus();
+    firstFocus.focus({ preventScroll: true });
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -68,7 +68,7 @@ export function useDialogFocus(
       inertSiblings.forEach(({ element, wasInert }) => {
         element.inert = wasInert;
       });
-      if (returnFocusTo?.isConnected) returnFocusTo.focus();
+      if (returnFocusTo?.isConnected) returnFocusTo.focus({ preventScroll: true });
     };
   }, [open, dialogRef, initialFocusRef]);
 }
