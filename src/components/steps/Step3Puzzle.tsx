@@ -61,7 +61,7 @@ const PuzzleElapsedTimer = React.memo<{ active: boolean; puzzleStartMs: number }
     }, [active, puzzleStartMs]);
 
     return (
-      <span id="puzzleTimer" className="text-xs sm:text-sm font-mono tabular-nums">
+      <span id="puzzleTimer" className="font-mono tabular-nums">
         {formatMMSS(elapsedSeconds)}
       </span>
     );
@@ -109,39 +109,38 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
     <>
       <div id="step3" className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full w-full min-w-0 overflow-x-hidden`}>
         <div className="flex flex-col h-full w-full min-w-0 relative z-10 p-2 sm:p-3 overflow-x-hidden">
-          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 mb-2 px-1.5 sm:px-2 shrink-0 border-b border-green-500/30 pb-1.5 font-mono min-w-0">
-            <div className="flex items-center justify-start min-w-0">
+          <div className="grid grid-cols-4 items-center gap-x-1 mb-2 px-1.5 sm:px-2 shrink-0 border-b border-green-500/30 pb-1.5 font-mono min-w-0">
+            <div className="order-1 flex items-center justify-start min-w-0">
               <span
                 id="puzzlePointsBadge"
                 title={`Puzzle points: +${formatPoints(puzzlePointsValue)}`}
                 aria-label={`Puzzle points: plus ${formatPoints(puzzlePointsValue)}`}
-                className="inline-flex items-center whitespace-nowrap shrink-0 select-none text-xs sm:text-sm font-bold font-mono tabular-nums text-emerald-400 leading-none"
+                className="inline-flex items-center whitespace-nowrap shrink-0 select-none text-[length:var(--hud-font-size)] font-bold font-mono tabular-nums text-emerald-400 leading-none"
               >
                 +{formatPoints(puzzlePointsValue)} PTS
               </span>
             </div>
-            <div className="flex items-center justify-center shrink-0">
+            <div className="order-3 flex items-center justify-start min-w-0">
               <PuzzleElapsedTimer active={active && Boolean(puzzle)} puzzleStartMs={puzzleStartMs} />
             </div>
-            <div className="flex items-center justify-end gap-1.5 min-w-0">
+            <div className="contents">
               {canUseExit && (
                 <>
                   <span
                     id="puzzleExitBadge"
                     title={`EXITT available (-${formatPoints(exitCostValue)} PTS)`}
                     aria-label={`EXITT available, costs ${formatPoints(exitCostValue)} points`}
-                    className="whitespace-nowrap shrink-0 select-none text-xs sm:text-sm font-bold font-mono tracking-wide text-green-400 leading-none"
+                    className="order-4 justify-self-end whitespace-nowrap shrink-0 select-none text-[length:var(--hud-font-size)] font-bold font-mono tracking-wide text-red-400 leading-none"
                   >
                     EXITT
                   </span>
-                  <span className="text-slate-600 select-none leading-none" aria-hidden="true">·</span>
                 </>
               )}
               <span
                 id="puzzleWrongAttemptsBadge"
                 title={`Wrong attempts: ${safeWrongAttempts}`}
                 aria-label={`Wrong attempts: ${safeWrongAttempts}`}
-                className={`inline-flex items-center whitespace-nowrap shrink-0 select-none text-xs sm:text-sm font-mono tabular-nums leading-none transition-colors ${
+                className={`order-2 justify-self-end inline-flex items-center whitespace-nowrap shrink-0 select-none text-[length:var(--hud-font-size)] font-mono tabular-nums leading-none transition-colors ${
                   safeWrongAttempts === 0
                     ? 'text-slate-400'
                     : safeWrongAttempts >= 2

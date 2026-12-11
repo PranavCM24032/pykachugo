@@ -11,6 +11,7 @@
     --crt-green: #00f5a0;
     --hud-green: #34d399;
     --hud-green-glow: rgba(52, 211, 153, 0.3);
+    --hud-font-size: clamp(9px, 2.25vw, 11px);
     --pokeRed: #e01c1c;
     --pokeRedDark: #c61313;
     --pokeBlue: #3b82f6;
@@ -1381,7 +1382,7 @@
     padding: 2px clamp(6px, 2vw, 12px);
     margin: 0 !important;
     font-family: 'JetBrains Mono', monospace;
-    font-size: clamp(9px, 2.25vw, 11px);
+    font-size: var(--hud-font-size);
     text-transform: uppercase;
     letter-spacing: 0.02em;
     width: 100%;
@@ -1459,13 +1460,13 @@
   .status-val {
     font-weight: 700;
     font-family: 'JetBrains Mono', monospace;
-    font-size: clamp(9px, 2.25vw, 11px);
+    font-size: var(--hud-font-size);
     line-height: 1;
     white-space: nowrap;
   }
 
   .team-val {
-    font-size: clamp(9px, 2.25vw, 11px);
+    font-size: var(--hud-font-size);
     line-height: 1;
     max-width: 100%;
     overflow: hidden;
@@ -1513,7 +1514,7 @@
 
   #puzzleTimer {
     text-align: center;
-    font-size: 11px;
+    font-size: var(--hud-font-size);
     letter-spacing: 0.5px;
     min-width: 45px;
     font-family: 'JetBrains Mono', monospace;
