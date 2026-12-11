@@ -4608,7 +4608,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                 title="Language"
               >
                 <span id="teamLangDisplay" className="status-val">
-                  {hudLang}
+                  {isLoggedIn ? hudLang : <AppIcon name="code" className="text-xs sm:text-sm" />}
                 </span>
               </div>
 

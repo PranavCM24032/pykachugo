@@ -109,38 +109,35 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
     <>
       <div id="step3" className={`flow-step${active ? ' active' : ''}${exiting ? ' is-exiting' : ''} h-full w-full min-w-0 overflow-x-hidden`}>
         <div className="flex flex-col h-full w-full min-w-0 relative z-10 p-2 sm:p-3 overflow-x-hidden">
-          <div className="grid grid-cols-4 items-center gap-x-1 mb-2 px-1.5 sm:px-2 shrink-0 border-b border-green-500/30 pb-1.5 font-mono min-w-0">
-            <div className="order-1 flex items-center justify-start min-w-0">
+          <div className={`grid ${canUseExit ? 'grid-cols-4' : 'grid-cols-3'} items-center gap-x-1 mb-2 px-1.5 sm:px-2 shrink-0 border-b border-green-500/30 pb-1.5 font-mono min-w-0`}>
+            {canUseExit && (
+              <span
+                id="puzzleExitBadge"
+                title={`EXITT available (-${formatPoints(exitCostValue)} PTS)`}
+                aria-label={`EXITT available, costs ${formatPoints(exitCostValue)} points`}
+                className="justify-self-center whitespace-nowrap shrink-0 select-none text-[length:calc(var(--hud-font-size)*1.1)] font-bold font-mono tracking-wide text-red-400 leading-none"
+              >
+                EXITT
+              </span>
+            )}
+            <div className="flex items-center justify-center min-w-0">
               <span
                 id="puzzlePointsBadge"
                 title={`Puzzle points: +${Math.round(puzzlePointsValue)}`}
                 aria-label={`Puzzle points: plus ${Math.round(puzzlePointsValue)}`}
-                className="inline-flex items-center whitespace-nowrap shrink-0 select-none text-[length:var(--hud-font-size)] font-bold font-mono tabular-nums text-emerald-400 leading-none"
+                className="inline-flex items-center whitespace-nowrap shrink-0 select-none text-[length:calc(var(--hud-font-size)*1.1)] font-bold font-mono tabular-nums text-emerald-400 leading-none"
               >
                 +{Math.round(puzzlePointsValue)}
               </span>
             </div>
-            <div className="order-3 flex items-center justify-start min-w-0">
+            <div className="flex items-center justify-center min-w-0">
               <PuzzleElapsedTimer active={active && Boolean(puzzle)} puzzleStartMs={puzzleStartMs} />
             </div>
-            <div className="contents">
-              {canUseExit && (
-                <>
-                  <span
-                    id="puzzleExitBadge"
-                    title={`EXITT available (-${formatPoints(exitCostValue)} PTS)`}
-                    aria-label={`EXITT available, costs ${formatPoints(exitCostValue)} points`}
-                    className="order-4 justify-self-end whitespace-nowrap shrink-0 select-none text-[length:var(--hud-font-size)] font-bold font-mono tracking-wide text-red-400 leading-none"
-                  >
-                    EXITT
-                  </span>
-                </>
-              )}
-              <span
+            <span
                 id="puzzleWrongAttemptsBadge"
                 title={`Wrong attempts: ${safeWrongAttempts}`}
                 aria-label={`Wrong attempts: ${safeWrongAttempts}`}
-                className={`order-2 justify-self-end inline-flex items-center whitespace-nowrap shrink-0 select-none text-[length:var(--hud-font-size)] font-mono tabular-nums leading-none transition-colors ${
+                className={`justify-self-center inline-flex items-center whitespace-nowrap shrink-0 select-none text-[length:calc(var(--hud-font-size)*1.1)] font-mono tabular-nums leading-none transition-colors ${
                   safeWrongAttempts === 0
                     ? 'text-slate-400'
                     : safeWrongAttempts >= 2
@@ -149,8 +146,7 @@ export const Step3Puzzle: React.FC<Step3PuzzleProps> = React.memo(({
                 }`}
               >
                 {safeWrongAttempts} WRONG
-              </span>
-            </div>
+            </span>
           </div>
 
           <div
