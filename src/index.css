@@ -618,8 +618,18 @@
     will-change: transform;
   }
 
+  [data-kbd-pan-target='manual-panel'] {
+    translate: 0 var(--manual-kbd-pan-y, 0px);
+    transition: translate 260ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: translate;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .pokedex-shell {
+      transition-duration: 0.01ms;
+    }
+
+    [data-kbd-pan-target='manual-panel'] {
       transition-duration: 0.01ms;
     }
   }

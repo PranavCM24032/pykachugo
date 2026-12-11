@@ -18,13 +18,16 @@ export function isEditableMobileInput(element: HTMLElement): boolean {
 }
 
 function getRenderedTranslateY(element: HTMLElement): number {
+  const individualTranslate = window.getComputedStyle(element).translate;
+  const individualY = individualTranslate.split(/\s+/)[1];
+  const individualOffset = individualY && individualY !== 'none' ? Number.parseFloat(individualY) || 0 : 0;
   const transform = window.getComputedStyle(element).transform;
-  if (!transform || transform === 'none') return 0;
+  if (!transform || transform === 'none') return individualOffset;
   const matrix3d = transform.match(/^matrix3d\((.+)\)$/);
-  if (matrix3d) return Number(matrix3d[1].split(',')[13]) || 0;
+  if (matrix3d) return (Number(matrix3d[1].split(',')[13]) || 0) + individualOffset;
   const matrix2d = transform.match(/^matrix\((.+)\)$/);
-  if (matrix2d) return Number(matrix2d[1].split(',')[5]) || 0;
-  return 0;
+  if (matrix2d) return (Number(matrix2d[1].split(',')[5]) || 0) + individualOffset;
+  return individualOffset;
 }
 
 export function computeMobileKeyboardPan({
@@ -42,7 +45,7 @@ export function computeMobileKeyboardPan({
   const inputRect = focusedEl.getBoundingClientRect();
   const top = visibleTopEdge + 12;
   const bottom = visibleBottomEdge - 20;
-  const renderedPanY = getRenderedTranslateY(shellEl);
+  const renderedPanY = getRenderedTranslateY(shellEl) + getRenderedTranslateY(focusedEl);
   const unpannedTop = inputRect.top - renderedPanY;
   const unpannedBottom = inputRect.bottom - renderedPanY;
   let shift = unpannedBottom > bottom ? (bottom - unpannedBottom) / safeScale : 0;

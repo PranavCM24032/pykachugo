@@ -4398,10 +4398,13 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     let idleViewportHeight = window.visualViewport?.height || window.innerHeight;
     let idleShellHeight = shell.getBoundingClientRect().height || window.innerHeight;
     let activePanY = 0;
+    let activeManualPanTarget: HTMLElement | null = null;
     let rafId: number | null = null;
 
     const resetPan = () => {
       activePanY = 0;
+      activeManualPanTarget?.style.removeProperty('--manual-kbd-pan-y');
+      activeManualPanTarget = null;
       viewport.removeAttribute('data-kbd-active');
       viewport.style.removeProperty('--kbd-shell-h');
       viewport.style.removeProperty('--kbd-pan-y');
@@ -4440,10 +4443,19 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       viewport.setAttribute('data-kbd-active', 'on');
       viewport.style.setProperty('--kbd-shell-h', `${Math.round(shellH)}px`);
 
+      const manualPanel =
+        focused instanceof HTMLElement
+          ? focused.closest<HTMLElement>('[data-kbd-pan-target="manual-panel"]')
+          : null;
+      if (activeManualPanTarget && activeManualPanTarget !== manualPanel) {
+        activeManualPanTarget.style.removeProperty('--manual-kbd-pan-y');
+      }
+      activeManualPanTarget = manualPanel;
+
       const { panY } = computeMobileKeyboardPan({
         viewportEl: viewport,
         shellEl: shell,
-        focusedEl: focused,
+        focusedEl: manualPanel || (focused as HTMLElement),
         visibleTopEdge: vvOffsetTop,
         visibleBottomEdge: vvOffsetTop + vvHeight,
         scale: 1,
@@ -4451,7 +4463,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       });
 
       activePanY = panY;
-      viewport.style.setProperty('--kbd-pan-y', `${panY}px`);
+      if (manualPanel) {
+        viewport.style.setProperty('--kbd-pan-y', '0px');
+        manualPanel.style.setProperty('--manual-kbd-pan-y', `${panY}px`);
+      } else {
+        viewport.style.setProperty('--kbd-pan-y', `${panY}px`);
+      }
     };
 
     const scheduleSync = () => {

@@ -586,6 +586,7 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.94, y: 10 }}
               transition={{ type: 'spring', stiffness: 360, damping: 26 }}
+              data-kbd-pan-target="manual-panel"
               className="relative my-auto max-h-full overflow-y-auto rounded-2xl border border-blue-500/45 bg-gradient-to-b from-[#0b152e]/95 to-[#060c1d]/95 p-4 sm:p-6 w-full max-w-[320px] sm:max-w-sm text-center"
             >
           <div className="pointer-events-none absolute inset-0 opacity-70 [background-image:linear-gradient(rgba(59,130,246,0.07)_1px,transparent_1px),linear-gradient(90deg,rgba(59,130,246,0.07)_1px,transparent_1px)] [background-size:16px_16px]"></div>
