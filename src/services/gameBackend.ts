@@ -2192,6 +2192,7 @@ export interface SavedGameState {
   currentMissionLevel: string;
   currentLanguage: LanguageCode;
   sessionId: string;
+  score?: number;
   tabSwitchCount: number;
   currentPuzzleId: number | null;
   lastSolveExit?: boolean;

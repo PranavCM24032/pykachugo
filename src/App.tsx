@@ -638,9 +638,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       const activeTid = currentTeamTidRef.current.trim().toUpperCase();
       if (!activeTid || prog.tid !== activeTid || Number(prog.epoch || 1) !== epoch) return;
       if (isRegSubmittingRef.current || answerLockedRef.current) return;
-      const nextScore = Math.round(Number(prog.score || 0) * 100) / 100;
-      scoreRef.current = nextScore;
-      setScore(nextScore);
+      // Points are calculated and cached locally during active gameplay and reconciled
+      // with the server during restore (boot/login) to prevent mid-session overwrites.
       setSolvedIds((prev) =>
         prev.length === prog.solved.length && prev.every((id, idx) => id === prog.solved[idx])
           ? prev
@@ -651,12 +650,6 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           ? prev
           : prog.unlocked
       );
-      saveTeamScoreStateLocal(activeTid, {
-        score: nextScore,
-        solved: prog.solved,
-        unlocked: prog.unlocked,
-        hintsUsed: prog.hintsUsed,
-      });
     });
   }, [booted, epoch]);
 
@@ -723,6 +716,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       currentMissionLevel,
       currentLanguage,
       sessionId,
+      score: scoreRef.current,
       tabSwitchCount,
       currentPuzzleId: currentPuzzle ? currentPuzzle.id : null,
       lastSolveExit,
@@ -1277,7 +1271,15 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           const hasQueuedBootPoints = remoteProg
             ? await hasPendingPointMutationsIdb(tid, activeBootEpoch)
             : false;
-          const restoredScore = remoteProg && !hasQueuedBootPoints ? remoteProg.score : localScoreState.score;
+          const restoredScore =
+            remoteProg && !hasQueuedBootPoints
+              ? remoteProg.score
+              : typeof savedState.score === 'number' &&
+                  Number.isFinite(savedState.score) &&
+                  localScoreState.solved.length === 0 &&
+                  localScoreState.score === 0
+                ? savedState.score
+                : localScoreState.score;
           scoreRef.current = restoredScore;
           const restoredTabSwitches = Math.max(
             Number(savedState.tabSwitchCount || 0),
@@ -2700,7 +2702,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         regPromise,
         Promise.race([
           basicRestorePromise,
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 700)),
         ]),
       ]);
       const catalogResult = hasCachedCatalogLocally
@@ -3119,7 +3121,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           revealKey: 0,
           updatedAtClient: Date.now(),
         },
-        immediate: true,
+        immediate: false,
       }).catch(() => {});
       setCurrentStep(2);
     } catch (err) {
@@ -3800,6 +3802,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     setLastSolveRepeatPenaltyPoints(repeat && !isExit ? repeatPenalty : 0);
 
     if (teamKey) {
+      saveTeamScoreStateLocal(teamKey, {
+        score: newScore,
+        solved: nextSolved,
+        unlocked: nextUnlocked,
+        hintsUsed: hintsUsedIds,
+      });
       deletePuzzleNotebookEntry(teamKey, pid);
     }
 
@@ -3912,7 +3920,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           activeRepeatAnchor: null,
           updatedAtClient: Date.now(),
         },
-        immediate: true,
+        immediate: false,
       }).catch(() => {});
     }
   };
