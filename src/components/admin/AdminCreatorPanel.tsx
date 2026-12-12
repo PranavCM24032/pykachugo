@@ -30,8 +30,11 @@ import {
   getRevealModeMeta,
   resolveEffectiveRevealMode,
 } from '../../utils/revealMode';
+import {
+  resolveEffectiveMapReward,
+} from '../../utils/mapProgress';
 import { formatPoints } from '../../utils/formatPoints';
-import type { RevealMode } from '../../types/game';
+import type { MapRewardMode, RevealMode } from '../../types/game';
 import { SITE_URL as QR_BASE_URL } from '../../services/siteUrl';
 import type { QrTargetItem } from './QrCodeModal';
 
@@ -212,6 +215,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
   const [puzzleStartCode, setPuzzleStartCode] = useState('');
   const [puzzleBadgeId, setPuzzleBadgeId] = useState('0');
   const [puzzleRevealMode, setPuzzleRevealMode] = useState<RevealMode>('normal');
+  const [puzzleMapReward, setPuzzleMapReward] = useState<MapRewardMode>('none');
   const [puzzleLocation, setPuzzleLocation] = useState('');
   const [puzzlePokemonId, setPuzzlePokemonId] = useState('25');
   const [puzzlePokemonName, setPuzzlePokemonName] = useState('Pikachu');
@@ -377,6 +381,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
       setPuzzleStartCode('');
       setPuzzleBadgeId('0');
       setPuzzleRevealMode('normal');
+      setPuzzleMapReward('none');
       setPuzzleLocation('');
       setPuzzlePokemonId('25');
       setPuzzlePokemonName('Pikachu');
@@ -399,6 +404,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
     setPuzzleStartCode(p.startCode || '');
     setPuzzleBadgeId(String(p.badgeId || 0));
     setPuzzleRevealMode(resolveEffectiveRevealMode(p));
+    setPuzzleMapReward(resolveEffectiveMapReward(p));
     setPuzzleLocation(p.locationClue || '');
     setPuzzlePokemonId(String(p.pokemonId ?? 25));
     setPuzzlePokemonName(p.pokemonName || 'Pikachu');
@@ -649,6 +655,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
       pokemonName: puzzlePokemonName.trim() || 'Pikachu',
       attackId,
       revealMode: puzzleRevealMode,
+      mapReward: puzzleMapReward,
     };
 
     setBusy(true);
@@ -1733,7 +1740,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
                     <span className="font-mono text-slate-200">questionPython</span> or{' '}
                     <span className="font-mono text-slate-200">questionCpp</span>. Optional:{' '}
                     <span className="font-mono text-slate-300">
-                      nextPuzzleId, level, points, locationClue, hint, hintPenalty, tabSwitchPenaltySeconds, startCode, badgeId, pokemonId, pokemonName, attackId, revealMode
+                      nextPuzzleId, level, points, locationClue, hint, hintPenalty, tabSwitchPenaltySeconds, startCode, badgeId, pokemonId, pokemonName, attackId, revealMode, mapReward
                     </span>
                     .
                   </p>

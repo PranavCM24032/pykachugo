@@ -2,7 +2,7 @@
 
 ### TC-ADM-01: CSV Parser & Formula Injection Protection
 - **Preconditions:** `parseCsvText` and `csvFromRows` in `src/utils/excelCatalog.ts`.
-- **Steps:** Parse UTF-8 BOM CSV with escaped quotes, commas, and multiline cells; parse malformed quoting (unclosed quote, quote in an unquoted field, and trailing characters after a closing quote); serialize rows starting with `=`, `+`, `-`, `@` via `csvFromRows`.
+- **Steps:** Parse UTF-8 BOM CSV with escaped quotes, commas, and multiline cells; parse unterminated quotes, quotes inside unquoted fields, and characters after a closing quote; serialize rows starting with `=`, `+`, `-`, `@` via `csvFromRows`.
 - **Expected:** Multiline quoted fields parse intact; malformed quoting is rejected instead of silently corrupting row values; dangerous spreadsheet formula prefixes are escaped with a leading apostrophe (`'=SUM(...)`, `'+1`, etc.).
 
 ### TC-ADM-02: Teams, Memes & Puzzles CSV Import Validation
@@ -12,8 +12,8 @@
 
 ### TC-ADM-03: Reveal Mode Normalization & Exit Eligibility
 - **Preconditions:** `src/utils/revealMode.ts`.
-- **Steps:** Test `normalizeRevealMode`, `resolveEffectiveRevealMode`, `isEndRevealPuzzle`, and `isExitAllowedForPuzzle` across explicit aliases (`isEndCelebration`, `anar`, `start selection`) and implicit fallbacks (`requiresStartCode`, empty `nextPuzzleId`).
-- **Expected:** Aliases normalize deterministically; terminal puzzles (`mini_celebration`, `end_celebration`, or empty `nextPuzzleId`) flag `isEndRevealPuzzle = true` and disallow `EXITT` bypass.
+- **Steps:** Test `normalizeRevealMode`, `resolveEffectiveRevealMode`, `isEndRevealPuzzle`, and `isExitAllowedForPuzzle` across explicit aliases (`isEndCelebration`, `anar`, `Map Celebration`, `start selection`) and implicit fallbacks (`requiresStartCode`, empty `nextPuzzleId`).
+- **Expected:** Aliases normalize deterministically; terminal puzzles (`mini_celebration`, `end_celebration`, or empty `nextPuzzleId`) flag `isEndRevealPuzzle = true` and celebration modes (`mini_celebration`, `map_celebration`, `end_celebration`) disallow `EXITT` bypass.
 
 ### TC-ADM-04: Elemental Attack Registry (36 Unique Moves) & Mission Resolver
 - **Preconditions:** `src/utils/elementResolver.ts`.
@@ -46,7 +46,13 @@
 - **Expected:** Valid 100-billion IDs parse, normalize, serve from Edge APIs, and store via `BIGINT`/`BIGINT[]` RPCs while rejecting `100000000001`; all Admin Pokémon ID panels render `<AdminPokemonPreview />`.
 
 ### TC-ADM-10: Admin Device Locks Resolution Panel & Session Revocation
-- **Preconditions:** `supabase/schema.sql`, `src/services/gameBackend.ts`, `src/components/admin/AdminDeviceLocksPanel.tsx`, and `src/components/admin/AdminDashboard.tsx`.
-- **Steps:** Inspect `admin_list_device_locks`, `admin_clear_team_device_lock`, `admin_clear_all_device_locks`, `admin_get_catalog`, `AdminDeviceLocksPanel.tsx`, and `AdminDashboard.tsx`.
-- **Expected:** Admin catalog redacts raw `locked_device_id`/`locked_session_id` tokens; `AdminDeviceLocksPanel` displays locked/flagged teams and lets admins clear locks (deleting active `team_sessions` so the previous device logs out).
+- **Preconditions:** `supabase/schema.sql`, `src/services/gameBackend.ts`, `src/components/admin/AdminTeamControlsPanel.tsx`, and `src/components/admin/AdminDashboard.tsx`.
+- **Steps:** Inspect `admin_list_device_locks`, `admin_clear_team_device_lock`, `admin_clear_all_device_locks`, `admin_get_catalog`, `AdminTeamControlsPanel.tsx`, and `AdminDashboard.tsx`.
+- **Expected:** Admin catalog redacts raw `locked_device_id`/`locked_session_id` tokens; `AdminTeamControlsPanel` displays locked/flagged teams inside the unified `Timer & Locks` tab and lets admins clear locks (deleting active `team_sessions` so the previous device logs out).
+
+### TC-ADM-11: SQL Batch Limits, Schema Hygiene & Dead Fallback Removal
+- **Preconditions:** `supabase/schema.sql`, `src/services/gameBackend.ts`, and repository source tree.
+- **Steps:** Inspect `sync_submission_batch` and `check_team_block_status` in `supabase/schema.sql`, check `src/services/gameBackend.ts` for removed direct-table/legacy RPC fallbacks, and verify orphan source files are absent.
+- **Expected:** `sync_submission_batch` rejects batches exceeding 50 items; `check_team_block_status` returns `epoch` and `catalogVersion`; `get_authorized_puzzle_catalog` and unreachable direct `.from(...)` fallbacks are removed; confirmed orphan files (`AdminDeviceLocksPanel.tsx`, `AdminPenaltyPanel.tsx`, `mobileKeyboardPan.ts`) do not exist.
+
 

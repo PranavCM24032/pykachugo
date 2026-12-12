@@ -25,6 +25,12 @@ export const REVEAL_MODE_OPTIONS: Array<{
     badgeClass: 'bg-amber-500/15 border-amber-400/45 text-amber-200',
   },
   {
+    value: 'map_celebration',
+    label: 'Map Celebration (Map Reveal)',
+    shortLabel: 'Map Celeb',
+    badgeClass: 'bg-cyan-500/15 border-cyan-400/45 text-cyan-200',
+  },
+  {
     value: 'end_celebration',
     label: 'End Celebration (isEndCelebration)',
     shortLabel: 'End Celeb',
@@ -60,6 +66,15 @@ export function normalizeRevealMode(raw: unknown): RevealMode | undefined {
     s === 'mini_celeb'
   ) {
     return 'mini_celebration';
+  }
+  if (
+    s === 'map_celebration' ||
+    s === 'mapcelebration' ||
+    s === 'map_celeb' ||
+    s === 'map_celebrate' ||
+    s === 'map'
+  ) {
+    return 'map_celebration';
   }
   if (
     s === 'end_celebration' ||
@@ -99,8 +114,12 @@ export function isEndRevealPuzzle(puzzle: RevealModePuzzle | null | undefined): 
 }
 
 export function isExitAllowedForPuzzle(puzzle: RevealModePuzzle | null | undefined): boolean {
+  if (!puzzle) return false;
   const mode = resolveEffectiveRevealMode(puzzle);
-  return mode !== 'mini_celebration' && mode !== 'end_celebration';
+  if (mode === 'mini_celebration' || mode === 'map_celebration' || mode === 'end_celebration') {
+    return false;
+  }
+  return !isEndRevealPuzzle(puzzle);
 }
 
 export function isExitScoreEligible(

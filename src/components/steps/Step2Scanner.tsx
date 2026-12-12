@@ -14,6 +14,7 @@ interface ZoomCapability {
 interface Step2ScannerProps {
   active: boolean;
   exiting?: boolean;
+  timerExpired?: boolean;
   onScanResult: (rawCode: string) => void;
   onShowToast: (msg: string, type: 'info' | 'success' | 'error') => void;
   onOpenCameraGuide: (reason: 'inapp' | 'permission') => void;
@@ -81,6 +82,7 @@ function cameraErrorMessage(error: unknown): string {
 export const Step2Scanner: React.FC<Step2ScannerProps> = ({
   active,
   exiting = false,
+  timerExpired = false,
   onScanResult,
   onShowToast,
   onOpenCameraGuide,
@@ -138,11 +140,11 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!active) {
+    if (!active || timerExpired) {
       stopScanner();
       setManualOpen(false);
     }
-  }, [active, stopScanner]);
+  }, [active, timerExpired, stopScanner]);
 
   useEffect(() => {
     return () => stopScanner();
@@ -184,6 +186,11 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
   );
 
   const startScanner = async () => {
+    if (timerExpired) {
+      playSound('error', 0.25);
+      onShowToast('Time is over', 'error');
+      return;
+    }
     if (streamRef.current || startingRef.current) return;
     startingRef.current = true;
     const gen = scanGenRef.current;
@@ -399,11 +406,22 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
   };
 
   const handleOpenManual = () => {
+    if (timerExpired) {
+      playSound('error', 0.25);
+      onShowToast('Time is over', 'error');
+      return;
+    }
     playSound('toggle', 0.24);
     setManualOpen(true);
   };
 
   const handleSubmitManual = () => {
+    if (timerExpired) {
+      playSound('error', 0.25);
+      onShowToast('Time is over', 'error');
+      setManualOpen(false);
+      return;
+    }
     const trimmed = manualSignal.trim().toUpperCase();
     if (!trimmed) {
       playSound('error', 0.24);
@@ -448,27 +466,42 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
         </motion.div>
 
         <div className="player-scanner-actions player-cta-width space-y-2.5 shrink-0">
+          {timerExpired && (
+            <p
+              role="status"
+              className="text-center font-mono text-[11px] font-bold uppercase tracking-wider text-rose-400"
+            >
+              Time is over — scanning locked
+            </p>
+          )}
           <motion.button
             type="button"
-            whileHover={{ scale: 1.02, y: -1 }}
-            whileTap={{ scale: 0.96, y: 2 }}
+            whileHover={timerExpired ? undefined : { scale: 1.02, y: -1 }}
+            whileTap={timerExpired ? undefined : { scale: 0.96, y: 2 }}
             transition={{ type: 'spring', stiffness: 450, damping: 24 }}
             onClick={() => {
+              if (timerExpired) {
+                playSound('error', 0.25);
+                onShowToast('Time is over', 'error');
+                return;
+              }
               playSound('ok', 0.28);
               void startScanner();
             }}
-            className="btn-pokedex w-full"
+            className={`btn-pokedex w-full${timerExpired ? ' opacity-60' : ''}`}
           >
             <AppIcon name="radar" className="text-base sm:text-lg" />
-            ACTIVATE SENSORS
+            {timerExpired ? 'TIME IS OVER' : 'ACTIVATE SENSORS'}
           </motion.button>
           <motion.button
             type="button"
-            whileHover={{ scale: 1.015 }}
-            whileTap={{ scale: 0.97 }}
+            whileHover={timerExpired ? undefined : { scale: 1.015 }}
+            whileTap={timerExpired ? undefined : { scale: 0.97 }}
             transition={{ type: 'spring', stiffness: 450, damping: 24 }}
             onClick={handleOpenManual}
-            className="w-full flex items-center justify-center px-3 text-[length:var(--player-btn-font-size)] text-slate-300 hover:text-white font-pixel bg-[#0c111b]/80 border border-slate-700/70 hover:border-slate-500 rounded-xl hover:bg-[#111827]/85 transition-colors uppercase tracking-normal cursor-pointer"
+            className={`w-full flex items-center justify-center px-3 text-[length:var(--player-btn-font-size)] text-slate-300 hover:text-white font-pixel bg-[#0c111b]/80 border border-slate-700/70 hover:border-slate-500 rounded-xl hover:bg-[#111827]/85 transition-colors uppercase tracking-normal cursor-pointer${
+              timerExpired ? ' opacity-60' : ''
+            }`}
           >
             Manual Override
           </motion.button>

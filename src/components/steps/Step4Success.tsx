@@ -15,7 +15,7 @@ import {
 } from '../../services/audio';
 import { getBadgeUrl, getPokemonArtworkUrl } from '../../services/gameBackend';
 import type { Puzzle } from '../../types/game';
-import { isEndRevealPuzzle, isExitAllowedForPuzzle, resolveEffectiveRevealMode } from '../../utils/revealMode';
+import { isEndRevealPuzzle, resolveEffectiveRevealMode } from '../../utils/revealMode';
 import { isSoftwareWebGl } from '../../utils/webglCapabilities';
 import { formatPoints } from '../../utils/formatPoints';
 import {
@@ -45,7 +45,13 @@ interface Step4SuccessProps {
   revealKey: number;
   isLoggedIn: boolean;
   isExit?: boolean;
+  isRepeatSolve?: boolean;
   repeatPenaltyPoints?: number;
+  onPokemonBallOpen?: (
+    revealKey: number,
+    stageEl: HTMLDivElement | null,
+    cardEl?: HTMLDivElement | null
+  ) => void;
   onShowToast: (message: string, type?: 'info' | 'success' | 'error') => void;
   celebrationCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   screenRef: React.RefObject<HTMLDivElement | null>;
@@ -71,19 +77,25 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
   revealKey,
   isLoggedIn,
   isExit = false,
+  isRepeatSolve = false,
   repeatPenaltyPoints = 0,
+  onPokemonBallOpen,
   onShowToast,
   celebrationCanvasRef,
   screenRef,
   onContinueToQRScan,
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const completionCardRef = useRef<HTMLDivElement | null>(null);
+  const locationCardRef = useRef<HTMLDivElement | null>(null);
+  const nextLocationListRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const fallbackRafRef = useRef<number | null>(null);
   const confettiVisCleanupRef = useRef<(() => void) | null>(null);
   const repeatPenaltyToastKeyRef = useRef<string | null>(null);
   const congratsFiredKeyRef = useRef<string | null>(null);
   const reducedMotionCongratsTimerRef = useRef<number | null>(null);
+  const ballOpenNotifiedKeyRef = useRef<number | null>(null);
   const celebSessionRef = useRef<number>(0);
   const confettiFnRef = useRef<ReturnType<CreateConfettiInstance> | null>(null);
   const confettiCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -97,10 +109,11 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     nextPuzzles: Puzzle[];
     missionLevel: string;
     isExit: boolean;
-  }>({ puzzle, nextPuzzles, missionLevel, isExit });
+    isRepeatSolve: boolean;
+  }>({ puzzle, nextPuzzles, missionLevel, isExit, isRepeatSolve });
 
   if (puzzle) {
-    frozenPropsRef.current = { puzzle, nextPuzzles, missionLevel, isExit };
+    frozenPropsRef.current = { puzzle, nextPuzzles, missionLevel, isExit, isRepeatSolve };
   }
 
   const renderPuzzle = puzzle ?? (exiting ? frozenPropsRef.current.puzzle : null);
@@ -119,22 +132,75 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     : exiting
       ? frozenPropsRef.current.isExit
       : isExit;
+  const renderIsRepeatSolve = puzzle
+    ? isRepeatSolve
+    : exiting
+      ? frozenPropsRef.current.isRepeatSolve
+      : isRepeatSolve;
 
   const effectiveRevealMode = resolveEffectiveRevealMode(renderPuzzle);
   const isMiniCelebration = Boolean(renderPuzzle) && effectiveRevealMode === 'mini_celebration';
+  const isMapCelebration = Boolean(renderPuzzle) && effectiveRevealMode === 'map_celebration';
   const isEndCelebration = Boolean(renderPuzzle) && effectiveRevealMode === 'end_celebration';
   const isTerminalReveal = isEndRevealPuzzle(renderPuzzle);
-  const shouldRunExitReveal = renderIsExit && isExitAllowedForPuzzle(renderPuzzle);
+  const isRepeatSolveMode = Boolean(renderIsRepeatSolve);
+  const shouldRunExitReveal = isRepeatSolveMode || Boolean(renderIsExit);
+
+  const getActiveLocationCardEl = useCallback((): HTMLDivElement | null => {
+    const candidates =
+      isTerminalReveal && !shouldRunExitReveal
+        ? [completionCardRef.current, locationCardRef.current, nextLocationListRef.current]
+        : renderNextPuzzles.length === 1
+          ? [locationCardRef.current, nextLocationListRef.current, completionCardRef.current]
+          : [nextLocationListRef.current, locationCardRef.current, completionCardRef.current];
+    for (const el of candidates) {
+      if (!el || el.classList.contains('hidden')) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 12 && rect.height > 12) return el;
+    }
+    return null;
+  }, [isTerminalReveal, renderNextPuzzles.length, shouldRunExitReveal]);
+
+  const notifyPokemonBallOpen = useCallback(() => {
+    if (!active || !isLoggedIn || !puzzle || shouldRunExitReveal) return;
+    if (ballOpenNotifiedKeyRef.current === revealKey) return;
+    ballOpenNotifiedKeyRef.current = revealKey;
+    onPokemonBallOpen?.(revealKey, stageRef.current, getActiveLocationCardEl());
+  }, [
+    active,
+    getActiveLocationCardEl,
+    isLoggedIn,
+    onPokemonBallOpen,
+    puzzle,
+    revealKey,
+    shouldRunExitReveal,
+  ]);
 
   useEffect(() => {
-    if (!active || !puzzle || repeatPenaltyPoints <= 0 || shouldRunExitReveal) return;
+    if (!active || !isLoggedIn || !puzzle || shouldRunExitReveal) return;
+    const prefersReducedMotion =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const fallbackTimer = window.setTimeout(
+      () => {
+        notifyPokemonBallOpen();
+      },
+      prefersReducedMotion ? 250 : 1750
+    );
+    return () => {
+      window.clearTimeout(fallbackTimer);
+    };
+  }, [active, isLoggedIn, notifyPokemonBallOpen, puzzle, revealKey, shouldRunExitReveal]);
+
+  useEffect(() => {
+    if (!active || !puzzle || repeatPenaltyPoints <= 0 || renderIsExit) return;
 
     const toastKey = `${puzzle.id}:${revealKey}:${repeatPenaltyPoints}`;
     if (repeatPenaltyToastKeyRef.current === toastKey) return;
 
     repeatPenaltyToastKeyRef.current = toastKey;
     onShowToast(`REPEAT SOLVE: -${formatPoints(repeatPenaltyPoints)} PTS DEDUCTED`, 'info');
-  }, [active, onShowToast, puzzle, repeatPenaltyPoints, revealKey, shouldRunExitReveal]);
+  }, [active, onShowToast, puzzle, renderIsExit, repeatPenaltyPoints, revealKey]);
 
   const miniBadgeUrl =
     isMiniCelebration && renderPuzzle?.badgeId && Number(renderPuzzle.badgeId) > 0
@@ -158,7 +224,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
   useEffect(() => {
     if (!renderPuzzle && exiting) return;
     setBadgeImgFailed(false);
-  }, [renderPuzzle, renderPuzzle?.badgeId, exiting]);
+  }, [renderPuzzle, renderPuzzle?.badgeId, revealKey, exiting]);
 
   const triggerCelebration = useCallback(async () => {
     const sessionId = ++celebSessionRef.current;
@@ -356,6 +422,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
       } else if (beat === 'open') {
         stageRef.current?.classList.add('is-open');
         playSound('pokeballOpen');
+        notifyPokemonBallOpen();
       } else if (beat === 'exit') {
         stageRef.current?.classList.remove('is-open', 'is-bouncing');
         stageRef.current?.classList.add('is-exiting');
@@ -365,12 +432,12 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
         speakCatch(puzzle.pokemonName || '', !isTerminalReveal);
       }
     },
-    [active, isLoggedIn, puzzle, isTerminalReveal]
+    [active, isLoggedIn, puzzle, isTerminalReveal, notifyPokemonBallOpen]
   );
 
   const handleCelebrationAnimationsComplete = useCallback(() => {
     if (!active || !isLoggedIn || !puzzle || shouldRunExitReveal) return;
-    if (!isMiniCelebration && !isEndCelebration) return;
+    if (!isMiniCelebration && !isMapCelebration && !isEndCelebration) return;
     const key = `${puzzle.id}:${revealKey}:${effectiveRevealMode}`;
     if (congratsFiredKeyRef.current === key) return;
     congratsFiredKeyRef.current = key;
@@ -380,6 +447,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     effectiveRevealMode,
     isEndCelebration,
     isLoggedIn,
+    isMapCelebration,
     isMiniCelebration,
     puzzle,
     revealKey,
@@ -432,23 +500,25 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     const playRafId = window.requestAnimationFrame(() => {
       if (!alive) return;
       stage.classList.add('is-playing');
-      if (isMiniCelebration) {
-        setMiniBurstKey((k) => k + 1);
-        playMiniCelebration(1, 14.99);
-        if (prefersReducedMotion) {
-          reducedMotionCongratsTimerRef.current = window.setTimeout(() => {
-            reducedMotionCongratsTimerRef.current = null;
-            handleCelebrationAnimationsComplete();
-          }, 15200);
-        }
-      } else if (isEndCelebration) {
-        void triggerCelebration();
-        if (prefersReducedMotion) {
-          const waitMs = Math.round(((getCelebrationDuration() ?? 15) + 0.25) * 1000);
-          reducedMotionCongratsTimerRef.current = window.setTimeout(() => {
-            reducedMotionCongratsTimerRef.current = null;
-            handleCelebrationAnimationsComplete();
-          }, waitMs);
+      if (!shouldRunExitReveal) {
+        if (isMiniCelebration) {
+          setMiniBurstKey((k) => k + 1);
+          playMiniCelebration(1, 14.99);
+          if (prefersReducedMotion) {
+            reducedMotionCongratsTimerRef.current = window.setTimeout(() => {
+              reducedMotionCongratsTimerRef.current = null;
+              handleCelebrationAnimationsComplete();
+            }, 15200);
+          }
+        } else if (isEndCelebration || isMapCelebration) {
+          void triggerCelebration();
+          if (prefersReducedMotion) {
+            const waitMs = Math.round(((getCelebrationDuration() ?? 15) + 0.25) * 1000);
+            reducedMotionCongratsTimerRef.current = window.setTimeout(() => {
+              reducedMotionCongratsTimerRef.current = null;
+              handleCelebrationAnimationsComplete();
+            }, waitMs);
+          }
         }
       }
     });
@@ -465,6 +535,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     shouldRunExitReveal,
     revealKey,
     isMiniCelebration,
+    isMapCelebration,
     isEndCelebration,
     triggerCelebration,
     handleCelebrationAnimationsComplete,
@@ -541,7 +612,9 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
         }
         if (!shouldRunExitReveal && !fired.bounce && elapsed >= 2.82) {
           fired.bounce = true;
-          if (!shouldRunExitReveal) stageRef.current?.classList.add('is-bouncing');
+          if (!shouldRunExitReveal) {
+            stageRef.current?.classList.add('is-bouncing');
+          }
           return;
         }
       }
@@ -557,7 +630,15 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
         fallbackRafRef.current = null;
       }
     };
-  }, [active, isLoggedIn, puzzle, shouldRunExitReveal, revealKey, webglUnavailable, handleRevealBeat]);
+  }, [
+    active,
+    isLoggedIn,
+    puzzle,
+    shouldRunExitReveal,
+    revealKey,
+    webglUnavailable,
+    handleRevealBeat,
+  ]);
 
   // Immediately silence celebration audio if the trainer leaves/hides the tab mid-celebration
   useEffect(() => {
@@ -624,13 +705,13 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
             )}
           </div>
 
-          {/* Smooth 60 FPS Anar + beat-synced sky shots (Mini) / short Anar finale + colorful sky shots (End) */}
-          {(isMiniCelebration || isEndCelebration) && (
+          {/* Smooth 60 FPS Anar + beat-synced sky shots (Mini) / short Anar finale + colorful sky shots (End / Map) */}
+          {(isMiniCelebration || isMapCelebration || isEndCelebration) && !shouldRunExitReveal && (
             <Suspense fallback={null}>
               <MiniCelebrationOverlay
-                burstKey={isEndCelebration ? endFinaleBurstKey : miniBurstKey}
+                burstKey={isEndCelebration || isMapCelebration ? endFinaleBurstKey : miniBurstKey}
                 durationSec={14.99}
-                mode={isEndCelebration ? 'finale' : 'mini'}
+                mode={isEndCelebration || isMapCelebration ? 'finale' : 'mini'}
                 onComplete={handleCelebrationAnimationsComplete}
               />
             </Suspense>
@@ -742,17 +823,22 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
                 shouldRunExitReveal ? 'text-orange-400' : 'text-green-400'
               }`}
             >
-              {shouldRunExitReveal ? 'Signal Bypassed (Exit)' : 'Decryption Successful'}
+              {isRepeatSolveMode
+                ? 'Repeat Signal (Team Rocket)'
+                : shouldRunExitReveal
+                  ? 'Signal Bypassed (Exit)'
+                  : 'Decryption Successful'}
             </motion.h2>
 
             {/* Completion Trophy / Mini Celebration Badge Card */}
             <motion.div
+              ref={completionCardRef}
               id="completionMessage"
               key={`comp-${revealKey}`}
               initial={{ opacity: 0, y: 10, scale: 0.94 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               transition={{ type: 'spring', stiffness: 380, damping: 24, delay: 0.08 }}
-              className={`${isTerminalReveal ? '' : 'hidden '}player-cta-width z-20`}
+              className={`${isTerminalReveal && !shouldRunExitReveal ? '' : 'hidden '}player-cta-width z-20`}
             >
                 <div className="relative overflow-hidden rounded-xl border border-yellow-500/60 bg-[#070b14]/92 ring-1 ring-inset ring-white/10 px-3.5 py-4 shadow-[0_0_25px_rgba(234,179,8,0.35)]">
                   <div className="flex flex-col items-center text-center">
@@ -788,7 +874,13 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
                       id="completionLevelTitle"
                       className="font-pixel text-[11px] sm:text-sm tracking-tight text-yellow-300 uppercase"
                     >
-                      {isMiniCelebration ? 'BADGE UNLOCKED' : `LEVEL ${levelNum} CHAMPION`}
+                      {isMiniCelebration ? (
+                        'BADGE UNLOCKED'
+                      ) : (
+                        <>
+                          LEVEL <span className="font-mono font-bold tabular-nums text-[13px] sm:text-base">{levelNum}</span> CHAMPION
+                        </>
+                      )}
                     </h3>
                     <p
                       id="completionLevelSub"
@@ -812,6 +904,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
 
             {/* Single Destination Card */}
             <motion.div
+              ref={locationCardRef}
               id="locationCard"
               key={`loc-${revealKey}`}
               initial={{ opacity: 0, y: 10, scale: 0.96 }}
@@ -850,6 +943,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
 
             {/* Branching Multiple Destinations */}
             <div
+              ref={nextLocationListRef}
               id="nextLocationList"
               className={`${
                 !isTerminalReveal && renderNextPuzzles.length > 1 ? '' : 'hidden '
@@ -897,7 +991,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
             </div>
 
             {/* Primary Call To Action */}
-            {(!isTerminalReveal || (isMiniCelebration && renderNextPuzzles.length > 0)) && (
+            {(!isTerminalReveal || isRepeatSolveMode || (isMiniCelebration && renderNextPuzzles.length > 0)) && (
               <motion.button
                 type="button"
                 id="nextSignalBtn"

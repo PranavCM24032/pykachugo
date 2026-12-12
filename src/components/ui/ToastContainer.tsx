@@ -34,7 +34,19 @@ export const ToastContainer: React.FC<ToastContainerProps> = ({ toasts }) => {
             >
               <div className="flex items-center gap-2 relative z-10 w-full">
                 <AppIcon name={iconName} className="shrink-0 text-sm sm:text-base" />
-                <span className="text-[8px] sm:text-[9px] leading-tight break-words line-clamp-2">{toast.message}</span>
+                <span className="text-[8px] sm:text-[9px] leading-tight break-words line-clamp-2">
+                  {String(toast.message || '')
+                    .split(/(\d+(?:[.,:/-]\d+)*)/g)
+                    .map((part, idx) =>
+                      idx % 2 === 1 ? (
+                        <span key={idx} className="font-mono font-bold tabular-nums text-[10px] sm:text-[11px]">
+                          {part}
+                        </span>
+                      ) : (
+                        part
+                      )
+                    )}
+                </span>
               </div>
             </motion.div>
           );

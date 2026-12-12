@@ -73,7 +73,57 @@ let catchRevealTimer: ReturnType<typeof setTimeout> | null = null;
 let levelCompletedTimer: ReturnType<typeof setTimeout> | null = null;
 let levelCompletedSpeakTimer: ReturnType<typeof setTimeout> | null = null;
 let activeLevelUtterance: SpeechSynthesisUtterance | null = null;
+let activeWelcomeUtterance: SpeechSynthesisUtterance | null = null;
 let speechUnlocked = false;
+
+type PokedexSpeakingListener = (speaking: boolean) => void;
+const pokedexSpeakingListeners = new Set<PokedexSpeakingListener>();
+let pokedexSpeaking = false;
+let pokedexSpeakingSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+let welcomeSpeakTimer: ReturnType<typeof setTimeout> | null = null;
+
+function setPokedexSpeakingState(next: boolean, autoResetMs = 0): void {
+  if (pokedexSpeakingSafetyTimer) {
+    clearTimeout(pokedexSpeakingSafetyTimer);
+    pokedexSpeakingSafetyTimer = null;
+  }
+  if (next && autoResetMs > 0) {
+    pokedexSpeakingSafetyTimer = setTimeout(() => {
+      pokedexSpeakingSafetyTimer = null;
+      if (pokedexSpeaking) {
+        pokedexSpeaking = false;
+        pokedexSpeakingListeners.forEach((fn) => {
+          try {
+            fn(false);
+          } catch {
+            // ignore subscriber errors
+          }
+        });
+      }
+    }, autoResetMs);
+  }
+  if (pokedexSpeaking === next) return;
+  pokedexSpeaking = next;
+  pokedexSpeakingListeners.forEach((fn) => {
+    try {
+      fn(next);
+    } catch {
+      // ignore subscriber errors
+    }
+  });
+}
+
+export function isPokedexSpeaking(): boolean {
+  return pokedexSpeaking;
+}
+
+export function subscribePokedexSpeaking(listener: PokedexSpeakingListener): () => void {
+  pokedexSpeakingListeners.add(listener);
+  listener(pokedexSpeaking);
+  return () => {
+    pokedexSpeakingListeners.delete(listener);
+  };
+}
 
 const celebrationNoiseBuffers = new WeakMap<BaseAudioContext, Map<string, AudioBuffer>>();
 let celebrationAudioBuffer: AudioBuffer | null = null;
@@ -337,6 +387,49 @@ function unlockCatchVoice(): void {
 
 let catchVoiceCleanup: (() => void) | null = null;
 
+function playPokedexCommChirp(kind: 'open' | 'close'): void {
+  if (!soundEnabled || isMutedState) return;
+  if (!audioContext || audioContext.state === 'closed') {
+    initAudio();
+  }
+  if (!audioContext) return;
+  try {
+    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
+    const ctx = audioContext;
+    const now = ctx.currentTime;
+
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 1850;
+    bp.Q.value = 1.1;
+    bp.connect(ctx.destination);
+
+    const tone = (freq: number, at: number, dur: number, level: number) => {
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, at);
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.exponentialRampToValueAtTime(level, at + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+      osc.connect(g);
+      g.connect(bp);
+      osc.start(at);
+      osc.stop(at + dur + 0.01);
+    };
+
+    if (kind === 'open') {
+      tone(1140, now, 0.036, 0.08);
+      tone(1560, now + 0.038, 0.052, 0.09);
+    } else {
+      tone(1320, now, 0.03, 0.05);
+      tone(880, now + 0.032, 0.045, 0.045);
+    }
+  } catch {
+    // ignore chirp failure
+  }
+}
+
 function clearPendingCatchSpeech(): void {
   if (catchVoiceCleanup) {
     const cleanup = catchVoiceCleanup;
@@ -359,7 +452,13 @@ function clearPendingCatchSpeech(): void {
     clearTimeout(levelCompletedSpeakTimer);
     levelCompletedSpeakTimer = null;
   }
+  if (welcomeSpeakTimer) {
+    clearTimeout(welcomeSpeakTimer);
+    welcomeSpeakTimer = null;
+  }
   activeLevelUtterance = null;
+  activeWelcomeUtterance = null;
+  setPokedexSpeakingState(false);
 }
 
 export function stopCatchVoice(): void {
@@ -382,6 +481,91 @@ function formatPokemonSpeechName(raw: string): string {
     .join(' ');
 }
 
+function speakDexterLine(
+  phrase: string,
+  options: { pitch?: number; rate?: number; keepRef?: 'level' | 'welcome' | null } = {}
+): void {
+  const estDurationMs = Math.min(7200, Math.max(1800, phrase.length * 88));
+  playPokedexCommChirp('open');
+  setPokedexSpeakingState(true, estDurationMs);
+
+  if (typeof window === 'undefined' || !window.speechSynthesis || !window.SpeechSynthesisUtterance) {
+    return;
+  }
+  try {
+    const synth = window.speechSynthesis;
+    if (synth.paused) {
+      try {
+        synth.resume();
+      } catch {
+        // ignore
+      }
+    }
+    const utter = new SpeechSynthesisUtterance(phrase);
+    if (catchVoice) utter.voice = catchVoice;
+    utter.lang = catchVoice && /^en/i.test(catchVoice.lang || '') ? catchVoice.lang : 'en-US';
+    utter.pitch =
+      options.pitch ?? (catchVoiceIsMale ? 0.96 : 0.8);
+    utter.rate =
+      options.rate ?? (catchVoiceIsMale ? 1.05 : 1.02);
+    utter.volume = 1.0;
+
+    if (options.keepRef === 'level') activeLevelUtterance = utter;
+    if (options.keepRef === 'welcome') activeWelcomeUtterance = utter;
+
+    utter.onstart = () => {
+      setPokedexSpeakingState(true, estDurationMs);
+    };
+    utter.onend = () => {
+      if (options.keepRef === 'level' && activeLevelUtterance === utter) activeLevelUtterance = null;
+      if (options.keepRef === 'welcome' && activeWelcomeUtterance === utter) activeWelcomeUtterance = null;
+      playPokedexCommChirp('close');
+      setPokedexSpeakingState(false);
+    };
+    utter.onerror = () => {
+      if (options.keepRef === 'level' && activeLevelUtterance === utter) activeLevelUtterance = null;
+      if (options.keepRef === 'welcome' && activeWelcomeUtterance === utter) activeWelcomeUtterance = null;
+      setPokedexSpeakingState(false);
+    };
+
+    synth.speak(utter);
+  } catch (e) {
+    console.warn('Pokédex speech failed:', e);
+  }
+}
+
+export function speakWelcomeTeam(teamName: string): void {
+  if (!soundEnabled || isMutedState) return;
+  clearPendingCatchSpeech();
+  refreshCatchVoice();
+
+  const cleanedTeam = formatPokemonSpeechName(String(teamName || '').trim() || 'Trainer');
+  const phrase = `Welcome, ${cleanedTeam}!`;
+
+  const triggerWelcome = () => {
+    welcomeSpeakTimer = null;
+    if (!soundEnabled || isMutedState) return;
+    refreshCatchVoice();
+    speakDexterLine(phrase, {
+      pitch: catchVoiceIsMale ? 0.96 : 0.84,
+      rate: catchVoiceIsMale ? 1.03 : 1.0,
+      keepRef: 'welcome',
+    });
+  };
+
+  if (
+    typeof window === 'undefined' ||
+    !window.speechSynthesis ||
+    !window.SpeechSynthesisUtterance
+  ) {
+    playPokedexCommChirp('open');
+    setPokedexSpeakingState(true, 1300);
+    return;
+  }
+
+  welcomeSpeakTimer = setTimeout(triggerWelcome, 180);
+}
+
 export function speakCatch(pokemonName: string, announce = true): void {
   if (!soundEnabled || isMutedState) return;
   clearPendingCatchSpeech();
@@ -393,9 +577,12 @@ export function speakCatch(pokemonName: string, announce = true): void {
   const line = name ? formatPokemonSpeechName(name) : 'Pikachu';
 
   if (!announce || typeof window === 'undefined' || !window.speechSynthesis || !window.SpeechSynthesisUtterance) {
-    // Still play Stage 2 reveal brass fanfare when the full-color Pokémon emerges
+    // Still play Stage 2 reveal brass fanfare + light up the blue speaker orb when the Pokémon emerges
     catchRevealTimer = setTimeout(() => {
+      catchRevealTimer = null;
       playPokemonRevealFanfare();
+      playPokedexCommChirp('open');
+      setPokedexSpeakingState(true, 1800);
     }, 980);
     return;
   }
@@ -405,30 +592,10 @@ export function speakCatch(pokemonName: string, announce = true): void {
       catchRevealTimer = null;
       playPokemonRevealFanfare();
       if (!soundEnabled || isMutedState) return;
-      try {
-        const synth = window.speechSynthesis;
-        if (synth.paused) {
-          try {
-            synth.resume();
-          } catch {
-            // ignore
-          }
-        }
-        const pitchVal = catchVoiceIsMale ? 0.92 : 0.6;
-        const rateVal = catchVoiceIsMale ? 1.08 : 1.04;
-        const langTag =
-          catchVoice && /^en/i.test(catchVoice.lang || '') ? catchVoice.lang : 'en-US';
-
-        const utter = new SpeechSynthesisUtterance(`Gotcha! You caught ${line}!`);
-        if (catchVoice) utter.voice = catchVoice;
-        utter.lang = langTag;
-        utter.pitch = pitchVal;
-        utter.rate = rateVal;
-        utter.volume = 1.0;
-        synth.speak(utter);
-      } catch (e) {
-        console.warn('Catch announcement failed:', e);
-      }
+      speakDexterLine(`Gotcha! You caught ${line}!`, {
+        pitch: catchVoiceIsMale ? 0.94 : 0.72,
+        rate: catchVoiceIsMale ? 1.06 : 1.02,
+      });
     };
 
     // Wait ~950ms for the "Who's That Pokémon?" mystery brass sting to finish on the silhouette,
@@ -470,35 +637,17 @@ export function speakCatch(pokemonName: string, announce = true): void {
 }
 
 export function speakTeamRocketCapture(pokemonName: string): void {
-  if (
-    !soundEnabled ||
-    isMutedState ||
-    typeof window === 'undefined' ||
-    !window.speechSynthesis ||
-    !window.SpeechSynthesisUtterance
-  ) {
-    return;
-  }
+  if (!soundEnabled || isMutedState) return;
 
   clearPendingCatchSpeech();
   refreshCatchVoice();
 
-  try {
-    const synth = window.speechSynthesis;
-    if (synth.paused) synth.resume();
-
-    const rawName = String(pokemonName || '').trim();
-    const name = rawName ? formatPokemonSpeechName(rawName) : 'Pokémon';
-    const utter = new SpeechSynthesisUtterance(`Team Rocket caught your ${name}!`);
-    if (catchVoice) utter.voice = catchVoice;
-    utter.lang = catchVoice && /^en/i.test(catchVoice.lang || '') ? catchVoice.lang : 'en-US';
-    utter.pitch = catchVoiceIsMale ? 0.82 : 0.68;
-    utter.rate = 0.94;
-    utter.volume = 1;
-    synth.speak(utter);
-  } catch (e) {
-    console.warn('Team Rocket announcement failed:', e);
-  }
+  const rawName = String(pokemonName || '').trim();
+  const name = rawName ? formatPokemonSpeechName(rawName) : 'Pokémon';
+  speakDexterLine(`Team Rocket caught your ${name}!`, {
+    pitch: catchVoiceIsMale ? 0.84 : 0.72,
+    rate: 0.96,
+  });
 }
 
 function playLevelCompletedChime(): void {
@@ -597,11 +746,17 @@ export function playLevelCompletedAnnouncement(): void {
 
       // Retain reference until speech finishes so Chromium GC never drops it mid-phrase
       activeLevelUtterance = utter;
+      utter.onstart = () => {
+        setPokedexSpeakingState(true, 4500);
+      };
       utter.onend = () => {
         if (activeLevelUtterance === utter) activeLevelUtterance = null;
+        playPokedexCommChirp('close');
+        setPokedexSpeakingState(false);
       };
       utter.onerror = () => {
         if (activeLevelUtterance === utter) activeLevelUtterance = null;
+        setPokedexSpeakingState(false);
       };
 
       if (synth.speaking || synth.pending) {
@@ -615,12 +770,16 @@ export function playLevelCompletedAnnouncement(): void {
           if (!soundEnabled || isMutedState) return;
           try {
             if (synth.paused) synth.resume();
+            playPokedexCommChirp('open');
+            setPokedexSpeakingState(true, 4500);
             synth.speak(utter);
           } catch {
             // ignore
           }
         }, 60);
       } else {
+        playPokedexCommChirp('open');
+        setPokedexSpeakingState(true, 4500);
         synth.speak(utter);
       }
     } catch (e) {

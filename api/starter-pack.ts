@@ -13,23 +13,33 @@ interface CachedEntry {
   expiresAt: number;
 }
 
+const MAX_PARAM_VERSION = 1_000_000;
 const CACHE_TTL_MS = 120_000;
 const ALIAS_CACHE_TTL_MS = 25_000;
 const STALE_FALLBACK_MAX_AGE_MS = 900_000;
 const UPSTREAM_TIMEOUT_MS = 6000;
 const MAX_CACHE_ENTRIES = 32;
+const MAX_ALIAS_ENTRIES = 16;
 const MAX_CACHE_BYTES = 4 * 1024 * 1024; // 4 MB UTF-16 budget per edge isolate
-const MAX_IN_FLIGHT_KEYS = 64;
 const ALIGNED_CACHE_CONTROL = 'public, max-age=15, s-maxage=120, stale-while-revalidate=600';
 const ALIAS_CACHE_CONTROL = 'public, max-age=5, s-maxage=25, stale-while-revalidate=60';
 
+interface UpstreamFetchResult {
+  status: number;
+  body: string;
+  etag?: string;
+  authEpoch?: number;
+  authVersion?: number;
+  hasPuzzles?: boolean;
+  errorCacheControl?: string;
+  cacheHeader: string;
+}
+
 const memoryCache = new Map<string, CachedEntry>();
+const aliasCache = new Map<string, CachedEntry>();
 let totalCacheBytes = 0;
 let latestValidEntry: CachedEntry | null = null;
-const inFlightRequests = new Map<
-  string,
-  Promise<{ status: number; body: string; etag?: string; cacheControl: string; cacheHeader: string }>
->();
+let inFlightRefresh: Promise<UpstreamFetchResult> | null = null;
 
 function getEnvVar(name: string): string {
   const procEnv = (
@@ -47,10 +57,10 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
-function parsePositiveInt(raw: string | null, fallback = 1): number {
+function parsePositiveInt(raw: string | null, fallback = 1, max = MAX_PARAM_VERSION): number {
   const parsed = Math.floor(Number(raw || ''));
   if (!Number.isSafeInteger(parsed) || parsed < 1) return fallback;
-  return parsed;
+  return Math.min(max, parsed);
 }
 
 async function computeWeakEtag(epoch: number, version: number, body: string): Promise<string> {
@@ -86,17 +96,29 @@ function pruneExpiredCache(now: number): void {
       deleteCacheEntry(key);
     }
   }
+  for (const [key, entry] of aliasCache.entries()) {
+    if (entry.expiresAt <= now) {
+      aliasCache.delete(key);
+    }
+  }
 }
 
 function getLruEntry(key: string, now: number): CachedEntry | undefined {
   const entry = memoryCache.get(key);
-  if (!entry) return undefined;
-  if (entry.expiresAt > now) {
-    // True LRU promotion on fresh hit
-    memoryCache.delete(key);
-    memoryCache.set(key, entry);
+  if (entry) {
+    if (entry.expiresAt > now) {
+      memoryCache.delete(key);
+      memoryCache.set(key, entry);
+    }
+    return entry;
   }
-  return entry;
+  const alias = aliasCache.get(key);
+  if (alias && alias.expiresAt > now) {
+    aliasCache.delete(key);
+    aliasCache.set(key, alias);
+    return alias;
+  }
+  return undefined;
 }
 
 function setBoundedCache(key: string, entry: CachedEntry, now: number): void {
@@ -115,6 +137,18 @@ function setBoundedCache(key: string, entry: CachedEntry, now: number): void {
   }
   memoryCache.set(key, entry);
   totalCacheBytes += entry.byteLength;
+}
+
+function setBoundedAliasCache(key: string, entry: CachedEntry, now: number): void {
+  if (entry.byteLength > MAX_CACHE_BYTES / 2) return;
+  aliasCache.delete(key);
+  pruneExpiredCache(now);
+  while (aliasCache.size >= MAX_ALIAS_ENTRIES) {
+    const oldestKey = aliasCache.keys().next().value;
+    if (!oldestKey) break;
+    aliasCache.delete(oldestKey);
+  }
+  aliasCache.set(key, entry);
 }
 
 function buildResponse(
@@ -190,7 +224,11 @@ export default async function handler(request: Request): Promise<Response> {
   const now = Date.now();
 
   const cached = getLruEntry(cacheKey, now);
-  if (cached && cached.expiresAt > now) {
+  if (
+    cached &&
+    cached.expiresAt > now &&
+    (cached.epoch > reqEpoch || (cached.epoch === reqEpoch && cached.catalogVersion >= reqVersion))
+  ) {
     const alignedHit = cached.epoch === reqEpoch && cached.catalogVersion === reqVersion;
     return buildResponse(
       request,
@@ -202,20 +240,8 @@ export default async function handler(request: Request): Promise<Response> {
     );
   }
 
-  let pending = inFlightRequests.get(cacheKey);
-  if (!pending) {
-    if (inFlightRequests.size >= MAX_IN_FLIGHT_KEYS && latestValidEntry) {
-      return buildResponse(
-        request,
-        latestValidEntry.body,
-        200,
-        'no-store',
-        'STALE',
-        latestValidEntry.etag
-      );
-    }
-
-    pending = (async () => {
+  if (!inFlightRefresh) {
+    inFlightRefresh = (async (): Promise<UpstreamFetchResult> => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
       try {
@@ -235,24 +261,6 @@ export default async function handler(request: Request): Promise<Response> {
 
         const rawText = await rpcRes.text();
         if (!rpcRes.ok) {
-          const fallbackStale =
-            cached?.epoch === reqEpoch && cached.catalogVersion === reqVersion
-              ? cached
-              : latestValidEntry?.epoch === reqEpoch && latestValidEntry.catalogVersion === reqVersion
-                ? latestValidEntry
-                : null;
-          if (
-            fallbackStale &&
-            Date.now() - fallbackStale.expiresAt < STALE_FALLBACK_MAX_AGE_MS
-          ) {
-            return {
-              status: 200,
-              body: fallbackStale.body,
-              etag: fallbackStale.etag,
-              cacheControl: 'no-store',
-              cacheHeader: 'STALE',
-            };
-          }
           const isMissing = rpcRes.status === 404 || rawText.includes('PGRST202');
           return {
             status: isMissing
@@ -262,8 +270,10 @@ export default async function handler(request: Request): Promise<Response> {
                 : rpcRes.status === 503 || rpcRes.status === 504
                   ? rpcRes.status
                   : 502,
-            body: JSON.stringify({ error: isMissing ? 'Starter pack RPC unavailable' : 'Upstream starter pack lookup failed' }),
-            cacheControl: 'no-store',
+            body: JSON.stringify({
+              error: isMissing ? 'Starter pack RPC unavailable' : 'Upstream starter pack lookup failed',
+            }),
+            errorCacheControl: 'no-store',
             cacheHeader: 'BYPASS',
           };
         }
@@ -276,7 +286,6 @@ export default async function handler(request: Request): Promise<Response> {
         const authEpoch = Math.max(1, Number(parsed.epoch || 1));
         const authVersion = Math.max(1, Number(parsed.catalogVersion || 1));
         const hasPuzzles = Array.isArray(parsed.puzzles) && parsed.puzzles.length > 0;
-        const versionAligned = authEpoch === reqEpoch && authVersion === reqVersion;
         const etag = hasPuzzles ? await computeWeakEtag(authEpoch, authVersion, rawText) : undefined;
 
         if (hasPuzzles && etag) {
@@ -293,72 +302,91 @@ export default async function handler(request: Request): Promise<Response> {
           };
           latestValidEntry = exactEntry;
           setBoundedCache(exactKey, exactEntry, updatedAt);
-          if (cacheKey !== exactKey) {
-            setBoundedCache(
-              cacheKey,
-              {
-                body: rawText,
-                byteLength,
-                etag,
-                epoch: authEpoch,
-                catalogVersion: authVersion,
-                expiresAt: updatedAt + ALIAS_CACHE_TTL_MS,
-              },
-              updatedAt
-            );
-          }
         }
 
         return {
           status: 200,
           body: rawText,
           etag,
-          cacheControl: !hasPuzzles
-            ? 'no-store'
-            : versionAligned
-              ? ALIGNED_CACHE_CONTROL
-              : ALIAS_CACHE_CONTROL,
+          authEpoch,
+          authVersion,
+          hasPuzzles,
           cacheHeader: 'MISS',
         };
       } catch {
-        const fallbackStale =
-          cached?.epoch === reqEpoch && cached.catalogVersion === reqVersion
-            ? cached
-            : latestValidEntry?.epoch === reqEpoch && latestValidEntry.catalogVersion === reqVersion
-              ? latestValidEntry
-              : null;
-        if (
-          fallbackStale &&
-          Date.now() - fallbackStale.expiresAt < STALE_FALLBACK_MAX_AGE_MS
-        ) {
-          return {
-            status: 200,
-            body: fallbackStale.body,
-            etag: fallbackStale.etag,
-            cacheControl: 'no-store',
-            cacheHeader: 'STALE',
-          };
-        }
         return {
           status: 503,
           body: JSON.stringify({ error: 'Failed to reach upstream starter pack service' }),
-          cacheControl: 'no-store',
+          errorCacheControl: 'no-store',
           cacheHeader: 'BYPASS',
         };
       } finally {
         clearTimeout(timeoutId);
-        inFlightRequests.delete(cacheKey);
+        inFlightRefresh = null;
       }
     })();
-    inFlightRequests.set(cacheKey, pending);
   }
 
-  const result = await pending;
+  const result = await inFlightRefresh;
+  if (result.status !== 200) {
+    const staleAt = Date.now();
+    const fallbackStale =
+      cached?.epoch === reqEpoch && cached.catalogVersion === reqVersion
+        ? cached
+        : latestValidEntry?.epoch === reqEpoch && latestValidEntry.catalogVersion === reqVersion
+          ? latestValidEntry
+          : null;
+    if (fallbackStale && staleAt - fallbackStale.expiresAt < STALE_FALLBACK_MAX_AGE_MS) {
+      return buildResponse(
+        request,
+        fallbackStale.body,
+        200,
+        'no-store',
+        'STALE',
+        fallbackStale.etag
+      );
+    }
+    return buildResponse(
+      request,
+      result.body,
+      result.status,
+      result.errorCacheControl || 'no-store',
+      result.cacheHeader,
+      result.etag
+    );
+  }
+
+  const authEpoch = result.authEpoch ?? 1;
+  const authVersion = result.authVersion ?? 1;
+  const exactKey = `${authEpoch}:${authVersion}`;
+  const isAtLeastRequested =
+    authEpoch > reqEpoch || (authEpoch === reqEpoch && authVersion >= reqVersion);
+  if (result.hasPuzzles && result.etag && cacheKey !== exactKey && isAtLeastRequested) {
+    const aliasNow = Date.now();
+    setBoundedAliasCache(
+      cacheKey,
+      {
+        body: result.body,
+        byteLength: result.body.length * 2,
+        etag: result.etag,
+        epoch: authEpoch,
+        catalogVersion: authVersion,
+        expiresAt: aliasNow + ALIAS_CACHE_TTL_MS,
+      },
+      aliasNow
+    );
+  }
+
+  const versionAligned = authEpoch === reqEpoch && authVersion === reqVersion;
   return buildResponse(
     request,
     result.body,
-    result.status,
-    result.cacheControl,
+    200,
+    !result.hasPuzzles || !isAtLeastRequested
+      ? 'no-store'
+      : versionAligned
+        ? ALIGNED_CACHE_CONTROL
+        : ALIAS_CACHE_CONTROL,
     result.cacheHeader,
     result.etag
   );

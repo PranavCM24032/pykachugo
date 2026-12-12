@@ -294,6 +294,7 @@ function toPuzzleSummary(p: Puzzle): PuzzleSummary {
         ? Math.floor(Number(p.attackId))
         : undefined,
     revealMode: p.revealMode,
+    mapReward: p.mapReward,
   };
 }
 

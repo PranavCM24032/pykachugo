@@ -1,12 +1,14 @@
 import {
   MAX_POKEMON_ID,
   MAX_PUZZLE_ID,
+  type MapRewardMode,
   type MemeEntry,
   type Puzzle,
   type RevealMode,
   type TeamEntry,
 } from '../types/game';
 import { normalizeRevealMode } from './revealMode';
+import { normalizeMapReward } from './mapProgress';
 import { getSiteUrl } from '../services/siteUrl';
 import { MAX_ATTACK_ID } from './elementResolver';
 
@@ -539,10 +541,25 @@ export async function parsePuzzlesSpreadsheet(
       const parsedReveal = normalizeRevealMode(rawRevealVal);
       if (!parsedReveal) {
         rowIssues.push(
-          'Invalid revealMode (use start, normal, mini_celebration, or end_celebration)'
+          'Invalid revealMode (use start, normal, mini_celebration, map_celebration, or end_celebration)'
         );
       } else {
         revealMode = parsedReveal;
+      }
+    }
+
+    const rawMapRewardVal = r.mapreward ?? r.map ?? r.mapfragment ?? r.mappart;
+    let mapReward: MapRewardMode | undefined;
+    if (
+      rawMapRewardVal !== undefined &&
+      rawMapRewardVal !== null &&
+      String(rawMapRewardVal).trim() !== ''
+    ) {
+      const parsedMapReward = normalizeMapReward(rawMapRewardVal);
+      if (!parsedMapReward) {
+        rowIssues.push('Invalid mapReward (use none, fragment, or complete)');
+      } else {
+        mapReward = parsedMapReward;
       }
     }
 
@@ -610,6 +627,7 @@ export async function parsePuzzlesSpreadsheet(
       pokemonName: pokemonName.slice(0, 80),
       attackId,
       revealMode,
+      mapReward,
     });
   });
 
@@ -638,6 +656,7 @@ export function downloadPuzzlesTemplateXlsx(): void {
       pokemonName: 'Pikachu',
       attackId: 3,
       revealMode: 'start',
+      mapReward: 'none',
     },
     {
       id: 22,
@@ -659,6 +678,7 @@ export function downloadPuzzlesTemplateXlsx(): void {
       pokemonName: 'Bulbasaur',
       attackId: 0,
       revealMode: 'normal',
+      mapReward: 'fragment',
     },
     {
       id: 23,
@@ -680,6 +700,7 @@ export function downloadPuzzlesTemplateXlsx(): void {
       pokemonName: 'Squirtle',
       attackId: 2,
       revealMode: 'mini_celebration',
+      mapReward: 'fragment',
     },
     {
       id: 24,
@@ -701,6 +722,7 @@ export function downloadPuzzlesTemplateXlsx(): void {
       pokemonName: 'Charizard',
       attackId: 1,
       revealMode: 'end_celebration',
+      mapReward: 'complete',
     },
   ];
 
@@ -727,6 +749,7 @@ export function exportPuzzlesToXlsx(puzzles: Puzzle[]): void {
     pokemonName: p.pokemonName,
     attackId: p.attackId || '',
     revealMode: p.revealMode || '',
+    mapReward: p.mapReward || '',
     qrUrl: getSiteUrl(`/?linkid=${encodeURIComponent(p.linkid)}`),
     source: 'PYKACHU_GO',
   }));

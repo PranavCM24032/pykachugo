@@ -559,8 +559,8 @@ export const MiniCelebrationOverlay: React.FC<MiniCelebrationOverlayProps> = ({
         : window.innerWidth < 768 || isLowSpec
           ? Math.min(rawDpr, 1.4)
           : Math.min(rawDpr, 1.75);
-      const pw = Math.round(width * dpr);
-      const ph = Math.round(height * dpr);
+      const pw = Math.max(1, Math.ceil(width * dpr));
+      const ph = Math.max(1, Math.ceil(height * dpr));
       bgCanvas.width = pw;
       bgCanvas.height = ph;
       fgCanvas.width = pw;
@@ -1443,9 +1443,11 @@ export const MiniCelebrationOverlay: React.FC<MiniCelebrationOverlayProps> = ({
       lastNow = now;
       elapsed += dt;
 
-      bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      const scaleX = bgCanvas.width / width;
+      const scaleY = bgCanvas.height / height;
+      bgCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
       bgCtx.clearRect(0, 0, width, height);
-      fgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      fgCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
       fgCtx.clearRect(0, 0, width, height);
 
       const bottomY = height;

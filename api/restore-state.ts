@@ -44,6 +44,11 @@ interface BasicResumePayload {
   totalSolveSeconds: number;
   tabSwitches: number;
   stateVersion: number;
+  globalTimerStartedAt?: number | null;
+  teamTimerOffsetSeconds?: number;
+  collectedMapPuzzles?: number[];
+  mapCompleted?: boolean;
+  serverNowMs?: number;
   updatedAt: string | null;
   email?: string;
   sessionId?: string;
@@ -98,6 +103,12 @@ function sanitizeSignedNumber(raw: unknown, fallback = 0): number {
   const num = Number(raw);
   if (!Number.isFinite(num)) return fallback;
   return Math.round(num * 100) / 100;
+}
+
+function sanitizeSignedInt(raw: unknown, min: number, max: number, fallback = 0): number {
+  const num = Math.trunc(Number(raw));
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
 }
 
 function buildJsonResponse(body: string, status: number): Response {
@@ -195,7 +206,7 @@ export default async function handler(request: Request): Promise<Response> {
   const sessionId = String(parsedBody.sessionId || '').trim();
   const sessionToken =
     String(parsedBody.sessionToken || '').trim() || extractBearerToken(request);
-  const clientEpoch = Math.max(1, sanitizePositiveInt(parsedBody.epoch, 1));
+  const clientEpoch = Math.min(1_000_000, Math.max(1, sanitizePositiveInt(parsedBody.epoch, 1)));
   const mode = String(parsedBody.mode || 'basic').trim().toLowerCase() === 'full' ? 'full' : 'basic';
 
   if (!tid || !/^[A-Z0-9_-]{1,32}$/.test(tid)) {
@@ -350,6 +361,24 @@ export default async function handler(request: Request): Promise<Response> {
         activePenalty,
       };
 
+      const rawTimerStart = Number(
+        state.timerStartedAt ?? state.globalTimerStartedAt ?? rawGameplay.globalTimerStartedAt
+      );
+      const globalTimerStartedAt =
+        Number.isFinite(rawTimerStart) && rawTimerStart > 0 ? Math.floor(rawTimerStart) : null;
+      const teamTimerOffsetSeconds = sanitizeSignedInt(
+        state.timerOffsetSeconds ?? state.teamTimerOffsetSeconds,
+        -86400,
+        86400,
+        0
+      );
+      const rawServerNow = Number(state.serverNowMs ?? data.serverNowMs);
+      const serverNowMs =
+        Number.isFinite(rawServerNow) && rawServerNow > 0 ? Math.floor(rawServerNow) : Date.now();
+
+      const collectedMapPuzzles = normalizePositiveIntList(rawGameplay.collectedMapPuzzles);
+      const mapCompleted = Boolean(rawGameplay.mapCompleted);
+
       const resume: BasicResumePayload = {
         tid: String(state.tid || tid).trim().toUpperCase(),
         teamName: String(state.teamName || '').trim(),
@@ -368,6 +397,11 @@ export default async function handler(request: Request): Promise<Response> {
         totalSolveSeconds: sanitizeNumber(state.totalSolveSeconds, 0),
         tabSwitches: penalty.tabSwitches,
         stateVersion: Math.max(1, sanitizePositiveInt(state.stateVersion, 1)),
+        globalTimerStartedAt,
+        teamTimerOffsetSeconds,
+        collectedMapPuzzles,
+        mapCompleted,
+        serverNowMs,
         updatedAt: typeof state.updatedAt === 'string' ? state.updatedAt : null,
       };
 

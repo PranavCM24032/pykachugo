@@ -6,7 +6,9 @@ import {
   type CachedSubmissionRecord,
   type FirestoreLanguage,
   type GameConfig,
+  type GlobalTimerConfig,
   type LanguageCode,
+  type MapConfig,
   type MemeEntry,
   type PersistedGameplayState,
   type PersistedPenaltySnapshot,
@@ -22,6 +24,13 @@ import {
 } from '../types/game';
 import { getCacheConfig, getGameConfig, getGameplayConfig } from './configService';
 import { normalizeRevealMode } from '../utils/revealMode';
+import {
+  clampTotalMapFragments,
+  DEFAULT_MAP_CONFIG,
+  normalizeCollectedPuzzleIds,
+  normalizeMapConfig,
+  normalizeMapReward,
+} from '../utils/mapProgress';
 import { MAX_ATTACK_ID } from '../utils/elementResolver';
 import {
   claimReadySubmissionsBatchIdb,
@@ -300,6 +309,14 @@ function formatSupabaseRpcError(
   if (errorCode === '42501') {
     return `Database permission denied (42501) during ${actionLabel}. Re-run supabase/schema.sql and verify admin login.`;
   }
+  if (
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('load failed') ||
+    lower.includes('err_network')
+  ) {
+    return `Network error during ${actionLabel}: could not reach the backend server. Check your internet connection and Supabase configuration.`;
+  }
   return rawMsg || `${actionLabel} failed${errorCode ? ` (${errorCode})` : ''}.`;
 }
 
@@ -522,6 +539,7 @@ function normalizeLoadedPuzzle(raw: Partial<Puzzle>, isCustom = false): Puzzle {
     pokemonName: String(raw.pokemonName || 'Pikachu'),
     attackId: rawAttackId >= 1 && rawAttackId <= MAX_ATTACK_ID ? rawAttackId : undefined,
     revealMode: normalizeRevealMode(raw.revealMode),
+    mapReward: normalizeMapReward(raw.mapReward),
     isCustom,
   };
 }
@@ -663,6 +681,7 @@ function mapSupabasePuzzleRow(row: Record<string, unknown>, includeSecrets = fal
           ? Number(row.attack_id)
           : undefined,
       revealMode: normalizeRevealMode(row.reveal_mode),
+      mapReward: normalizeMapReward(row.map_reward),
     },
     true
   );
@@ -698,6 +717,7 @@ function toSupabasePuzzleRow(puzzle: Puzzle): Record<string, unknown> {
     pokemon_name: String(puzzle.pokemonName || 'Pikachu'),
     attack_id: attackIdNum >= 1 && attackIdNum <= MAX_ATTACK_ID ? attackIdNum : null,
     reveal_mode: normalizeRevealMode(puzzle.revealMode) ?? null,
+    map_reward: normalizeMapReward(puzzle.mapReward) ?? null,
     updated_at: new Date().toISOString(),
   };
 }
@@ -864,8 +884,13 @@ export async function authenticateTeamCredentials(
     sessionToken?: string;
     epoch?: number;
     tabSwitchLimits?: TabSwitchLimitsConfig;
+    globalTimer?: GlobalTimerConfig;
+    mapConfig?: MapConfig;
     tabSwitches?: number;
     hasProgress?: boolean;
+    timerStartedAt?: number | null;
+    timerOffsetSeconds?: number;
+    serverNowMs?: number | null;
   };
 }> {
   const cleanEmail = normalizeEmail(emailInput);
@@ -933,8 +958,13 @@ export async function authenticateTeamCredentials(
           sessionToken?: string;
           epoch?: number;
           tabSwitchLimits?: TabSwitchLimitsConfig;
+          globalTimer?: GlobalTimerConfig;
+          mapConfig?: MapConfig;
           tabSwitches?: number;
           hasProgress?: boolean;
+          timerStartedAt?: number | null;
+          timerOffsetSeconds?: number;
+          serverNowMs?: number | null;
         };
       }
     | {
@@ -994,7 +1024,7 @@ export async function authenticateTeamCredentials(
               lastFailure = {
                 ok: false,
                 reason: 'UNAVAILABLE',
-                errorMessage: rpcRes.error.message,
+                errorMessage: formatSupabaseRpcError(rpcRes.error, 'team sign-in'),
               };
               if (attempt === 0 && transient && isBrowserOnline()) {
                 continue;
@@ -1017,8 +1047,13 @@ export async function authenticateTeamCredentials(
                 epoch?: number;
                 tabSwitchLimit?: number;
                 tabSwitchLimits?: unknown;
+                globalTimer?: unknown;
+                mapConfig?: unknown;
                 tabSwitches?: number;
                 hasProgress?: boolean;
+                timerStartedAt?: number | null;
+                timerOffsetSeconds?: number;
+                serverNowMs?: number;
               };
               if (payload.authorized && payload.tid && payload.team) {
                 const normTid = String(payload.tid).trim().toUpperCase();
@@ -1037,13 +1072,51 @@ export async function authenticateTeamCredentials(
                 if (parsedLimits) {
                   writeLocalTabSwitchLimits(parsedLimits);
                 }
+                const parsedGlobalTimer =
+                  payload.globalTimer !== undefined
+                    ? normalizeGlobalTimerConfig(payload.globalTimer)
+                    : undefined;
+                if (parsedGlobalTimer) {
+                  writeLocalGlobalTimerConfig(parsedGlobalTimer);
+                }
+                const parsedMapConfig =
+                  payload.mapConfig !== undefined
+                    ? normalizeMapConfig(payload.mapConfig)
+                    : undefined;
+                if (parsedMapConfig) {
+                  writeLocalMapConfig(parsedMapConfig);
+                }
                 const parsedEpoch = Number(payload.epoch);
+                const resolvedAuthEpoch =
+                  Number.isFinite(parsedEpoch) && parsedEpoch >= 1 ? Math.floor(parsedEpoch) : undefined;
                 const parsedTabSwitches =
                   payload.tabSwitches !== undefined
                     ? Math.max(0, Math.floor(Number(payload.tabSwitches || 0)))
                     : undefined;
                 const parsedHasProgress =
                   typeof payload.hasProgress === 'boolean' ? payload.hasProgress : undefined;
+                const rawTimerStartedAt = Number(payload.timerStartedAt ?? 0);
+                const parsedTimerStartedAt =
+                  Number.isFinite(rawTimerStartedAt) && rawTimerStartedAt > 0
+                    ? Math.floor(rawTimerStartedAt)
+                    : null;
+                const parsedTimerOffsetSeconds =
+                  payload.timerOffsetSeconds !== undefined
+                    ? clampTeamTimerOffsetSeconds(payload.timerOffsetSeconds)
+                    : undefined;
+                const rawServerNow = Number(payload.serverNowMs ?? 0);
+                const parsedServerNowMs =
+                  Number.isFinite(rawServerNow) && rawServerNow > 0
+                    ? Math.floor(rawServerNow)
+                    : null;
+                if (resolvedAuthEpoch) {
+                  if (parsedTimerStartedAt !== null) {
+                    writeLocalTeamTimerStart(normTid, resolvedAuthEpoch, parsedTimerStartedAt);
+                  }
+                  if (parsedTimerOffsetSeconds !== undefined) {
+                    writeLocalTeamTimerOffset(normTid, resolvedAuthEpoch, parsedTimerOffsetSeconds);
+                  }
+                }
                 void setSessionStateIdb(authCacheKey, {
                   tid: normTid,
                   team: payload.team,
@@ -1061,10 +1134,15 @@ export async function authenticateTeamCredentials(
                     email: cleanEmail,
                     sessionId: payload.sessionId,
                     sessionToken: payload.sessionToken,
-                    epoch: Number.isFinite(parsedEpoch) && parsedEpoch >= 1 ? Math.floor(parsedEpoch) : undefined,
+                    epoch: resolvedAuthEpoch,
                     tabSwitchLimits: parsedLimits,
+                    globalTimer: parsedGlobalTimer,
+                    mapConfig: parsedMapConfig,
                     tabSwitches: parsedTabSwitches,
                     hasProgress: parsedHasProgress,
+                    timerStartedAt: parsedTimerStartedAt,
+                    timerOffsetSeconds: parsedTimerOffsetSeconds,
+                    serverNowMs: parsedServerNowMs,
                   },
                 };
               }
@@ -1618,22 +1696,7 @@ export async function retrieveAndCacheStarterPackOnLogin(params: {
                 break;
               } else if (rpcRes.error) {
                 if (isRpcMissingError(rpcRes.error)) {
-                  const legacyRes = await withPromiseTimeout(
-                    supabaseClient.rpc('get_authorized_puzzle_catalog', {
-                      p_tid: rpcTid,
-                      p_session_id: params.sessionId || '',
-                      p_session_token: activeTeamSessionTokens.get(cleanTid) || params.sessionToken || '',
-                    }),
-                    networkMonitor.getAdaptiveRpcTimeoutMs(6000),
-                    'Supabase authorized catalog RPC fallback'
-                  );
-                  if (!legacyRes.error && legacyRes.data && typeof legacyRes.data === 'object') {
-                    recordSupabaseCallSuccess(Date.now() - startedAt);
-                    applyPayload({
-                      ...(legacyRes.data as Record<string, unknown>),
-                      starterOnly: false,
-                    });
-                  }
+                  markRpcUnavailable('get_starter_puzzle_pack');
                   break;
                 }
                 recordSupabaseCallFailure(
@@ -1872,21 +1935,7 @@ export async function preloadLinkedPuzzlePool(params: {
                 break;
               } else if (rpcRes.error) {
                 if (isRpcMissingError(rpcRes.error)) {
-                  const legacyRes = await withPromiseTimeout(
-                    supabaseClient.rpc('get_authorized_puzzle_catalog', {
-                      p_tid: cleanTid,
-                      p_session_id: params.sessionId || '',
-                      p_session_token: activeTeamSessionTokens.get(cleanTid) || params.sessionToken || '',
-                    }),
-                    networkMonitor.getAdaptiveRpcTimeoutMs(6000),
-                    'Supabase catalog fallback RPC'
-                  );
-                  if (!legacyRes.error && legacyRes.data && typeof legacyRes.data === 'object') {
-                    recordSupabaseCallSuccess(Date.now() - startedAt);
-                    if (applyPoolPayload(legacyRes.data as Record<string, unknown>)) {
-                      isPartial = false;
-                    }
-                  }
+                  markRpcUnavailable('get_linked_puzzle_pool');
                   break;
                 }
                 if (/unauthorized team session/i.test(String(rpcRes.error.message || '')) && cleanTid) {
@@ -2147,79 +2196,24 @@ export async function loadAdminCatalog(adminKey?: string): Promise<{
     }
   }
 
-  if (hasSupabaseBackend() && !adminCreds) {
-    throw new Error('Admin session expired. Sign in again to load the catalog.');
+  if (supabaseClient) {
+    if (!adminCreds) {
+      throw new Error('Admin session expired. Sign in again to load the catalog.');
+    }
+    throw new Error('Run the latest supabase/schema.sql in Supabase SQL Editor to enable admin catalog RPCs.');
   }
 
-  const [teams, remoteMemesRes, remotePuzzlesRes] = await Promise.all([
-    loadMergedTeams(),
-    supabaseClient
-      ? withPromiseTimeout(
-          supabaseClient.from('memes').select('memeid,ytlink,starttime,endtime'),
-          networkMonitor.getAdaptiveRpcTimeoutMs(5000),
-          'Supabase admin memes'
-        )
-      : Promise.resolve(null),
-    supabaseClient
-      ? withPromiseTimeout(
-          supabaseClient
-            .from('puzzles')
-            .select(
-              'id,linkid,badge_id,question_python,question_cpp,answer,next_puzzle_id,start_code,requires_start_code,location_clue,level,points,hint,has_hint,hint_penalty,tab_switch_penalty_seconds,pokemon_id,pokemon_name,attack_id,reveal_mode'
-            ),
-          networkMonitor.getAdaptiveRpcTimeoutMs(5000),
-          'Supabase admin puzzles'
-        )
-      : Promise.resolve(null),
-  ]);
-
-  if (remoteMemesRes?.error) {
-    throw new Error(formatSupabaseRpcError(remoteMemesRes.error, 'loading memes catalog'));
-  }
-  if (remotePuzzlesRes?.error) {
-    throw new Error(formatSupabaseRpcError(remotePuzzlesRes.error, 'loading puzzles catalog'));
-  }
-
-  const remoteMemes =
-    remoteMemesRes && !remoteMemesRes.error && Array.isArray(remoteMemesRes.data)
-      ? remoteMemesRes.data
-          .map((row) => mapSupabaseMemeRow(row as Record<string, unknown>))
-          .filter((m) => Boolean(m.memeid && m.ytlink))
-      : [];
-
+  const teams = await loadMergedTeams();
   const deletedMemes = new Set(overrides.memesDelete.map((m) => m.toUpperCase()));
   const memesMap = new Map<string, MemeEntry>();
-  remoteMemes.forEach((m) => {
-    const memeid = String(m.memeid || '').trim().toUpperCase();
-    const ytlink = String(m.ytlink || '').trim();
-    if (!memeid || !ytlink) return;
-    memesMap.set(memeid, {
-      memeid,
-      ytlink,
-      starttime: Number(m.starttime || 0),
-      endtime: Number(m.endtime || 0),
-      isCustom: Boolean(m.isCustom),
-    });
-  });
   Object.values(overrides.memesUpsert).forEach((m) => {
     const memeid = String(m.memeid || '').trim().toUpperCase();
     if (!memeid || deletedMemes.has(memeid)) return;
     memesMap.set(memeid, { ...m, memeid });
   });
 
-  const remotePuzzles =
-    remotePuzzlesRes && !remotePuzzlesRes.error && Array.isArray(remotePuzzlesRes.data)
-      ? remotePuzzlesRes.data
-          .map((row) => mapSupabasePuzzleRow(row as Record<string, unknown>, true))
-          .filter((p) => Boolean(p.id && p.linkid))
-      : [];
-
   const deletedPuzzles = new Set(overrides.puzzlesDelete);
   const puzzlesMap = new Map<number, Puzzle>();
-  remotePuzzles.forEach((p) => {
-    const norm = normalizeLoadedPuzzle(p, Boolean(p.isCustom));
-    puzzlesMap.set(norm.id, norm);
-  });
   Object.values(overrides.puzzlesUpsert).forEach((p) => {
     const norm = normalizeLoadedPuzzle(p, true);
     if (!deletedPuzzles.has(norm.id)) puzzlesMap.set(norm.id, norm);
@@ -2257,6 +2251,7 @@ export interface SavedGameState {
   tabSwitchCount: number;
   currentPuzzleId: number | null;
   lastSolveExit?: boolean;
+  lastSolveRepeat?: boolean;
   lastSolveRepeatPenaltyPoints?: number;
   activeRepeatAnchor?: { puzzleId: number; amount: number; anchorId: string } | null;
   revealKey?: number;
@@ -2265,6 +2260,9 @@ export interface SavedGameState {
   penaltyTotalSeconds?: number;
   penaltyRingIteration?: number;
   penaltyResetCount?: number;
+  globalTimerStartedAt?: number | null;
+  collectedMapPuzzles?: number[];
+  mapCompleted?: boolean;
 }
 
 let activeRememberedTeam: RememberedTeamInfo | null = null;
@@ -2807,6 +2805,8 @@ export function wipeAllLocalGameStorage(
     localStorage.removeItem(STORAGE_KEYS.adminsCache);
     localStorage.removeItem(STORAGE_KEYS.signedOutLock);
     localStorage.removeItem(STORAGE_KEYS.signedOutResume);
+    localStorage.removeItem(STORAGE_KEYS.globalTimerTeamStart);
+    localStorage.removeItem(STORAGE_KEYS.globalTimerTeamOffsets);
     if (clearSessionIdentity || includeCatalogOverrides) {
       localStorage.removeItem(STORAGE_KEYS.teamInfo);
     }
@@ -2821,31 +2821,6 @@ export function wipeAllLocalGameStorage(
     // ignore storage errors
   }
   void clearEpochProgressInIdb(targetEpoch, includeCatalogOverrides, clearSessionIdentity);
-  void refreshSyncStatus();
-}
-
-export function wipeLocalSolvedDataOnly(newEpoch?: number): void {
-  activeNotebookMap.clear();
-  activeHintMap.clear();
-  activeProgressMap.forEach((doc, key) => {
-    activeProgressMap.set(key, {
-      ...doc,
-      score: 0,
-      solved: [],
-      unlocked: [],
-      hintsUsed: [],
-      currentPuzzle: 0,
-      tabSwitches: 0,
-      epoch: typeof newEpoch === 'number' && newEpoch >= 1 ? newEpoch : doc.epoch,
-      updatedAt: new Date().toISOString(),
-    });
-  });
-  const targetEpoch =
-    typeof newEpoch === 'number' && newEpoch >= 1
-      ? newEpoch
-      : Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
-  localStorage.setItem(STORAGE_KEYS.gameEpoch, String(targetEpoch));
-  void clearEpochProgressInIdb(targetEpoch, false);
   void refreshSyncStatus();
 }
 
@@ -3007,6 +2982,9 @@ async function dispatchRegistrationRecordToSupabase(
                 starterRootId?: number;
                 starterKeyDigest?: string;
                 gameplayState?: PersistedGameplayState;
+                timerStartedAt?: number | null;
+                timerOffsetSeconds?: number;
+                serverNowMs?: number;
               };
             };
             return {
@@ -3073,6 +3051,7 @@ export async function submitAndSyncRegistration(params: {
   teamProgress: TeamProgressDoc;
   synced: boolean;
   syncError?: string;
+  serverNowMs?: number | null;
 }> {
   const cleanTid = params.tid.trim().toUpperCase().slice(0, 32);
   const cleanTeam = params.teamName.trim().slice(0, 60);
@@ -3202,6 +3181,22 @@ export async function submitAndSyncRegistration(params: {
     const rRootId = Math.max(0, Math.floor(Number((rState as { starterRootId?: number } | null)?.starterRootId || 0)));
     const rKeyDigest = String((rState as { starterKeyDigest?: string } | null)?.starterKeyDigest || '').trim().toLowerCase();
     const rGameplayState = (rState as { gameplayState?: PersistedGameplayState } | null)?.gameplayState;
+    const rTimerStartRaw = Number(
+      (rState as { timerStartedAt?: number | null } | null)?.timerStartedAt ??
+        rGameplayState?.globalTimerStartedAt ??
+        0
+    );
+    const rTimerStartedAt =
+      Number.isFinite(rTimerStartRaw) && rTimerStartRaw > 0 ? Math.floor(rTimerStartRaw) : null;
+    const rTimerOffsetSeconds =
+      (rState as { timerOffsetSeconds?: number } | null)?.timerOffsetSeconds !== undefined
+        ? clampTeamTimerOffsetSeconds(
+            (rState as { timerOffsetSeconds?: number } | null)?.timerOffsetSeconds
+          )
+        : undefined;
+    const rServerNowRaw = Number((rState as { serverNowMs?: number } | null)?.serverNowMs ?? 0);
+    const rServerNowMs =
+      Number.isFinite(rServerNowRaw) && rServerNowRaw > 0 ? Math.floor(rServerNowRaw) : null;
 
     if (rRootId > 0 && rKeyDigest) {
       void rememberUnlockedStartRoot(effectiveEpoch, rRootId, rKeyDigest).catch(() => {});
@@ -3239,6 +3234,18 @@ export async function submitAndSyncRegistration(params: {
         .filter((n) => n > 0 && !Number.isNaN(n))
         .sort((a, b) => a - b);
 
+      const effectiveTimerStartCandidates = [
+        rTimerStartedAt,
+        sameEffectiveLocal?.timerStartedAt,
+        sameEffectiveLocal?.gameplayState?.globalTimerStartedAt,
+      ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+      const effectiveTimerStart =
+        effectiveTimerStartCandidates.length > 0
+          ? Math.floor(Math.min(...effectiveTimerStartCandidates))
+          : null;
+      const effectiveTimerOffset =
+        rTimerOffsetSeconds ?? sameEffectiveLocal?.timerOffsetSeconds ?? 0;
+
       teamProgress = {
         ...teamProgress,
         epoch: effectiveEpoch,
@@ -3271,8 +3278,13 @@ export async function submitAndSyncRegistration(params: {
         starterKeyDigest: rKeyDigest || (sameEffectiveLocal?.starterKeyDigest ?? ''),
         gameplayState:
           rVersion >= (sameEffectiveLocal?.stateVersion ?? 0) && rGameplayState && typeof rGameplayState === 'object'
-            ? rGameplayState
+            ? {
+                ...rGameplayState,
+                ...(effectiveTimerStart ? { globalTimerStartedAt: effectiveTimerStart } : {}),
+              }
             : sameEffectiveLocal?.gameplayState,
+        timerStartedAt: effectiveTimerStart,
+        timerOffsetSeconds: effectiveTimerOffset,
         updatedAt: new Date().toISOString(),
       };
     } else if (rState) {
@@ -3293,6 +3305,19 @@ export async function submitAndSyncRegistration(params: {
       )
         .filter((n) => n > 0 && !Number.isNaN(n))
         .sort((a, b) => a - b);
+
+      const effectiveTimerStartCandidates = [
+        rTimerStartedAt,
+        teamProgress.timerStartedAt,
+        teamProgress.gameplayState?.globalTimerStartedAt,
+        readLocalTeamTimerStart(cleanTid, effectiveEpoch),
+      ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+      const effectiveTimerStart =
+        effectiveTimerStartCandidates.length > 0
+          ? Math.floor(Math.min(...effectiveTimerStartCandidates))
+          : null;
+      const effectiveTimerOffset =
+        rTimerOffsetSeconds ?? teamProgress.timerOffsetSeconds ?? 0;
 
       teamProgress = {
         ...teamProgress,
@@ -3318,8 +3343,13 @@ export async function submitAndSyncRegistration(params: {
         starterKeyDigest: rKeyDigest || (teamProgress.starterKeyDigest ?? ''),
         gameplayState:
           rVersion >= (teamProgress.stateVersion ?? 0) && rGameplayState && typeof rGameplayState === 'object'
-            ? rGameplayState
+            ? {
+                ...rGameplayState,
+                ...(effectiveTimerStart ? { globalTimerStartedAt: effectiveTimerStart } : {}),
+              }
             : teamProgress.gameplayState,
+        timerStartedAt: effectiveTimerStart,
+        timerOffsetSeconds: effectiveTimerOffset,
         currentPuzzle:
           typeof rState.currentPuzzle === 'number' && rState.currentPuzzle > 0
             ? teamProgress.currentPuzzle || rState.currentPuzzle
@@ -3330,6 +3360,13 @@ export async function submitAndSyncRegistration(params: {
             : teamProgress.totalSolveSeconds,
         updatedAt: new Date().toISOString(),
       };
+    }
+
+    if (teamProgress.timerStartedAt && teamProgress.timerStartedAt > 0) {
+      writeLocalTeamTimerStart(cleanTid, effectiveEpoch, teamProgress.timerStartedAt);
+    }
+    if (teamProgress.timerOffsetSeconds !== undefined) {
+      writeLocalTeamTimerOffset(cleanTid, effectiveEpoch, teamProgress.timerOffsetSeconds);
     }
 
     activeProgressMap.set(cleanTid, teamProgress);
@@ -3365,6 +3402,7 @@ export async function submitAndSyncRegistration(params: {
       registration: regRecord,
       teamProgress,
       synced: true,
+      serverNowMs: rServerNowMs,
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'Database sync failed';
@@ -4252,15 +4290,48 @@ async function dispatchGameplayStateToSupabase(
       return;
     }
 
-    const resData = rpcRes.data as { ok?: boolean; stateVersion?: number; epochMismatch?: boolean } | null;
+    const resData = rpcRes.data as {
+      ok?: boolean;
+      stateVersion?: number;
+      epochMismatch?: boolean;
+      timerStartedAt?: number | null;
+      timerOffsetSeconds?: number;
+    } | null;
     if (resData?.epochMismatch) {
       pendingGameplaySaveMap.delete(cleanTid);
       return;
     }
-    if (resData?.stateVersion && Number(resData.stateVersion) > payload.stateVersion) {
+    const confirmedTimerStartRaw = Number(resData?.timerStartedAt ?? 0);
+    const confirmedTimerStart =
+      Number.isFinite(confirmedTimerStartRaw) && confirmedTimerStartRaw > 0
+        ? Math.floor(confirmedTimerStartRaw)
+        : null;
+    if (confirmedTimerStart !== null) {
+      writeLocalTeamTimerStart(cleanTid, payload.epoch, confirmedTimerStart);
+    }
+    if (resData?.timerOffsetSeconds !== undefined) {
+      writeLocalTeamTimerOffset(
+        cleanTid,
+        payload.epoch,
+        clampTeamTimerOffsetSeconds(resData.timerOffsetSeconds)
+      );
+    }
+    if (
+      (resData?.stateVersion && Number(resData.stateVersion) > payload.stateVersion) ||
+      confirmedTimerStart !== null ||
+      resData?.timerOffsetSeconds !== undefined
+    ) {
       const existing = activeProgressMap.get(cleanTid);
       if (existing) {
-        existing.stateVersion = Number(resData.stateVersion);
+        if (resData?.stateVersion && Number(resData.stateVersion) > payload.stateVersion) {
+          existing.stateVersion = Number(resData.stateVersion);
+        }
+        if (confirmedTimerStart !== null) {
+          existing.timerStartedAt = confirmedTimerStart;
+        }
+        if (resData?.timerOffsetSeconds !== undefined) {
+          existing.timerOffsetSeconds = clampTeamTimerOffsetSeconds(resData.timerOffsetSeconds);
+        }
         await setSessionStateIdb(`progress:${cleanTid}`, existing).catch(() => {});
       }
     }
@@ -4351,6 +4422,30 @@ export async function saveTeamGameplayStateToDb(
       ? sameEpochPrev.currentStep
       : 2;
 
+  const localTimerStartVal = Number(
+    params.gameplayState?.globalTimerStartedAt ??
+      sameEpochPrev?.timerStartedAt ??
+      sameEpochPrev?.gameplayState?.globalTimerStartedAt ??
+      0
+  );
+  const resolvedDocTimerStart =
+    Number.isFinite(localTimerStartVal) && localTimerStartVal > 0
+      ? Math.floor(localTimerStartVal)
+      : null;
+  const mergedMapPuzzles = normalizeCollectedPuzzleIds([
+    ...(sameEpochPrev?.gameplayState?.collectedMapPuzzles || []),
+    ...(params.gameplayState?.collectedMapPuzzles || []),
+  ]);
+  const mergedMapCompleted = Boolean(
+    sameEpochPrev?.gameplayState?.mapCompleted || params.gameplayState?.mapCompleted
+  );
+  const mergedGameplayState: PersistedGameplayState = {
+    ...(params.gameplayState || sameEpochPrev?.gameplayState || {}),
+    collectedMapPuzzles: mergedMapPuzzles,
+    mapCompleted: mergedMapCompleted,
+    ...(resolvedDocTimerStart ? { globalTimerStartedAt: resolvedDocTimerStart } : {}),
+  };
+
   const nextDoc: TeamProgressDoc = {
     tid: cleanTid,
     teamName: params.teamName || sameEpochPrev?.teamName || cleanTid,
@@ -4375,7 +4470,9 @@ export async function saveTeamGameplayStateToDb(
     currentStep: effectiveCurrentStep,
     starterRootId,
     starterKeyDigest,
-    gameplayState: params.gameplayState || sameEpochPrev?.gameplayState || {},
+    gameplayState: mergedGameplayState,
+    timerStartedAt: resolvedDocTimerStart,
+    timerOffsetSeconds: sameEpochPrev?.timerOffsetSeconds ?? readLocalTeamTimerOffset(cleanTid, cleanEpoch),
     epoch: cleanEpoch,
     registeredAt: sameEpochPrev?.registeredAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -4460,6 +4557,7 @@ export async function restoreTeamGameplayStateFromDb(params: {
   epoch: number;
   teamProgress: TeamProgressDoc | null;
   source: 'supabase' | 'indexeddb';
+  serverNowMs?: number | null;
 }> {
   const cleanTid = String(params.tid || '').trim().toUpperCase();
   const localEpoch = Math.max(1, Math.floor(params.epoch || 1));
@@ -4546,6 +4644,9 @@ export async function restoreTeamGameplayStateFromDb(params: {
         starterRootId?: number;
         starterKeyDigest?: string;
         gameplayState?: PersistedGameplayState;
+        timerStartedAt?: number | null;
+        timerOffsetSeconds?: number;
+        serverNowMs?: number;
         updatedAt?: string;
       };
     } | null;
@@ -4618,6 +4719,52 @@ export async function restoreTeamGameplayStateFromDb(params: {
       void rememberUnlockedStartRoot(remoteEpoch, starterRootId, starterKeyDigest).catch(() => {});
     }
 
+    const remoteTimerStartRaw = Number(
+      r.timerStartedAt ?? r.gameplayState?.globalTimerStartedAt ?? 0
+    );
+    const localTimerStartRaw = Number(
+      localEffective?.timerStartedAt ??
+        localEffective?.gameplayState?.globalTimerStartedAt ??
+        readLocalTeamTimerStart(cleanTid, remoteEpoch) ??
+        0
+    );
+    const startCandidates = [remoteTimerStartRaw, localTimerStartRaw].filter(
+      (n) => Number.isFinite(n) && n > 0
+    );
+    const reconciledTimerStart =
+      startCandidates.length > 0 ? Math.floor(Math.min(...startCandidates)) : null;
+    const reconciledTimerOffset =
+      r.timerOffsetSeconds !== undefined
+        ? clampTeamTimerOffsetSeconds(r.timerOffsetSeconds)
+        : (localEffective?.timerOffsetSeconds ?? readLocalTeamTimerOffset(cleanTid, remoteEpoch));
+    const restoreServerNowRaw = Number(r.serverNowMs ?? 0);
+    const restoreServerNowMs =
+      Number.isFinite(restoreServerNowRaw) && restoreServerNowRaw > 0
+        ? Math.floor(restoreServerNowRaw)
+        : null;
+
+    if (reconciledTimerStart !== null) {
+      writeLocalTeamTimerStart(cleanTid, remoteEpoch, reconciledTimerStart);
+    }
+    writeLocalTeamTimerOffset(cleanTid, remoteEpoch, reconciledTimerOffset);
+
+    const baseGameplayState = remoteIsNewer
+      ? (r.gameplayState || localEffective?.gameplayState || {})
+      : (localEffective?.gameplayState || r.gameplayState || {});
+    const reconciledMapPuzzles = normalizeCollectedPuzzleIds([
+      ...(r.gameplayState?.collectedMapPuzzles || []),
+      ...(localEffective?.gameplayState?.collectedMapPuzzles || []),
+    ]);
+    const reconciledMapCompleted = Boolean(
+      r.gameplayState?.mapCompleted || localEffective?.gameplayState?.mapCompleted
+    );
+    const reconciledGameplayState: PersistedGameplayState = {
+      ...baseGameplayState,
+      collectedMapPuzzles: reconciledMapPuzzles,
+      mapCompleted: reconciledMapCompleted,
+      ...(reconciledTimerStart ? { globalTimerStartedAt: reconciledTimerStart } : {}),
+    };
+
     const reconciled: TeamProgressDoc = {
       tid: cleanTid,
       teamName: r.teamName || localEffective?.teamName || cleanTid,
@@ -4646,9 +4793,9 @@ export async function restoreTeamGameplayStateFromDb(params: {
       currentStep: remoteIsNewer ? rStep : (localEffective?.currentStep ?? rStep),
       starterRootId,
       starterKeyDigest,
-      gameplayState: remoteIsNewer
-        ? (r.gameplayState || localEffective?.gameplayState || {})
-        : (localEffective?.gameplayState || r.gameplayState || {}),
+      gameplayState: reconciledGameplayState,
+      timerStartedAt: reconciledTimerStart,
+      timerOffsetSeconds: reconciledTimerOffset,
       epoch: remoteEpoch,
       registeredAt: localEffective?.registeredAt,
       updatedAt: r.updatedAt || new Date().toISOString(),
@@ -4693,6 +4840,7 @@ export async function restoreTeamGameplayStateFromDb(params: {
       epoch: remoteEpoch,
       teamProgress: reconciled,
       source: 'supabase',
+      serverNowMs: restoreServerNowMs,
     };
   } catch {
     return {
@@ -5144,22 +5292,21 @@ export interface AdminTeamProgressRow {
   currentPuzzle: number;
   tabSwitches: number;
   totalSolveSeconds: number;
+  timerStartedAt: number | null;
+  timerOffsetSeconds: number;
   epoch: number;
   registeredAt: string;
   updatedAt: string;
 }
 
-const ADMIN_LOG_SELECT_COLUMNS =
-  'id,action,level,tid,team_name,email,mission,language,session_id,puzzle_id,linkid,status,wrong_attempts,tab_switches,hint_used,scan_count,points_earned,points_lost,points,total_score,solve_seconds,unlocked_puzzles,solved_puzzles,client_timestamp,last_active,registered_at,created_at';
-const ADMIN_LOG_LEGACY_SELECT_COLUMNS =
-  'id,action,level,tid,team_name,email,mission,language,session_id,puzzle_id,linkid,status,wrong_attempts,tab_switches,hint_used,scan_count,points_earned,points_lost,points,total_score,unlocked_puzzles,solved_puzzles,client_timestamp,last_active,registered_at,created_at';
-
-const ADMIN_PROGRESS_SELECT_COLUMNS =
-  'tid,team_name,email,mission,language,session_id,score,solved,unlocked,hints_used,current_puzzle,tab_switches,total_solve_seconds,epoch,registered_at,updated_at';
-const ADMIN_PROGRESS_LEGACY_SELECT_COLUMNS =
-  'tid,team_name,email,mission,language,session_id,score,solved,unlocked,hints_used,current_puzzle,tab_switches,epoch,registered_at,updated_at';
-
 function normalizeAdminProgressRow(raw: Record<string, unknown>): AdminTeamProgressRow {
+  const rawTimerStart = Number(raw.timerStartedAt ?? raw.timer_started_at ?? 0);
+  const timerStartedAt =
+    Number.isFinite(rawTimerStart) && rawTimerStart > 0 ? Math.floor(rawTimerStart) : null;
+  const rawTimerOffset = Math.trunc(Number(raw.timerOffsetSeconds ?? raw.timer_offset_seconds ?? 0));
+  const timerOffsetSeconds = Number.isFinite(rawTimerOffset)
+    ? Math.max(-86_400, Math.min(86_400, rawTimerOffset))
+    : 0;
   return {
     tid: String(raw.tid || '').trim().toUpperCase(),
     teamName: String(raw.team_name || ''),
@@ -5174,6 +5321,8 @@ function normalizeAdminProgressRow(raw: Record<string, unknown>): AdminTeamProgr
     currentPuzzle: Number(raw.current_puzzle || 0) || 0,
     tabSwitches: Number(raw.tab_switches || 0) || 0,
     totalSolveSeconds: Math.max(0, Number(raw.totalSolveSeconds ?? raw.total_solve_seconds ?? 0) || 0),
+    timerStartedAt,
+    timerOffsetSeconds,
     epoch: Number(raw.epoch || 1) || 1,
     registeredAt: String(raw.registered_at || ''),
     updatedAt: String(raw.updated_at || ''),
@@ -5236,11 +5385,6 @@ export function subscribeAdminRealtime(onChange: () => void): () => void {
 
   const channel = supabaseClient
     .channel(`admin-live-${Date.now()}`)
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'puzzle_logs' },
-      trigger
-    )
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'team_progress' },
@@ -5399,7 +5543,10 @@ export async function fetchAdminLogs(
         } else if (maxIso) {
           lastAdminDeltaCursorIso = maxIso;
         }
-        const logs = rpcBatch.collectedRpcLogs.map((r, i) => normalizeRemoteAdminRow(r, i));
+        const orderedRawLogs = effectiveFullSnapshot
+          ? [...rpcBatch.collectedRpcLogs].reverse()
+          : rpcBatch.collectedRpcLogs;
+        const logs = orderedRawLogs.map((r, i) => normalizeRemoteAdminRow(r, i));
         return {
           epoch: rpcBatch.resolvedEpoch,
           logs,
@@ -5412,137 +5559,11 @@ export async function fetchAdminLogs(
       }
     }
 
-    // 2. Fallback ONLY when admin_fetch_logs RPC is missing (legacy pre-lockdown schema)
-    const metaRes = await withPromiseTimeout(
-      supabaseClient.from('game_meta').select('epoch').eq('id', 1).maybeSingle(),
-      networkMonitor.getAdaptiveRpcTimeoutMs(4500),
-      'Supabase admin meta check'
+    throw new Error(
+      adminCreds
+        ? 'Run the latest supabase/schema.sql in Supabase SQL Editor to enable admin telemetry.'
+        : 'Admin session expired. Sign in again to load telemetry.'
     );
-    if (metaRes.error) throw new Error(formatSupabaseRpcError(metaRes.error, 'reading game metadata'));
-    const remoteEpoch = Math.max(localEpoch, Math.floor(Number(metaRes.data?.epoch || localEpoch)));
-    const needsFullSnapshot =
-      sinceRow <= 2 || !lastAdminDeltaCursorIso || lastAdminDeltaEpoch !== remoteEpoch;
-
-    let primaryProgressQuery = supabaseClient
-      .from('team_progress')
-      .select(ADMIN_PROGRESS_SELECT_COLUMNS)
-      .eq('epoch', remoteEpoch);
-    if (!needsFullSnapshot) {
-      primaryProgressQuery = primaryProgressQuery.gte('updated_at', overlapIso);
-    }
-    const primaryProgressRes = await withPromiseTimeout(
-      primaryProgressQuery.order('updated_at', { ascending: false }).limit(1000),
-      networkMonitor.getAdaptiveRpcTimeoutMs(6000),
-      'Supabase admin team_progress'
-    );
-    let progressError = primaryProgressRes.error;
-    let rawProgressData: unknown = primaryProgressRes.data;
-    if (progressError && /total_solve_seconds|column/i.test(progressError.message || '')) {
-      let legacyProgressQuery = supabaseClient
-        .from('team_progress')
-        .select(ADMIN_PROGRESS_LEGACY_SELECT_COLUMNS)
-        .eq('epoch', remoteEpoch);
-      if (!needsFullSnapshot) {
-        legacyProgressQuery = legacyProgressQuery.gte('updated_at', overlapIso);
-      }
-      const legacyProgressRes = await withPromiseTimeout(
-        legacyProgressQuery.order('updated_at', { ascending: false }).limit(1000),
-        networkMonitor.getAdaptiveRpcTimeoutMs(6000),
-        'Supabase admin team_progress legacy'
-      );
-      progressError = legacyProgressRes.error;
-      rawProgressData = legacyProgressRes.data;
-    }
-    if (progressError) {
-      throw new Error(formatSupabaseRpcError(progressError, 'fetching team progress'));
-    }
-
-    const teamProgress = Array.isArray(rawProgressData)
-      ? (rawProgressData as Record<string, unknown>[])
-          .map(normalizeAdminProgressRow)
-          .filter((r) => Boolean(r.tid))
-      : [];
-
-    const collected: Record<string, unknown>[] = [];
-    let useLegacyLogCols = false;
-
-    if (needsFullSnapshot) {
-      for (let page = 0; page < SNAPSHOT_MAX_PAGES; page++) {
-        const from = page * PAGE_SIZE;
-        const runLogsSnapshot = (legacy: boolean) =>
-          withPromiseTimeout(
-            supabaseClient
-              .from('puzzle_logs')
-              .select(legacy ? ADMIN_LOG_LEGACY_SELECT_COLUMNS : ADMIN_LOG_SELECT_COLUMNS)
-              .eq('epoch', remoteEpoch)
-              .order('last_active', { ascending: true })
-              .order('id', { ascending: true })
-              .range(from, from + PAGE_SIZE - 1),
-            networkMonitor.getAdaptiveRpcTimeoutMs(10_000),
-            legacy ? 'Supabase admin logs snapshot legacy' : 'Supabase admin logs snapshot'
-          );
-        let logsRes = await runLogsSnapshot(useLegacyLogCols);
-        if (!useLegacyLogCols && logsRes.error && /solve_seconds|column/i.test(logsRes.error.message || '')) {
-          useLegacyLogCols = true;
-          logsRes = await runLogsSnapshot(true);
-        }
-        if (logsRes.error) throw new Error(formatSupabaseRpcError(logsRes.error, 'fetching admin logs'));
-        const chunk = ((logsRes.data || []) as unknown) as Record<string, unknown>[];
-        collected.push(...chunk);
-        if (chunk.length < PAGE_SIZE) break;
-      }
-
-      const maxIso = extractMaxActivityIso(collected) || new Date().toISOString();
-      lastAdminDeltaEpoch = remoteEpoch;
-      lastAdminDeltaCursorIso = maxIso;
-
-      const logs = collected.map((r, i) => normalizeRemoteAdminRow(r, i));
-      return {
-        epoch: remoteEpoch,
-        logs,
-        teamProgress,
-        nextSinceRow: Math.max(3, logs.length + 2),
-        fullSnapshot: true,
-      };
-    }
-
-    for (let page = 0; page < DELTA_MAX_PAGES; page++) {
-      const from = page * PAGE_SIZE;
-      const runLogsDelta = (legacy: boolean) =>
-        withPromiseTimeout(
-          supabaseClient
-            .from('puzzle_logs')
-            .select(legacy ? ADMIN_LOG_LEGACY_SELECT_COLUMNS : ADMIN_LOG_SELECT_COLUMNS)
-            .eq('epoch', remoteEpoch)
-            .gte('last_active', overlapIso)
-            .order('last_active', { ascending: true })
-            .order('id', { ascending: true })
-            .range(from, from + PAGE_SIZE - 1),
-          networkMonitor.getAdaptiveRpcTimeoutMs(8000),
-          legacy ? 'Supabase admin logs delta legacy' : 'Supabase admin logs delta'
-        );
-      let deltaRes = await runLogsDelta(useLegacyLogCols);
-      if (!useLegacyLogCols && deltaRes.error && /solve_seconds|column/i.test(deltaRes.error.message || '')) {
-        useLegacyLogCols = true;
-        deltaRes = await runLogsDelta(true);
-      }
-      if (deltaRes.error) throw new Error(formatSupabaseRpcError(deltaRes.error, 'fetching admin delta logs'));
-      const chunk = ((deltaRes.data || []) as unknown) as Record<string, unknown>[];
-      collected.push(...chunk);
-      if (chunk.length < PAGE_SIZE) break;
-    }
-
-    const maxIso = extractMaxActivityIso([...collected, ...teamProgress]);
-    if (maxIso) lastAdminDeltaCursorIso = maxIso;
-
-    const deltaLogs = collected.map((r, i) => normalizeRemoteAdminRow(r, i));
-    return {
-      epoch: remoteEpoch,
-      logs: deltaLogs,
-      teamProgress,
-      nextSinceRow: Math.max(3, sinceRow + deltaLogs.length),
-      fullSnapshot: false,
-    };
   }
 
   const localEpoch = Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
@@ -5601,38 +5622,6 @@ export async function adminResetAllData(
   return nextEpoch;
 }
 
-async function bumpSupabaseCatalogVersion(localVersion: number): Promise<number> {
-  const client = isBrowserOnline() ? getSupabaseClient() : null;
-  if (!client) return localVersion;
-  try {
-    const curRes = await withPromiseTimeout(
-      client.from('game_meta').select('catalog_version').eq('id', 1).maybeSingle(),
-      3500,
-      'Supabase read catalog version'
-    );
-    const remoteVer = Number(curRes.data?.catalog_version || 0);
-    const nextVersion = Math.max(localVersion, remoteVer + 1);
-    await withPromiseTimeout(
-      client
-        .from('game_meta')
-        .upsert(
-          { id: 1, catalog_version: nextVersion, updated_at: new Date().toISOString() },
-          { onConflict: 'id' }
-        ),
-      4000,
-      'Supabase catalog version bump'
-    );
-    const currentOverrides = readLocalOverrides();
-    if (nextVersion > currentOverrides.catalogVersion) {
-      currentOverrides.catalogVersion = nextVersion;
-      writeLocalOverrides(currentOverrides);
-    }
-    return nextVersion;
-  } catch {
-    return localVersion;
-  }
-}
-
 // ==========================================
 // ADMIN CREATOR STUDIO (SUPABASE + IDB INVALIDATION)
 // ==========================================
@@ -5677,48 +5666,28 @@ export async function adminUpsertTeams(entries: TeamEntry[], adminKey: string): 
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before saving teams.');
     }
-    let syncedViaRpc = false;
-    if (!isRpcMarkedUnavailable('admin_upsert_teams')) {
-      let rpcWorked = true;
-      // Chunk to 25 teams/RPC so server-side bcrypt (cost 10) never hits PostgREST statement timeout on 300-team CSV imports
-      const TEAM_UPSERT_CHUNK = 25;
-      for (let i = 0; i < validNormalized.length; i += TEAM_UPSERT_CHUNK) {
-        const chunk = validNormalized.slice(i, i + TEAM_UPSERT_CHUNK).map(toSupabaseTeamRow);
-        const rpcRes = await withAbortableRpcTimeout(
-          (signal) =>
-            client
-              .rpc('admin_upsert_teams', {
-                p_email: adminCreds.email,
-                p_password: adminCreds.password,
-                p_rows: chunk,
-              })
-              .abortSignal(signal),
-          networkMonitor.getAdaptiveRpcTimeoutMs(25_000),
-          'Supabase admin_upsert_teams RPC'
-        );
-        if (rpcRes.error) {
-          if (isRpcMissingError(rpcRes.error)) {
-            markRpcUnavailable('admin_upsert_teams');
-            rpcWorked = false;
-            break;
-          }
-          throw new Error(formatSupabaseRpcError(rpcRes.error, 'saving teams'));
+    // Chunk to 25 teams/RPC so server-side bcrypt (cost 10) never hits PostgREST statement timeout on 300-team CSV imports
+    const TEAM_UPSERT_CHUNK = 25;
+    for (let i = 0; i < validNormalized.length; i += TEAM_UPSERT_CHUNK) {
+      const chunk = validNormalized.slice(i, i + TEAM_UPSERT_CHUNK).map(toSupabaseTeamRow);
+      const rpcRes = await withAbortableRpcTimeout(
+        (signal) =>
+          client
+            .rpc('admin_upsert_teams', {
+              p_email: adminCreds.email,
+              p_password: adminCreds.password,
+              p_rows: chunk,
+            })
+            .abortSignal(signal),
+        networkMonitor.getAdaptiveRpcTimeoutMs(25_000),
+        'Supabase admin_upsert_teams RPC'
+      );
+      if (rpcRes.error) {
+        if (isRpcMissingError(rpcRes.error)) {
+          throw new Error('Run the latest supabase/schema.sql in Supabase SQL Editor to enable saving teams.');
         }
+        throw new Error(formatSupabaseRpcError(rpcRes.error, 'saving teams'));
       }
-      syncedViaRpc = rpcWorked;
-    }
-
-    if (!syncedViaRpc) {
-      for (let i = 0; i < validNormalized.length; i += 200) {
-        const chunk = validNormalized.slice(i, i + 200).map(toSupabaseTeamRow);
-        const { error } = await withPromiseTimeout(
-          client.from('teams').upsert(chunk, { onConflict: 'tid' }),
-          networkMonitor.getAdaptiveRpcTimeoutMs(10_000),
-          'Supabase upsert teams'
-        );
-        if (error) throw new Error(formatSupabaseRpcError(error, 'saving teams'));
-      }
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
     }
 
     // Never persist plaintext team security keys in localStorage once Supabase is active
@@ -5758,36 +5727,23 @@ export async function adminDeleteTeamCatalog(tid: string, adminKey: string): Pro
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before deleting teams.');
     }
-    let handledViaRpc = false;
-    if (!isRpcMarkedUnavailable('admin_delete_team')) {
-      const rpcRes = await withAbortableRpcTimeout(
-        (signal) =>
-          client
-            .rpc('admin_delete_team', {
-              p_email: adminCreds.email,
-              p_password: adminCreds.password,
-              p_tid: cleanTid,
-            })
-            .abortSignal(signal),
-        networkMonitor.getAdaptiveRpcTimeoutMs(8000),
-        'Supabase admin_delete_team RPC'
-      );
-      if (!rpcRes.error) {
-        handledViaRpc = true;
-      } else if (isRpcMissingError(rpcRes.error)) {
-        markRpcUnavailable('admin_delete_team');
-      } else {
-        throw new Error(formatSupabaseRpcError(rpcRes.error, 'deleting team'));
+    const rpcRes = await withAbortableRpcTimeout(
+      (signal) =>
+        client
+          .rpc('admin_delete_team', {
+            p_email: adminCreds.email,
+            p_password: adminCreds.password,
+            p_tid: cleanTid,
+          })
+          .abortSignal(signal),
+      networkMonitor.getAdaptiveRpcTimeoutMs(8000),
+      'Supabase admin_delete_team RPC'
+    );
+    if (rpcRes.error) {
+      if (isRpcMissingError(rpcRes.error)) {
+        throw new Error('Run the latest supabase/schema.sql in Supabase SQL Editor to enable deleting teams.');
       }
-    }
-    if (!handledViaRpc) {
-      const { error } = await withPromiseTimeout(
-        client.from('teams').delete().eq('tid', cleanTid),
-        networkMonitor.getAdaptiveRpcTimeoutMs(8000),
-        'Supabase delete team'
-      );
-      if (error) throw new Error(formatSupabaseRpcError(error, 'deleting team'));
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
+      throw new Error(formatSupabaseRpcError(rpcRes.error, 'deleting team'));
     }
   }
 
@@ -5833,36 +5789,23 @@ export async function adminUpsertMemes(entries: MemeEntry[], adminKey: string): 
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before saving memes.');
     }
-    let handledViaRpc = false;
-    if (!isRpcMarkedUnavailable('admin_upsert_memes')) {
-      const rpcRes = await withAbortableRpcTimeout(
-        (signal) =>
-          client
-            .rpc('admin_upsert_memes', {
-              p_email: adminCreds.email,
-              p_password: adminCreds.password,
-              p_rows: validNormalized.map(toSupabaseMemeRow),
-            })
-            .abortSignal(signal),
-        networkMonitor.getAdaptiveRpcTimeoutMs(10_000),
-        'Supabase admin_upsert_memes RPC'
-      );
-      if (!rpcRes.error) {
-        handledViaRpc = true;
-      } else if (isRpcMissingError(rpcRes.error)) {
-        markRpcUnavailable('admin_upsert_memes');
-      } else {
-        throw new Error(formatSupabaseRpcError(rpcRes.error, 'saving memes'));
+    const rpcRes = await withAbortableRpcTimeout(
+      (signal) =>
+        client
+          .rpc('admin_upsert_memes', {
+            p_email: adminCreds.email,
+            p_password: adminCreds.password,
+            p_rows: validNormalized.map(toSupabaseMemeRow),
+          })
+          .abortSignal(signal),
+      networkMonitor.getAdaptiveRpcTimeoutMs(10_000),
+      'Supabase admin_upsert_memes RPC'
+    );
+    if (rpcRes.error) {
+      if (isRpcMissingError(rpcRes.error)) {
+        throw new Error('Run the latest supabase/schema.sql in Supabase SQL Editor to enable saving memes.');
       }
-    }
-    if (!handledViaRpc) {
-      const { error } = await withPromiseTimeout(
-        client.from('memes').upsert(validNormalized.map(toSupabaseMemeRow), { onConflict: 'memeid' }),
-        networkMonitor.getAdaptiveRpcTimeoutMs(10_000),
-        'Supabase upsert memes'
-      );
-      if (error) throw new Error(formatSupabaseRpcError(error, 'saving memes'));
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
+      throw new Error(formatSupabaseRpcError(rpcRes.error, 'saving memes'));
     }
     validNormalized.forEach((cleanEntry) => {
       delete overrides.memesUpsert[cleanEntry.memeid];
@@ -5894,36 +5837,23 @@ export async function adminDeleteMemeCatalog(memeid: string, adminKey: string): 
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before deleting memes.');
     }
-    let handledViaRpc = false;
-    if (!isRpcMarkedUnavailable('admin_delete_meme')) {
-      const rpcRes = await withAbortableRpcTimeout(
-        (signal) =>
-          client
-            .rpc('admin_delete_meme', {
-              p_email: adminCreds.email,
-              p_password: adminCreds.password,
-              p_memeid: cleanId,
-            })
-            .abortSignal(signal),
-        networkMonitor.getAdaptiveRpcTimeoutMs(8000),
-        'Supabase admin_delete_meme RPC'
-      );
-      if (!rpcRes.error) {
-        handledViaRpc = true;
-      } else if (isRpcMissingError(rpcRes.error)) {
-        markRpcUnavailable('admin_delete_meme');
-      } else {
-        throw new Error(formatSupabaseRpcError(rpcRes.error, 'deleting meme'));
+    const rpcRes = await withAbortableRpcTimeout(
+      (signal) =>
+        client
+          .rpc('admin_delete_meme', {
+            p_email: adminCreds.email,
+            p_password: adminCreds.password,
+            p_memeid: cleanId,
+          })
+          .abortSignal(signal),
+      networkMonitor.getAdaptiveRpcTimeoutMs(8000),
+      'Supabase admin_delete_meme RPC'
+    );
+    if (rpcRes.error) {
+      if (isRpcMissingError(rpcRes.error)) {
+        throw new Error('Run the latest supabase/schema.sql in Supabase SQL Editor to enable deleting memes.');
       }
-    }
-    if (!handledViaRpc) {
-      const { error } = await withPromiseTimeout(
-        client.from('memes').delete().eq('memeid', cleanId),
-        networkMonitor.getAdaptiveRpcTimeoutMs(8000),
-        'Supabase delete meme'
-      );
-      if (error) throw new Error(formatSupabaseRpcError(error, 'deleting meme'));
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
+      throw new Error(formatSupabaseRpcError(rpcRes.error, 'deleting meme'));
     }
   }
 
@@ -5959,46 +5889,26 @@ export async function adminUpsertPuzzles(entries: Puzzle[], adminKey: string): P
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before saving puzzles.');
     }
-    let syncedViaRpc = false;
-    if (!isRpcMarkedUnavailable('admin_upsert_puzzles')) {
-      let rpcWorked = true;
-      for (let i = 0; i < validNormalized.length; i += 100) {
-        const chunk = validNormalized.slice(i, i + 100).map(toSupabasePuzzleRow);
-        const rpcRes = await withAbortableRpcTimeout(
-          (signal) =>
-            client
-              .rpc('admin_upsert_puzzles', {
-                p_email: adminCreds.email,
-                p_password: adminCreds.password,
-                p_rows: chunk,
-              })
-              .abortSignal(signal),
-          networkMonitor.getAdaptiveRpcTimeoutMs(12_000),
-          'Supabase admin_upsert_puzzles RPC'
-        );
-        if (rpcRes.error) {
-          if (isRpcMissingError(rpcRes.error)) {
-            markRpcUnavailable('admin_upsert_puzzles');
-            rpcWorked = false;
-            break;
-          }
-          throw new Error(formatSupabaseRpcError(rpcRes.error, 'saving puzzles'));
+    for (let i = 0; i < validNormalized.length; i += 100) {
+      const chunk = validNormalized.slice(i, i + 100).map(toSupabasePuzzleRow);
+      const rpcRes = await withAbortableRpcTimeout(
+        (signal) =>
+          client
+            .rpc('admin_upsert_puzzles', {
+              p_email: adminCreds.email,
+              p_password: adminCreds.password,
+              p_rows: chunk,
+            })
+            .abortSignal(signal),
+        networkMonitor.getAdaptiveRpcTimeoutMs(12_000),
+        'Supabase admin_upsert_puzzles RPC'
+      );
+      if (rpcRes.error) {
+        if (isRpcMissingError(rpcRes.error)) {
+          throw new Error('Run the latest supabase/schema.sql in Supabase SQL Editor to enable saving puzzles.');
         }
+        throw new Error(formatSupabaseRpcError(rpcRes.error, 'saving puzzles'));
       }
-      syncedViaRpc = rpcWorked;
-    }
-
-    if (!syncedViaRpc) {
-      for (let i = 0; i < validNormalized.length; i += 100) {
-        const chunk = validNormalized.slice(i, i + 100).map(toSupabasePuzzleRow);
-        const { error } = await withPromiseTimeout(
-          client.from('puzzles').upsert(chunk, { onConflict: 'id' }),
-          networkMonitor.getAdaptiveRpcTimeoutMs(12_000),
-          'Supabase upsert puzzles'
-        );
-        if (error) throw new Error(formatSupabaseRpcError(error, 'saving puzzles'));
-      }
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
     }
 
     // Never retain plaintext puzzle answers/start codes in localStorage once Supabase is active
@@ -6032,36 +5942,23 @@ export async function adminDeletePuzzleCatalog(id: number, adminKey: string): Pr
     if (!adminCreds) {
       throw new Error('Admin session expired. Sign in again before deleting puzzles.');
     }
-    let handledViaRpc = false;
-    if (!isRpcMarkedUnavailable('admin_delete_puzzle')) {
-      const rpcRes = await withAbortableRpcTimeout(
-        (signal) =>
-          client
-            .rpc('admin_delete_puzzle', {
-              p_email: adminCreds.email,
-              p_password: adminCreds.password,
-              p_id: pid,
-            })
-            .abortSignal(signal),
-        networkMonitor.getAdaptiveRpcTimeoutMs(8000),
-        'Supabase admin_delete_puzzle RPC'
-      );
-      if (!rpcRes.error) {
-        handledViaRpc = true;
-      } else if (isRpcMissingError(rpcRes.error)) {
-        markRpcUnavailable('admin_delete_puzzle');
-      } else {
-        throw new Error(formatSupabaseRpcError(rpcRes.error, 'deleting puzzle'));
+    const rpcRes = await withAbortableRpcTimeout(
+      (signal) =>
+        client
+          .rpc('admin_delete_puzzle', {
+            p_email: adminCreds.email,
+            p_password: adminCreds.password,
+            p_id: pid,
+          })
+          .abortSignal(signal),
+      networkMonitor.getAdaptiveRpcTimeoutMs(8000),
+      'Supabase admin_delete_puzzle RPC'
+    );
+    if (rpcRes.error) {
+      if (isRpcMissingError(rpcRes.error)) {
+        throw new Error('Run the latest supabase/schema.sql in Supabase SQL Editor to enable deleting puzzles.');
       }
-    }
-    if (!handledViaRpc) {
-      const { error } = await withPromiseTimeout(
-        client.from('puzzles').delete().eq('id', pid),
-        networkMonitor.getAdaptiveRpcTimeoutMs(8000),
-        'Supabase delete puzzle'
-      );
-      if (error) throw new Error(formatSupabaseRpcError(error, 'deleting puzzle'));
-      await bumpSupabaseCatalogVersion(overrides.catalogVersion + 1);
+      throw new Error(formatSupabaseRpcError(rpcRes.error, 'deleting puzzle'));
     }
   }
 
@@ -6093,53 +5990,9 @@ export async function adminSyncAllCatalogToSupabase(
     throw new Error('Admin session expired. Sign in again before pushing catalog to Supabase.');
   }
 
-  let syncedTeams = 0;
-  let syncedMemes = 0;
-  let syncedPuzzles = 0;
-
-  // Prefer authenticated SECURITY DEFINER RPCs when installed
-  if (!isRpcMarkedUnavailable('admin_upsert_teams')) {
-    syncedTeams = await adminUpsertTeams(teams, adminCreds.password);
-    syncedMemes = await adminUpsertMemes(memes, adminCreds.password);
-    syncedPuzzles = await adminUpsertPuzzles(puzzles, adminCreds.password);
-    await invalidateCatalogCacheIdb();
-    return { teams: syncedTeams, memes: syncedMemes, puzzles: syncedPuzzles };
-  }
-
-  for (let i = 0; i < teams.length; i += 200) {
-    const chunk = teams.slice(i, i + 200).map(toSupabaseTeamRow);
-    const { error } = await withPromiseTimeout(
-      client.from('teams').upsert(chunk, { onConflict: 'tid' }),
-      12000,
-      'Supabase push teams'
-    );
-    if (error) throw new Error(error.message);
-    syncedTeams += chunk.length;
-  }
-
-  if (memes.length > 0) {
-    const { error } = await withPromiseTimeout(
-      client.from('memes').upsert(memes.map(toSupabaseMemeRow), { onConflict: 'memeid' }),
-      10000,
-      'Supabase push memes'
-    );
-    if (error) throw new Error(error.message);
-    syncedMemes = memes.length;
-  }
-
-  for (let i = 0; i < puzzles.length; i += 100) {
-    const chunk = puzzles.slice(i, i + 100).map(toSupabasePuzzleRow);
-    const { error } = await withPromiseTimeout(
-      client.from('puzzles').upsert(chunk, { onConflict: 'id' }),
-      12000,
-      'Supabase push puzzles'
-    );
-    if (error) throw new Error(error.message);
-    syncedPuzzles += chunk.length;
-  }
-
-  const localMeta = getLocalGameMeta();
-  await bumpSupabaseCatalogVersion(localMeta.catalogVersion + 1);
+  const syncedTeams = await adminUpsertTeams(teams, adminCreds.password);
+  const syncedMemes = await adminUpsertMemes(memes, adminCreds.password);
+  const syncedPuzzles = await adminUpsertPuzzles(puzzles, adminCreds.password);
   await invalidateCatalogCacheIdb();
   return { teams: syncedTeams, memes: syncedMemes, puzzles: syncedPuzzles };
 }
@@ -6459,91 +6312,817 @@ export function resolveTabSwitchLimitForLevel(
   return clean.overall;
 }
 
-export async function fetchTeamBlockStatus(
-  tid = '',
-  sessionId = ''
-): Promise<{
+export const DEFAULT_GLOBAL_TIMER_CONFIG: GlobalTimerConfig = {
+  enabled: false,
+  durationSeconds: 0,
+  updatedAt: null,
+};
+
+const GLOBAL_TIMER_CHANNEL_NAME = 'pykachu_global_timer_v1';
+
+export function normalizeGlobalTimerConfig(raw: unknown): GlobalTimerConfig {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  if (!obj) return { ...DEFAULT_GLOBAL_TIMER_CONFIG };
+  const rawSec = Math.floor(Number(obj.durationSeconds ?? 0));
+  const durationSeconds = Number.isFinite(rawSec)
+    ? Math.max(0, Math.min(86_400, rawSec))
+    : 0;
+  const enabled = Boolean(obj.enabled);
+  const updatedAt =
+    typeof obj.updatedAt === 'string' && obj.updatedAt.trim() ? obj.updatedAt.trim() : null;
+  return {
+    enabled,
+    durationSeconds,
+    updatedAt,
+  };
+}
+
+export function readLocalGlobalTimerConfig(): GlobalTimerConfig {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.globalTimerConfig);
+    if (!raw) return { ...DEFAULT_GLOBAL_TIMER_CONFIG };
+    return normalizeGlobalTimerConfig(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_GLOBAL_TIMER_CONFIG };
+  }
+}
+
+export function writeLocalGlobalTimerConfig(
+  cfg: GlobalTimerConfig,
+  broadcast = false
+): GlobalTimerConfig {
+  const clean = normalizeGlobalTimerConfig(cfg);
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.globalTimerConfig, JSON.stringify(clean));
+  } catch {
+    // ignore storage errors
+  }
+  if (broadcast && typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel(GLOBAL_TIMER_CHANNEL_NAME);
+      ch.postMessage(clean);
+      ch.close();
+    } catch {
+      // ignore broadcast errors
+    }
+  }
+  return clean;
+}
+
+const TEAM_TIMER_CHANNEL_NAME = 'pykachu_team_timer_v1';
+
+export function clampTeamTimerOffsetSeconds(raw: unknown): number {
+  const num = Math.trunc(Number(raw || 0));
+  if (!Number.isFinite(num)) return 0;
+  return Math.max(-86_400, Math.min(86_400, num));
+}
+
+export function computeGlobalTimerUnclampedRemainingMs(
+  cfg: GlobalTimerConfig,
+  startedAtMs: number | null,
+  nowMs: number,
+  teamOffsetSeconds = 0
+): number | null {
+  if (!cfg.enabled) return null;
+  const baseSec = Math.max(0, Math.floor(Number(cfg.durationSeconds) || 0));
+  const offsetSec = Number.isFinite(Number(teamOffsetSeconds))
+    ? Math.trunc(Number(teamOffsetSeconds))
+    : 0;
+  const totalMs = Math.max(0, baseSec + offsetSec) * 1000;
+  if (startedAtMs === null || !Number.isFinite(startedAtMs) || startedAtMs <= 0) {
+    return totalMs;
+  }
+  const elapsedMs = Math.max(0, nowMs - startedAtMs);
+  return totalMs - elapsedMs;
+}
+
+export function computeGlobalTimerRemainingMs(
+  cfg: GlobalTimerConfig,
+  startedAtMs: number | null,
+  nowMs: number,
+  teamOffsetSeconds = 0
+): number | null {
+  const unclamped = computeGlobalTimerUnclampedRemainingMs(
+    cfg,
+    startedAtMs,
+    nowMs,
+    teamOffsetSeconds
+  );
+  return unclamped === null ? null : Math.max(0, unclamped);
+}
+
+export function readLocalTeamTimerStart(tid: string, epoch: number): number | null {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  const cleanEpoch = Math.max(1, Math.floor(Number(epoch || 1)));
+  if (!cleanTid) return null;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.globalTimerTeamStart);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, unknown>;
+    const val = Number(map[`${cleanTid}:${cleanEpoch}`] ?? 0);
+    return Number.isFinite(val) && val > 0 ? Math.floor(val) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLocalTeamTimerStart(
+  tid: string,
+  epoch: number,
+  startedAtMs: number
+): void {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  const cleanEpoch = Math.max(1, Math.floor(Number(epoch || 1)));
+  const ts = Math.floor(Number(startedAtMs || 0));
+  if (!cleanTid || !Number.isFinite(ts) || ts <= 0) return;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.globalTimerTeamStart);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    const next: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k.endsWith(`:${cleanEpoch}`) && Number.isFinite(Number(v)) && Number(v) > 0) {
+        next[k] = Math.floor(Number(v));
+      }
+    }
+    const key = `${cleanTid}:${cleanEpoch}`;
+    const existing = next[key];
+    next[key] = existing && existing > 0 ? Math.min(existing, ts) : ts;
+    window.localStorage.setItem(STORAGE_KEYS.globalTimerTeamStart, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function readLocalTeamTimerOffset(tid: string, epoch: number): number {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  const cleanEpoch = Math.max(1, Math.floor(Number(epoch || 1)));
+  if (!cleanTid) return 0;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.globalTimerTeamOffsets);
+    if (!raw) return 0;
+    const map = JSON.parse(raw) as Record<string, unknown>;
+    return clampTeamTimerOffsetSeconds(map[`${cleanTid}:${cleanEpoch}`] ?? 0);
+  } catch {
+    return 0;
+  }
+}
+
+export function writeLocalTeamTimerOffset(
+  tid: string,
+  epoch: number,
+  offsetSeconds: number,
+  broadcast = false
+): number {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  const cleanEpoch = Math.max(1, Math.floor(Number(epoch || 1)));
+  const cleanOffset = clampTeamTimerOffsetSeconds(offsetSeconds);
+  if (!cleanTid) return 0;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.globalTimerTeamOffsets);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    const next: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (Number.isFinite(Number(v))) {
+        next[k] = clampTeamTimerOffsetSeconds(v);
+      }
+    }
+    next[`${cleanTid}:${cleanEpoch}`] = cleanOffset;
+    window.localStorage.setItem(STORAGE_KEYS.globalTimerTeamOffsets, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+  if (broadcast && typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel(TEAM_TIMER_CHANNEL_NAME);
+      ch.postMessage({
+        tid: cleanTid,
+        epoch: cleanEpoch,
+        timerOffsetSeconds: cleanOffset,
+      });
+      ch.close();
+    } catch {
+      // ignore broadcast errors
+    }
+  }
+  return cleanOffset;
+}
+
+export function subscribeTeamTimerOffsetUpdates(
+  tid: string,
+  epoch: number,
+  onUpdate: (offsetSeconds: number) => void
+): () => void {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  const cleanEpoch = Math.max(1, Math.floor(Number(epoch || 1)));
+  if (!cleanTid) return () => {};
+  const cleanups: Array<() => void> = [];
+
+  if (typeof window !== 'undefined') {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === STORAGE_KEYS.globalTimerTeamOffsets) {
+        onUpdate(readLocalTeamTimerOffset(cleanTid, cleanEpoch));
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    cleanups.push(() => window.removeEventListener('storage', onStorage));
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = new BroadcastChannel(TEAM_TIMER_CHANNEL_NAME);
+        ch.onmessage = (ev: MessageEvent) => {
+          const msg = ev.data as {
+            tid?: string;
+            epoch?: number;
+            timerOffsetSeconds?: number;
+          } | null;
+          if (
+            msg &&
+            typeof msg === 'object' &&
+            String(msg.tid || '').trim().toUpperCase() === cleanTid &&
+            Math.max(1, Math.floor(Number(msg.epoch || cleanEpoch))) === cleanEpoch &&
+            msg.timerOffsetSeconds !== undefined
+          ) {
+            const cleanOffset = writeLocalTeamTimerOffset(
+              cleanTid,
+              cleanEpoch,
+              msg.timerOffsetSeconds,
+              false
+            );
+            onUpdate(cleanOffset);
+          }
+        };
+        cleanups.push(() => ch.close());
+      } catch {
+        // ignore BroadcastChannel failures
+      }
+    }
+  }
+
+  return () => {
+    cleanups.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup error
+      }
+    });
+  };
+}
+
+export function subscribeAllTeamTimerOffsetUpdates(
+  onUpdate: (detail: { tid: string; epoch: number; offsetSeconds: number }) => void
+): () => void {
+  const cleanups: Array<() => void> = [];
+  if (typeof window !== 'undefined') {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === STORAGE_KEYS.globalTimerTeamOffsets && ev.newValue) {
+        try {
+          const parsed = JSON.parse(ev.newValue) as Record<string, unknown>;
+          for (const [k, v] of Object.entries(parsed)) {
+            const idx = k.lastIndexOf(':');
+            if (idx <= 0) continue;
+            const tid = k.slice(0, idx).trim().toUpperCase();
+            const epoch = Math.max(1, Math.floor(Number(k.slice(idx + 1) || 1)));
+            if (tid && Number.isFinite(Number(v))) {
+              onUpdate({
+                tid,
+                epoch,
+                offsetSeconds: clampTeamTimerOffsetSeconds(v),
+              });
+            }
+          }
+        } catch {
+          // ignore malformed storage
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    cleanups.push(() => window.removeEventListener('storage', onStorage));
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = new BroadcastChannel(TEAM_TIMER_CHANNEL_NAME);
+        ch.onmessage = (ev: MessageEvent) => {
+          const msg = ev.data as {
+            tid?: string;
+            epoch?: number;
+            timerOffsetSeconds?: number;
+          } | null;
+          if (msg && typeof msg === 'object' && msg.tid && msg.timerOffsetSeconds !== undefined) {
+            const cleanTid = String(msg.tid).trim().toUpperCase();
+            const cleanEpoch = Math.max(1, Math.floor(Number(msg.epoch || 1)));
+            const offsetSeconds = writeLocalTeamTimerOffset(
+              cleanTid,
+              cleanEpoch,
+              msg.timerOffsetSeconds,
+              false
+            );
+            onUpdate({ tid: cleanTid, epoch: cleanEpoch, offsetSeconds });
+          }
+        };
+        cleanups.push(() => ch.close());
+      } catch {
+        // ignore BroadcastChannel failures
+      }
+    }
+  }
+  return () => {
+    cleanups.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup error
+      }
+    });
+  };
+}
+
+const sharedTimerListeners = new Set<(cfg: GlobalTimerConfig) => void>();
+const sharedMapListeners = new Set<(cfg: MapConfig) => void>();
+let sharedGameMetaChannel: {
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>;
+  channel: ReturnType<NonNullable<ReturnType<typeof getSupabaseClient>>['channel']>;
+} | null = null;
+
+function ensureSharedGameMetaChannel(): void {
+  if (sharedGameMetaChannel) return;
+  if (sharedTimerListeners.size === 0 && sharedMapListeners.size === 0) return;
+  const client = isBrowserOnline() ? getSupabaseClient() : null;
+  if (!client) return;
+  const channel = client
+    .channel('game-meta-live')
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'game_meta', filter: 'id=eq.1' },
+      (payload: { new?: Record<string, unknown> | null }) => {
+        const row = payload?.new;
+        if (!row) return;
+        if (row.global_timer !== undefined) {
+          const nextTimer = writeLocalGlobalTimerConfig(row.global_timer as GlobalTimerConfig, false);
+          sharedTimerListeners.forEach((cb) => {
+            try {
+              cb(nextTimer);
+            } catch {
+              // ignore subscriber errors
+            }
+          });
+        }
+        if (row.map_config !== undefined) {
+          const nextMap = writeLocalMapConfig(normalizeMapConfig(row.map_config), false);
+          sharedMapListeners.forEach((cb) => {
+            try {
+              cb(nextMap);
+            } catch {
+              // ignore subscriber errors
+            }
+          });
+        }
+      }
+    )
+    .subscribe();
+  sharedGameMetaChannel = { client, channel };
+}
+
+function releaseSharedGameMetaChannelIfIdle(): void {
+  if (!sharedGameMetaChannel) return;
+  if (sharedTimerListeners.size > 0 || sharedMapListeners.size > 0) return;
+  const active = sharedGameMetaChannel;
+  sharedGameMetaChannel = null;
+  void active.client.removeChannel(active.channel);
+}
+
+export function subscribeGlobalTimerUpdates(
+  onUpdate: (cfg: GlobalTimerConfig) => void,
+  options?: { enableRealtime?: boolean }
+): () => void {
+  const cleanups: Array<() => void> = [];
+
+  if (typeof window !== 'undefined') {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === STORAGE_KEYS.globalTimerConfig) {
+        onUpdate(readLocalGlobalTimerConfig());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    cleanups.push(() => window.removeEventListener('storage', onStorage));
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = new BroadcastChannel(GLOBAL_TIMER_CHANNEL_NAME);
+        ch.onmessage = (ev: MessageEvent) => {
+          if (ev.data && typeof ev.data === 'object') {
+            const next = writeLocalGlobalTimerConfig(ev.data as GlobalTimerConfig, false);
+            onUpdate(next);
+          }
+        };
+        cleanups.push(() => ch.close());
+      } catch {
+        // ignore BroadcastChannel failures
+      }
+    }
+  }
+
+  // Only open Supabase Realtime WebSocket for Admin views so 300 player devices stay under the 200-connection limit
+  if (options?.enableRealtime) {
+    sharedTimerListeners.add(onUpdate);
+    ensureSharedGameMetaChannel();
+    cleanups.push(() => {
+      sharedTimerListeners.delete(onUpdate);
+      releaseSharedGameMetaChannelIfIdle();
+    });
+  }
+
+  return () => {
+    cleanups.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup error
+      }
+    });
+  };
+}
+
+const MAP_CONFIG_CHANNEL_NAME = 'pykachu_map_config_v1';
+
+export { DEFAULT_MAP_CONFIG, normalizeMapConfig };
+
+export function readLocalMapConfig(): MapConfig {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.mapConfig);
+    if (!raw) return { ...DEFAULT_MAP_CONFIG };
+    return normalizeMapConfig(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_MAP_CONFIG };
+  }
+}
+
+export function writeLocalMapConfig(cfg: MapConfig, broadcast = false): MapConfig {
+  const clean = normalizeMapConfig(cfg);
+  try {
+    window.localStorage.setItem(STORAGE_KEYS.mapConfig, JSON.stringify(clean));
+  } catch {
+    // ignore storage errors
+  }
+  if (broadcast && typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel(MAP_CONFIG_CHANNEL_NAME);
+      ch.postMessage(clean);
+      ch.close();
+    } catch {
+      // ignore broadcast errors
+    }
+  }
+  return clean;
+}
+
+export function subscribeMapConfigUpdates(
+  onUpdate: (cfg: MapConfig) => void,
+  options?: { enableRealtime?: boolean }
+): () => void {
+  const cleanups: Array<() => void> = [];
+
+  if (typeof window !== 'undefined') {
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === STORAGE_KEYS.mapConfig) {
+        onUpdate(readLocalMapConfig());
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    cleanups.push(() => window.removeEventListener('storage', onStorage));
+
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = new BroadcastChannel(MAP_CONFIG_CHANNEL_NAME);
+        ch.onmessage = (ev: MessageEvent) => {
+          if (ev.data && typeof ev.data === 'object') {
+            const next = writeLocalMapConfig(ev.data as MapConfig, false);
+            onUpdate(next);
+          }
+        };
+        cleanups.push(() => ch.close());
+      } catch {
+        // ignore BroadcastChannel failures
+      }
+    }
+  }
+
+  // Only open Supabase Realtime WebSocket for Admin views so 300 player devices stay under the 200-connection limit
+  if (options?.enableRealtime) {
+    sharedMapListeners.add(onUpdate);
+    ensureSharedGameMetaChannel();
+    cleanups.push(() => {
+      sharedMapListeners.delete(onUpdate);
+      releaseSharedGameMetaChannelIfIdle();
+    });
+  }
+
+  return () => {
+    cleanups.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup error
+      }
+    });
+  };
+}
+
+export async function startTeamTimerInDb(params: {
+  tid: string;
+  sessionId?: string;
+  startedAtMs?: number;
+  epoch?: number;
+}): Promise<{
+  ok: boolean;
+  timerStartedAt: number | null;
+  timerOffsetSeconds: number;
+  serverNowMs: number | null;
+  epoch?: number;
+}> {
+  const cleanTid = sanitizeCatalogId(String(params.tid || '').toUpperCase(), 32);
+  const localEpoch = Math.max(
+    1,
+    Math.floor(Number(params.epoch || localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1))
+  );
+  const candidateStart = Math.max(0, Math.floor(Number(params.startedAtMs || Date.now())));
+  if (!cleanTid) {
+    return { ok: false, timerStartedAt: null, timerOffsetSeconds: 0, serverNowMs: null };
+  }
+  if (candidateStart > 0) {
+    writeLocalTeamTimerStart(cleanTid, localEpoch, candidateStart);
+  }
+  const client = isBrowserOnline() ? getSupabaseClient() : null;
+  if (!client || unavailableRpcs.has('start_team_timer')) {
+    return {
+      ok: false,
+      timerStartedAt: readLocalTeamTimerStart(cleanTid, localEpoch),
+      timerOffsetSeconds: readLocalTeamTimerOffset(cleanTid, localEpoch),
+      serverNowMs: null,
+      epoch: localEpoch,
+    };
+  }
+  const cleanSid = String(params.sessionId || activeTeamSessionIds.get(cleanTid) || '').trim();
+  const sessionToken = activeTeamSessionTokens.get(cleanTid) || '';
+  if (!cleanSid || !sessionToken) {
+    return {
+      ok: false,
+      timerStartedAt: readLocalTeamTimerStart(cleanTid, localEpoch),
+      timerOffsetSeconds: readLocalTeamTimerOffset(cleanTid, localEpoch),
+      serverNowMs: null,
+      epoch: localEpoch,
+    };
+  }
+  try {
+    const rpcRes = await requestScheduler.schedule(RequestPriority.CRITICAL, () =>
+      withAbortableRpcTimeout(
+        (signal) =>
+          client
+            .rpc('start_team_timer', {
+              p_tid: cleanTid,
+              p_session_id: cleanSid,
+              p_session_token: sessionToken,
+              p_started_at_ms: candidateStart,
+            })
+            .abortSignal(signal),
+        networkMonitor.getAdaptiveRpcTimeoutMs(6000),
+        'Supabase start_team_timer RPC'
+      )
+    );
+    if (rpcRes.error) {
+      if (isRpcMissingError(rpcRes.error)) {
+        markRpcUnavailable('start_team_timer');
+      } else if (/unauthorized team session/i.test(String(rpcRes.error.message || ''))) {
+        emitTeamSessionRevoked(cleanTid);
+      }
+      return {
+        ok: false,
+        timerStartedAt: readLocalTeamTimerStart(cleanTid, localEpoch),
+        timerOffsetSeconds: readLocalTeamTimerOffset(cleanTid, localEpoch),
+        serverNowMs: null,
+        epoch: localEpoch,
+      };
+    }
+    const payload = (rpcRes.data && typeof rpcRes.data === 'object' ? rpcRes.data : {}) as {
+      ok?: boolean;
+      epoch?: number;
+      timerStartedAt?: number | null;
+      timerOffsetSeconds?: number;
+      serverNowMs?: number;
+    };
+    const resolvedEpoch = Math.max(1, Math.floor(Number(payload.epoch || localEpoch)));
+    const rawStart = Number(payload.timerStartedAt ?? 0);
+    const timerStartedAt =
+      Number.isFinite(rawStart) && rawStart > 0 ? Math.floor(rawStart) : null;
+    const timerOffsetSeconds = clampTeamTimerOffsetSeconds(payload.timerOffsetSeconds ?? 0);
+    const rawNow = Number(payload.serverNowMs ?? 0);
+    const serverNowMs = Number.isFinite(rawNow) && rawNow > 0 ? Math.floor(rawNow) : null;
+    if (timerStartedAt !== null) {
+      writeLocalTeamTimerStart(cleanTid, resolvedEpoch, timerStartedAt);
+    }
+    writeLocalTeamTimerOffset(cleanTid, resolvedEpoch, timerOffsetSeconds);
+    return {
+      ok: Boolean(payload.ok ?? true),
+      timerStartedAt,
+      timerOffsetSeconds,
+      serverNowMs,
+      epoch: resolvedEpoch,
+    };
+  } catch {
+    return {
+      ok: false,
+      timerStartedAt: readLocalTeamTimerStart(cleanTid, localEpoch),
+      timerOffsetSeconds: readLocalTeamTimerOffset(cleanTid, localEpoch),
+      serverNowMs: null,
+      epoch: localEpoch,
+    };
+  }
+}
+
+export interface TeamBlockStatusResult {
   isBlocked: boolean;
   blockedReason: string;
   sessionRevoked: boolean;
   tabSwitchLimit: number;
   tabSwitchLimits: TabSwitchLimitsConfig;
+  globalTimer: GlobalTimerConfig;
+  mapConfig: MapConfig;
+  epoch: number;
+  catalogVersion: number;
   tabSwitches: number;
+  teamTimerStartedAt: number | null;
+  teamTimerOffsetSeconds: number;
+  serverNowMs: number | null;
   fromServer: boolean;
-}> {
+}
+
+const teamBlockStatusInFlight = new Map<string, Promise<TeamBlockStatusResult>>();
+
+export async function fetchTeamBlockStatus(
+  tid = '',
+  sessionId = ''
+): Promise<TeamBlockStatusResult> {
   const cleanTid = sanitizeCatalogId(String(tid || '').toUpperCase(), 32);
   const cleanSid = String(sessionId || activeTeamSessionIds.get(cleanTid) || '').trim();
-  const localLimits = readLocalTabSwitchLimits();
-  const client = isBrowserOnline() ? getSupabaseClient() : null;
-  if (!client) {
-    return {
-      isBlocked: false,
-      blockedReason: '',
-      sessionRevoked: false,
-      tabSwitchLimit: localLimits.overall,
-      tabSwitchLimits: localLimits,
-      tabSwitches: 0,
-      fromServer: false,
-    };
-  }
-  try {
-    const rpcRes = await withPromiseTimeout(
-      client.rpc('check_team_block_status', {
-        p_tid: cleanTid,
-        p_session_id: cleanSid,
-      }),
-      6000,
-      'check_team_block_status'
-    );
-    if (rpcRes.error || !rpcRes.data || typeof rpcRes.data !== 'object') {
+  const dedupKey = `${cleanTid}:${cleanSid}`;
+  const existing = teamBlockStatusInFlight.get(dedupKey);
+  if (existing) return existing;
+
+  const task = (async (): Promise<TeamBlockStatusResult> => {
+    const localEpoch = Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
+    const localCatalogVersion = readLocalOverrides().catalogVersion;
+    const localLimits = readLocalTabSwitchLimits();
+    const localTimer = readLocalGlobalTimerConfig();
+    const localMapConfig = readLocalMapConfig();
+    const localStart = cleanTid ? readLocalTeamTimerStart(cleanTid, localEpoch) : null;
+    const localOffset = cleanTid ? readLocalTeamTimerOffset(cleanTid, localEpoch) : 0;
+    const client = isBrowserOnline() ? getSupabaseClient() : null;
+    if (!client) {
       return {
         isBlocked: false,
         blockedReason: '',
         sessionRevoked: false,
         tabSwitchLimit: localLimits.overall,
         tabSwitchLimits: localLimits,
+        globalTimer: localTimer,
+        mapConfig: localMapConfig,
+        epoch: localEpoch,
+        catalogVersion: localCatalogVersion,
         tabSwitches: 0,
+        teamTimerStartedAt: localStart,
+        teamTimerOffsetSeconds: localOffset,
+        serverNowMs: null,
         fromServer: false,
       };
     }
-    const payload = rpcRes.data as {
-      isBlocked?: boolean;
-      blockedReason?: string;
-      sessionRevoked?: boolean;
-      tabSwitchLimit?: number;
-      tabSwitchLimits?: unknown;
-      tabSwitches?: number;
-    };
-    const isBlocked = Boolean(payload.isBlocked);
-    const sessionRevoked = Boolean(payload.sessionRevoked);
-    if ((isBlocked || sessionRevoked) && cleanTid) {
-      await invalidateCachedTeamAuth({ tid: cleanTid }).catch(() => {});
+    try {
+      const rpcRes = await withPromiseTimeout(
+        client.rpc('check_team_block_status', {
+          p_tid: cleanTid,
+          p_session_id: cleanSid,
+        }),
+        6000,
+        'check_team_block_status'
+      );
+      if (rpcRes.error || !rpcRes.data || typeof rpcRes.data !== 'object') {
+        return {
+          isBlocked: false,
+          blockedReason: '',
+          sessionRevoked: false,
+          tabSwitchLimit: localLimits.overall,
+          tabSwitchLimits: localLimits,
+          globalTimer: localTimer,
+          mapConfig: localMapConfig,
+          epoch: localEpoch,
+          catalogVersion: localCatalogVersion,
+          tabSwitches: 0,
+          teamTimerStartedAt: localStart,
+          teamTimerOffsetSeconds: localOffset,
+          serverNowMs: null,
+          fromServer: false,
+        };
+      }
+      const payload = rpcRes.data as {
+        isBlocked?: boolean;
+        blockedReason?: string;
+        sessionRevoked?: boolean;
+        tabSwitchLimit?: number;
+        tabSwitchLimits?: unknown;
+        globalTimer?: unknown;
+        mapConfig?: unknown;
+        epoch?: number;
+        catalogVersion?: number;
+        tabSwitches?: number;
+        teamTimerStartedAt?: number | null;
+        teamTimerOffsetSeconds?: number;
+        serverNowMs?: number;
+      };
+      const isBlocked = Boolean(payload.isBlocked);
+      const sessionRevoked = Boolean(payload.sessionRevoked);
+      if ((isBlocked || sessionRevoked) && cleanTid) {
+        await invalidateCachedTeamAuth({ tid: cleanTid }).catch(() => {});
+      }
+      const serverEpochRaw = Number(payload.epoch ?? 0);
+      const resolvedEpoch =
+        Number.isFinite(serverEpochRaw) && serverEpochRaw >= 1
+          ? Math.floor(serverEpochRaw)
+          : localEpoch;
+      const serverCatalogVerRaw = Number(payload.catalogVersion ?? 0);
+      const resolvedCatalogVersion =
+        Number.isFinite(serverCatalogVerRaw) && serverCatalogVerRaw >= 1
+          ? Math.floor(serverCatalogVerRaw)
+          : localCatalogVersion;
+      const limits = normalizeTabSwitchLimits(
+        payload.tabSwitchLimits,
+        clampTabLimit(payload.tabSwitchLimit)
+      );
+      writeLocalTabSwitchLimits(limits);
+      const globalTimer =
+        payload.globalTimer !== undefined
+          ? writeLocalGlobalTimerConfig(payload.globalTimer as GlobalTimerConfig, false)
+          : localTimer;
+      const mapConfig =
+        payload.mapConfig !== undefined
+          ? writeLocalMapConfig(normalizeMapConfig(payload.mapConfig), false)
+          : localMapConfig;
+      const rawTeamStart = Number(payload.teamTimerStartedAt ?? 0);
+      const teamTimerStartedAt =
+        Number.isFinite(rawTeamStart) && rawTeamStart > 0 ? Math.floor(rawTeamStart) : null;
+      const teamTimerOffsetSeconds =
+        payload.teamTimerOffsetSeconds !== undefined
+          ? clampTeamTimerOffsetSeconds(payload.teamTimerOffsetSeconds)
+          : localOffset;
+      const rawServerNow = Number(payload.serverNowMs ?? 0);
+      const serverNowMs =
+        Number.isFinite(rawServerNow) && rawServerNow > 0 ? Math.floor(rawServerNow) : null;
+      if (cleanTid) {
+        if (teamTimerStartedAt !== null) {
+          writeLocalTeamTimerStart(cleanTid, localEpoch, teamTimerStartedAt);
+        }
+        if (payload.teamTimerOffsetSeconds !== undefined) {
+          writeLocalTeamTimerOffset(cleanTid, localEpoch, teamTimerOffsetSeconds);
+        }
+      }
+      return {
+        isBlocked,
+        blockedReason: String(payload.blockedReason || '').trim(),
+        sessionRevoked,
+        tabSwitchLimit: limits.overall,
+        tabSwitchLimits: limits,
+        globalTimer,
+        mapConfig,
+        epoch: resolvedEpoch,
+        catalogVersion: resolvedCatalogVersion,
+        tabSwitches: Math.max(0, Math.floor(Number(payload.tabSwitches || 0))),
+        teamTimerStartedAt,
+        teamTimerOffsetSeconds,
+        serverNowMs,
+        fromServer: true,
+      };
+    } catch {
+      return {
+        isBlocked: false,
+        blockedReason: '',
+        sessionRevoked: false,
+        tabSwitchLimit: localLimits.overall,
+        tabSwitchLimits: localLimits,
+        globalTimer: localTimer,
+        mapConfig: localMapConfig,
+        epoch: localEpoch,
+        catalogVersion: localCatalogVersion,
+        tabSwitches: 0,
+        teamTimerStartedAt: localStart,
+        teamTimerOffsetSeconds: localOffset,
+        serverNowMs: null,
+        fromServer: false,
+      };
+    } finally {
+      teamBlockStatusInFlight.delete(dedupKey);
     }
-    const limits = normalizeTabSwitchLimits(
-      payload.tabSwitchLimits,
-      clampTabLimit(payload.tabSwitchLimit)
-    );
-    writeLocalTabSwitchLimits(limits);
-    return {
-      isBlocked,
-      blockedReason: String(payload.blockedReason || '').trim(),
-      sessionRevoked,
-      tabSwitchLimit: limits.overall,
-      tabSwitchLimits: limits,
-      tabSwitches: Math.max(0, Math.floor(Number(payload.tabSwitches || 0))),
-      fromServer: true,
-    };
-  } catch {
-    return {
-      isBlocked: false,
-      blockedReason: '',
-      sessionRevoked: false,
-      tabSwitchLimit: localLimits.overall,
-      tabSwitchLimits: localLimits,
-      tabSwitches: 0,
-      fromServer: false,
-    };
-  }
+  })();
+
+  teamBlockStatusInFlight.set(dedupKey, task);
+  return task;
 }
 
 export async function reportTeamTabSwitchBlock(params: {
@@ -6851,6 +7430,234 @@ export async function adminSetTabSwitchLimits(
   };
 }
 
+export async function adminSetGlobalTimer(
+  params: { mode: 'set' | 'adjust' | 'disable'; minutes?: number },
+  adminKey?: string
+): Promise<{ globalTimer: GlobalTimerConfig; syncedToServer: boolean; warning?: string }> {
+  const mode = params.mode;
+  const minutes = Math.max(-1440, Math.min(1440, Math.trunc(Number(params.minutes || 0))));
+  const prev = readLocalGlobalTimerConfig();
+  let optimistic: GlobalTimerConfig;
+  if (mode === 'disable') {
+    optimistic = { enabled: false, durationSeconds: 0, updatedAt: new Date().toISOString() };
+  } else if (mode === 'adjust') {
+    const nextDuration = Math.max(0, Math.min(86_400, prev.durationSeconds + minutes * 60));
+    optimistic = {
+      enabled: prev.enabled || minutes > 0,
+      durationSeconds: nextDuration,
+      updatedAt: new Date().toISOString(),
+    };
+  } else {
+    optimistic =
+      minutes <= 0
+        ? { enabled: false, durationSeconds: 0, updatedAt: new Date().toISOString() }
+        : {
+            enabled: true,
+            durationSeconds: Math.min(86_400, minutes * 60),
+            updatedAt: new Date().toISOString(),
+          };
+  }
+
+  writeLocalGlobalTimerConfig(optimistic, true);
+
+  const client = isBrowserOnline() ? getSupabaseClient() : null;
+  if (!client) {
+    return {
+      globalTimer: optimistic,
+      syncedToServer: false,
+      warning: 'Saved locally (offline). Re-apply when online to sync to all devices.',
+    };
+  }
+  const adminCreds = getStoredAdminCredentials(adminKey);
+  if (!adminCreds) {
+    throw new Error('Admin session expired. Sign in again.');
+  }
+
+  const rpcRes = await withAbortableRpcTimeout(
+    (signal) =>
+      client
+        .rpc('admin_set_global_timer', {
+          p_email: adminCreds.email,
+          p_password: adminCreds.password,
+          p_mode: mode,
+          p_minutes: minutes,
+        })
+        .abortSignal(signal),
+    networkMonitor.getAdaptiveRpcTimeoutMs(10000),
+    'Supabase admin_set_global_timer RPC'
+  );
+  if (rpcRes.error) {
+    if (isRpcMissingError(rpcRes.error) || isSupabaseSchemaError(rpcRes.error)) {
+      return {
+        globalTimer: optimistic,
+        syncedToServer: false,
+        warning:
+          'Saved on this device. Run updated supabase/schema.sql in Supabase SQL Editor to sync across all players.',
+      };
+    }
+    throw new Error(formatSupabaseRpcError(rpcRes.error, 'updating global timer'));
+  }
+
+  const payload = (rpcRes.data && typeof rpcRes.data === 'object' ? rpcRes.data : {}) as {
+    globalTimer?: unknown;
+  };
+  const saved = writeLocalGlobalTimerConfig(
+    payload.globalTimer ? normalizeGlobalTimerConfig(payload.globalTimer) : optimistic,
+    true
+  );
+  return {
+    globalTimer: saved,
+    syncedToServer: true,
+  };
+}
+
+export async function adminSetMapConfig(
+  params: { enabled: boolean; totalFragments: number },
+  adminKey?: string
+): Promise<{ mapConfig: MapConfig; syncedToServer: boolean; warning?: string }> {
+  const cleanFragments = clampTotalMapFragments(params.totalFragments, DEFAULT_MAP_CONFIG.totalFragments);
+  const optimistic: MapConfig = {
+    enabled: Boolean(params.enabled),
+    totalFragments: cleanFragments,
+    updatedAt: new Date().toISOString(),
+  };
+
+  writeLocalMapConfig(optimistic, true);
+
+  const client = isBrowserOnline() ? getSupabaseClient() : null;
+  if (!client) {
+    return {
+      mapConfig: optimistic,
+      syncedToServer: false,
+      warning: 'Saved locally (offline). Re-apply when online to sync to all devices.',
+    };
+  }
+  const adminCreds = getStoredAdminCredentials(adminKey);
+  if (!adminCreds) {
+    throw new Error('Admin session expired. Sign in again.');
+  }
+
+  const rpcRes = await withAbortableRpcTimeout(
+    (signal) =>
+      client
+        .rpc('admin_set_map_config', {
+          p_email: adminCreds.email,
+          p_password: adminCreds.password,
+          p_enabled: optimistic.enabled,
+          p_total_fragments: optimistic.totalFragments,
+        })
+        .abortSignal(signal),
+    networkMonitor.getAdaptiveRpcTimeoutMs(10000),
+    'Supabase admin_set_map_config RPC'
+  );
+  if (rpcRes.error) {
+    if (isRpcMissingError(rpcRes.error) || isSupabaseSchemaError(rpcRes.error)) {
+      return {
+        mapConfig: optimistic,
+        syncedToServer: false,
+        warning:
+          'Saved on this device. Run updated supabase/schema.sql in Supabase SQL Editor to sync across all players.',
+      };
+    }
+    throw new Error(formatSupabaseRpcError(rpcRes.error, 'updating map fragmentation settings'));
+  }
+
+  const payload = (rpcRes.data && typeof rpcRes.data === 'object' ? rpcRes.data : {}) as {
+    mapConfig?: unknown;
+  };
+  const saved = writeLocalMapConfig(
+    payload.mapConfig ? normalizeMapConfig(payload.mapConfig) : optimistic,
+    true
+  );
+  return {
+    mapConfig: saved,
+    syncedToServer: true,
+  };
+}
+
+export async function adminAdjustTeamTimer(
+  params: { tid: string; mode: 'adjust' | 'set' | 'reset'; minutes?: number },
+  adminKey?: string
+): Promise<{
+  tid: string;
+  team: string;
+  epoch: number;
+  timerStartedAt: number | null;
+  timerOffsetSeconds: number;
+  serverNowMs: number | null;
+  syncedToServer: boolean;
+}> {
+  const cleanTid = sanitizeCatalogId(String(params.tid || '').toUpperCase(), 32);
+  if (!cleanTid) throw new Error('Team ID is required.');
+  const mode = params.mode;
+  const minutes = Math.max(-1440, Math.min(1440, Math.trunc(Number(params.minutes || 0))));
+
+  const client = isBrowserOnline() ? getSupabaseClient() : null;
+  if (!client) {
+    throw new Error('You must be online with Supabase configured to adjust a team timer.');
+  }
+  const adminCreds = getStoredAdminCredentials(adminKey);
+  if (!adminCreds) {
+    throw new Error('Admin session expired. Sign in again.');
+  }
+
+  const rpcRes = await withAbortableRpcTimeout(
+    (signal) =>
+      client
+        .rpc('admin_adjust_team_timer', {
+          p_email: adminCreds.email,
+          p_password: adminCreds.password,
+          p_tid: cleanTid,
+          p_mode: mode,
+          p_minutes: minutes,
+        })
+        .abortSignal(signal),
+    networkMonitor.getAdaptiveRpcTimeoutMs(10000),
+    'Supabase admin_adjust_team_timer RPC'
+  );
+  if (rpcRes.error) {
+    if (isRpcMissingError(rpcRes.error) || isSupabaseSchemaError(rpcRes.error)) {
+      throw new Error(
+        'Run the latest supabase/schema.sql in Supabase SQL Editor to enable per-team timer adjustments.'
+      );
+    }
+    throw new Error(formatSupabaseRpcError(rpcRes.error, 'adjusting team timer'));
+  }
+
+  const payload = (rpcRes.data && typeof rpcRes.data === 'object' ? rpcRes.data : {}) as {
+    tid?: string;
+    team?: string;
+    epoch?: number;
+    timerStartedAt?: number | null;
+    timerOffsetSeconds?: number;
+    serverNowMs?: number;
+  };
+  const resTid = String(payload.tid || cleanTid).trim().toUpperCase();
+  const resEpoch = Math.max(
+    1,
+    Math.floor(Number(payload.epoch || localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1))
+  );
+  const rawStart = Number(payload.timerStartedAt ?? 0);
+  const timerStartedAt =
+    Number.isFinite(rawStart) && rawStart > 0 ? Math.floor(rawStart) : null;
+  const timerOffsetSeconds = clampTeamTimerOffsetSeconds(payload.timerOffsetSeconds ?? 0);
+  const rawNow = Number(payload.serverNowMs ?? 0);
+  const serverNowMs = Number.isFinite(rawNow) && rawNow > 0 ? Math.floor(rawNow) : null;
+  if (timerStartedAt !== null) {
+    writeLocalTeamTimerStart(resTid, resEpoch, timerStartedAt);
+  }
+  writeLocalTeamTimerOffset(resTid, resEpoch, timerOffsetSeconds, true);
+  return {
+    tid: resTid,
+    team: String(payload.team || resTid).trim(),
+    epoch: resEpoch,
+    timerStartedAt,
+    timerOffsetSeconds,
+    serverNowMs,
+    syncedToServer: true,
+  };
+}
+
 // ==========================================
 // LIGHTWEIGHT BASIC RESUME RESTORE API CLIENT
 // ==========================================
@@ -6881,6 +7688,11 @@ export interface BasicTeamResumeState {
   totalSolveSeconds: number;
   tabSwitches: number;
   stateVersion: number;
+  globalTimerStartedAt?: number | null;
+  teamTimerOffsetSeconds?: number;
+  collectedMapPuzzles?: number[];
+  mapCompleted?: boolean;
+  serverNowMs?: number;
   updatedAt: string | null;
 }
 
@@ -6900,7 +7712,7 @@ function normalizePositiveIntArrayField(raw: unknown): number[] {
   return out;
 }
 
-function buildBasicResumeFromTeamState(
+export function buildBasicResumeFromTeamState(
   tid: string,
   state: Record<string, unknown>
 ): BasicTeamResumeState {
@@ -6974,6 +7786,18 @@ function buildBasicResumeFromTeamState(
     activePenalty,
   };
 
+  const rawTimerStart = Number(
+    state.timerStartedAt ?? state.globalTimerStartedAt ?? rawGameplay.globalTimerStartedAt
+  );
+  const globalTimerStartedAt =
+    Number.isFinite(rawTimerStart) && rawTimerStart > 0 ? Math.floor(rawTimerStart) : null;
+  const teamTimerOffsetSeconds = clampTeamTimerOffsetSeconds(
+    state.timerOffsetSeconds ?? state.teamTimerOffsetSeconds ?? 0
+  );
+  const rawServerNow = Number(state.serverNowMs ?? 0);
+  const serverNowMs =
+    Number.isFinite(rawServerNow) && rawServerNow > 0 ? Math.floor(rawServerNow) : undefined;
+
   return {
     tid: String(state.tid || tid).trim().toUpperCase(),
     teamName: String(state.teamName || '').trim(),
@@ -6994,6 +7818,11 @@ function buildBasicResumeFromTeamState(
     totalSolveSeconds: Math.max(0, Number(state.totalSolveSeconds || 0) || 0),
     tabSwitches: penalty.tabSwitches,
     stateVersion: Math.max(1, Math.floor(Number(state.stateVersion || 1))),
+    globalTimerStartedAt,
+    teamTimerOffsetSeconds,
+    collectedMapPuzzles: normalizeCollectedPuzzleIds(rawGameplay.collectedMapPuzzles),
+    mapCompleted: Boolean(rawGameplay.mapCompleted),
+    serverNowMs,
     updatedAt: typeof state.updatedAt === 'string' ? state.updatedAt : null,
   };
 }

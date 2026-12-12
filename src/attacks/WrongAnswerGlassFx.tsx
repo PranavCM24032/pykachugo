@@ -676,7 +676,10 @@ export const WrongAnswerGlassFx: React.FC<WrongAnswerGlassFxProps> = ({
             <span
               className={`font-pixel tabular-nums text-[10px] sm:text-xs tracking-wider px-3 py-1.5 rounded-md border shadow-[0_6px_24px_rgba(0,0,0,0.65)] ${badgeStyle.badgeBg} ${badgeStyle.badgeBorder} ${badgeStyle.badgeText}`}
             >
-              -{formatPenaltyAmount(penaltyBadge.amount)} PTS
+              <span className="font-mono font-bold tabular-nums text-[12px] sm:text-sm">
+                -{formatPenaltyAmount(penaltyBadge.amount)}
+              </span>{' '}
+              PTS
             </span>
           </motion.div>
         )}

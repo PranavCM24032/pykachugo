@@ -26,13 +26,13 @@ const CORE_LOCAL_IMAGES = [
   '/assets/img/ground.png',
   '/assets/img/ghost.png',
   '/assets/img/fairy.png',
+  '/assets/img/map.png',
 ];
 
 const PINNED_LOCAL_IMAGES = new Set<string>([...IMMEDIATE_BOOT_IMAGES, ...CORE_LOCAL_IMAGES]);
 const MAX_DECODED_REMOTE_IMAGES = 12;
 
 const preloadedImageUrls = new Set<string>();
-const preloadedReadyUrls = new Set<string>();
 const decodedImageCache = new Map<string, HTMLImageElement>();
 const preloadedImagePromises = new Map<string, Promise<HTMLImageElement | null>>();
 const preloadedModules = new Map<string, Promise<unknown>>();
@@ -83,15 +83,6 @@ function isRemoteUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
 }
 
-function shouldRespectSaveData(): boolean {
-  try {
-    const nav = navigator as Navigator & { connection?: { saveData?: boolean } };
-    return Boolean(nav.connection?.saveData);
-  } catch {
-    return false;
-  }
-}
-
 export function getCachedPreloadedImage(rawUrl: string): HTMLImageElement | null {
   const url = normalizeAssetUrl(rawUrl);
   if (!url) return null;
@@ -130,12 +121,10 @@ function loadAndDecodeImage(url: string): Promise<HTMLImageElement | null> {
       img.onload = null;
       img.onerror = null;
       if (ok && img.naturalWidth > 0) {
-        preloadedReadyUrls.add(url);
         setBoundedDecodedImage(url, img);
         resolve(img);
       } else {
         preloadedImageUrls.delete(url);
-        preloadedReadyUrls.delete(url);
         preloadedImagePromises.delete(url);
         resolve(null);
       }
@@ -243,7 +232,7 @@ function warmCelebrationAudioAsset(): void {
  * Warms immediate boot art, local UI assets, and puzzle artwork/badges during idle time
  * so the Pokédex reveal & animations remain instant and intact offline.
  */
-export function preloadGameAssets(puzzles: PuzzleSummary[], config: GameConfig | null): void {
+export function preloadGameAssets(config: GameConfig | null): void {
   if (typeof window === 'undefined') return;
 
   IMMEDIATE_BOOT_IMAGES.forEach(preloadSingleImage);
@@ -265,11 +254,6 @@ export function preloadGameAssets(puzzles: PuzzleSummary[], config: GameConfig |
       g.missions?.forEach((m) => pushAsset(m.icon));
     });
   }
-
-  // Remote PokeAPI sprites/badges are loaded strictly on demand for active + next 1-3 puzzles
-  // via preloadPuzzleFocusAssets() to keep mobile RAM low across 300+ devices during peak load.
-  void puzzles;
-  void shouldRespectSaveData;
 
   const localQueue = Array.from(localDeferred);
   const remoteQueue = Array.from(remoteDeferred);

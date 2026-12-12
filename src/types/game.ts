@@ -1,7 +1,8 @@
 export type LanguageCode = 'PYTHON' | 'CPP';
 export type FirestoreLanguage = 'PYTHON' | 'C++';
 export type StepId = 0 | 1 | 2 | 'startcode' | 3 | 4;
-export type RevealMode = 'start' | 'normal' | 'mini_celebration' | 'end_celebration';
+export type RevealMode = 'start' | 'normal' | 'mini_celebration' | 'map_celebration' | 'end_celebration';
+export type MapRewardMode = 'none' | 'fragment' | 'complete';
 
 export const MAX_PUZZLE_ID = 100_000_000_000;
 export const MAX_POKEMON_ID = 100_000_000_000;
@@ -22,6 +23,7 @@ export interface PuzzleSummary {
   pokemonName: string;
   attackId?: number;
   revealMode?: RevealMode;
+  mapReward?: MapRewardMode;
 }
 
 export interface Puzzle extends PuzzleSummary {
@@ -52,11 +54,6 @@ export interface TeamEntry {
   deviceLockedAt?: string | null;
   multiDeviceAttempts?: number;
   lastMultiDeviceAt?: string | null;
-}
-
-export interface AdminCredential {
-  email: string;
-  password: string;
 }
 
 export interface MemeEntry {
@@ -141,14 +138,30 @@ export interface PersistedPenaltySnapshot {
   updatedAt?: number;
 }
 
+export interface GlobalTimerConfig {
+  enabled: boolean;
+  durationSeconds: number;
+  updatedAt?: string | null;
+}
+
+export interface MapConfig {
+  enabled: boolean;
+  totalFragments: number;
+  updatedAt?: string | null;
+}
+
 export interface PersistedGameplayState {
   notebook?: Record<string, PuzzleNotebookEntry>;
   penalty?: PersistedPenaltySnapshot | null;
   lastSolveExit?: boolean;
+  lastSolveRepeat?: boolean;
   lastSolveRepeatPenaltyPoints?: number;
   activeRepeatAnchor?: { puzzleId: number; amount: number; anchorId: string } | null;
   revealKey?: number;
   answerDraft?: string;
+  globalTimerStartedAt?: number | null;
+  collectedMapPuzzles?: number[];
+  mapCompleted?: boolean;
   updatedAtClient?: number;
 }
 
@@ -171,6 +184,8 @@ export interface TeamProgressDoc {
   starterRootId?: number;
   starterKeyDigest?: string;
   gameplayState?: PersistedGameplayState;
+  timerStartedAt?: number | null;
+  timerOffsetSeconds?: number;
   epoch: number;
   registeredAt?: string;
   updatedAt?: string;
@@ -194,6 +209,10 @@ export const STORAGE_KEYS = {
   signedOutLock: 'pykachuSignedOutLock_v1',
   signedOutResume: 'pykachuSignedOutResume_v1',
   deviceId: 'pykachu_device_id_v1',
+  globalTimerConfig: 'pykachu_global_timer_v1',
+  globalTimerTeamStart: 'pykachu_global_timer_team_start_v1',
+  globalTimerTeamOffsets: 'pykachu_team_timer_offsets_v1',
+  mapConfig: 'pykachu_map_config_v1',
   privacyConsentGiven: 'pykachuPrivacyConsentGiven_v1',
   privacyConsentTimestamp: 'pykachuPrivacyConsentTimestamp_v1',
 } as const;
@@ -201,7 +220,6 @@ export const STORAGE_KEYS = {
 export const HINT_SETTINGS = {
   defaultPenalty: 60,
   hintRequestTimeout: 30,
-  tabSwitchResetsPenalty: true,
 } as const;
 
 export type RegistrationSyncStatus = 'draft' | 'pending' | 'syncing' | 'synced' | 'failed';

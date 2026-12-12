@@ -6,6 +6,8 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardList,
+  Clock,
+  Compass,
   Database,
   Download,
   ExternalLink,
@@ -21,7 +23,6 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
-  Smartphone,
   Sparkles,
   Trash2,
   Trophy,
@@ -33,13 +34,18 @@ import {
   clearActiveAdminSession,
   clearPersistedAdminSession,
   fetchAdminLogs,
+  fetchTeamBlockStatus,
   getActiveAdminSessionToken,
   getPersistedAdminSession,
   isBrowserOnline,
   isValidEmail,
   loadAdminCatalog,
+  readLocalGlobalTimerConfig,
+  readLocalMapConfig,
   restoreAdminSession,
   subscribeAdminRealtime,
+  subscribeGlobalTimerUpdates,
+  subscribeMapConfigUpdates,
   verifyAdminCredentials,
   type AdminTeamProgressRow,
   type NormalizedAdminLogRow,
@@ -47,8 +53,10 @@ import {
 } from '../../services/gameBackend';
 import { formatPoints } from '../../utils/formatPoints';
 import { MAX_ATTACK_ID } from '../../utils/elementResolver';
+import { resolveEffectiveRevealMode } from '../../utils/revealMode';
 import { CustomSelect } from '../ui/CustomSelect';
 import type { CreatorMode } from './AdminCreatorPanel';
+import type { ControlFilter } from './AdminTeamControlsPanel';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 
 const AdminCreatorPanel = lazy(() =>
@@ -60,11 +68,11 @@ const AdminAttackLabPanel = lazy(() =>
 const AdminAccountsPanel = lazy(() =>
   import('./AdminAccountsPanel').then((m) => ({ default: m.AdminAccountsPanel }))
 );
-const AdminPenaltyPanel = lazy(() =>
-  import('./AdminPenaltyPanel').then((m) => ({ default: m.AdminPenaltyPanel }))
+const AdminTeamControlsPanel = lazy(() =>
+  import('./AdminTeamControlsPanel').then((m) => ({ default: m.AdminTeamControlsPanel }))
 );
-const AdminDeviceLocksPanel = lazy(() =>
-  import('./AdminDeviceLocksPanel').then((m) => ({ default: m.AdminDeviceLocksPanel }))
+const AdminMapPanel = lazy(() =>
+  import('./AdminMapPanel').then((m) => ({ default: m.AdminMapPanel }))
 );
 
 const AdminPanelFallback: React.FC = () => (
@@ -74,12 +82,24 @@ const AdminPanelFallback: React.FC = () => (
 );
 import {
   type GameConfig,
+  type GlobalTimerConfig,
+  type MapConfig,
   type MemeEntry,
   type Puzzle,
+  type RevealMode,
   type TeamEntry,
 } from '../../types/game';
 
-type AdminTab = 'REG' | 'LB' | 'LOGS' | 'CREATE' | 'PENALTIES' | 'DEVICES' | 'ADMINS' | 'ATTACKS';
+type AdminTab =
+  | 'REG'
+  | 'LB'
+  | 'LOGS'
+  | 'CREATE'
+  | 'TIMER'
+  | 'MAP'
+  | 'ADMINS'
+  | 'ATTACKS';
+type CelebrationFilter = 'ALL' | 'ANY' | 'END' | 'MINI' | 'MAP';
 interface SecurityFilter {
   hint: boolean;
   malpractice: boolean;
@@ -290,49 +310,49 @@ const TAB_META: Record<
     label: 'Registrations',
     shortLabel: 'Registrations',
     section: 'LIVE',
-    description: 'Teams that have joined and locked their language & mission.',
+    description: 'Teams that have signed in with their chosen language and mission.',
   },
   LB: {
     label: 'Leaderboard',
     shortLabel: 'Leaderboard',
     section: 'LIVE',
-    description: 'Live rankings sorted by net points and solve telemetry.',
+    description: 'Live rankings sorted by score, solve speed, and solved puzzles.',
   },
   LOGS: {
     label: 'Puzzle Logs',
     shortLabel: 'Puzzle Logs',
     section: 'LIVE',
-    description: 'Puzzle attempts, hints, penalties, and solve history across all levels.',
+    description: 'Detailed solve history, hints, tab switches, and point changes.',
   },
   CREATE: {
     label: 'Catalog Studio',
     shortLabel: 'Catalog',
     section: 'DATA',
-    description: 'Manage teams, puzzles, memes, CSV imports, and Supabase sync.',
+    description: 'Manage teams, puzzles, memes, spreadsheets, and QR codes.',
   },
-  PENALTIES: {
-    label: 'Penalties',
-    shortLabel: 'Penalties',
+  TIMER: {
+    label: 'Timer & Locks',
+    shortLabel: 'Timer & Locks',
     section: 'DATA',
-    description: 'Configure overall or level-wise tab-switch auto-block limits and block or unblock teams.',
+    description: 'Manage countdown timer, per-team minutes, tab-switch limits, blocks, and device locks in one view.',
   },
-  DEVICES: {
-    label: 'Device Locks',
-    shortLabel: 'Devices',
+  MAP: {
+    label: 'Map',
+    shortLabel: 'Map',
     section: 'DATA',
-    description: 'Single-device share lock monitor. Clear multi-device conflicts and force logout of previous sessions.',
+    description: 'Configure global map partitions, preview grid slices, and assign puzzle map reveals.',
   },
   ADMINS: {
     label: 'Admins',
     shortLabel: 'Admins',
     section: 'DATA',
-    description: 'Create admin accounts and manage organizer passwords.',
+    description: 'Create organizer accounts and manage admin passwords.',
   },
   ATTACKS: {
-    label: 'Attack Studio',
-    shortLabel: 'Attacks',
+    label: 'Attack Lab',
+    shortLabel: 'Attack Lab',
     section: 'DATA',
-    description: `Numbered option list and live preview stage for all ${MAX_ATTACK_ID} Pokémon wrong-answer attacks.`,
+    description: `Preview all ${MAX_ATTACK_ID} Pokémon animations shown on wrong answers.`,
   },
 };
 
@@ -356,6 +376,10 @@ export const AdminDashboard: React.FC = () => {
   const [config, setConfig] = useState<GameConfig | null>(null);
   const [liveLogs, setLiveLogs] = useState<NormalizedAdminLogRow[]>([]);
   const [teamProgressRows, setTeamProgressRows] = useState<AdminTeamProgressRow[]>([]);
+  const [globalTimerCfg, setGlobalTimerCfg] = useState<GlobalTimerConfig>(() =>
+    readLocalGlobalTimerConfig()
+  );
+  const [mapConfigState, setMapConfigState] = useState<MapConfig>(() => readLocalMapConfig());
 
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [lastUpdatedText, setLastUpdatedText] = useState('Syncing...');
@@ -364,11 +388,14 @@ export const AdminDashboard: React.FC = () => {
   const [syncErrorNotice, setSyncErrorNotice] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<AdminTab>('REG');
+  const [timerFocusTid, setTimerFocusTid] = useState<string>('');
+  const [controlInitialFilter, setControlInitialFilter] = useState<ControlFilter | undefined>(undefined);
   const [creatorMode, setCreatorMode] = useState<CreatorMode>('TEAM');
   const [searchTerm, setSearchTerm] = useState('');
   const [typeFilter, setTypeFilter] = useState('ALL');
   const [levelFilter, setLevelFilter] = useState('ALL');
   const [languageFilter, setLanguageFilter] = useState('ALL');
+  const [celebrationFilter, setCelebrationFilter] = useState<CelebrationFilter>('ALL');
   const [securityFilter, setSecurityFilter] = useState<SecurityFilter>({
     hint: false,
     malpractice: false,
@@ -454,7 +481,7 @@ export const AdminDashboard: React.FC = () => {
     };
   }, []);
 
-  // Load catalog when authenticated
+  // Load catalog and global timer when authenticated
   useEffect(() => {
     if (!isAdmin || !adminKey) return;
     reloadCatalog(adminKey).catch((err) => {
@@ -464,6 +491,28 @@ export const AdminDashboard: React.FC = () => {
       setSystemStateKind('error');
       setSystemStatusText(/unauthorized/i.test(msg) ? 'Auth mismatch' : 'Catalog error');
     });
+    void fetchTeamBlockStatus('')
+      .then((res) => {
+        setGlobalTimerCfg(res.globalTimer);
+        setMapConfigState(res.mapConfig);
+      })
+      .catch(() => {});
+    const unsubTimer = subscribeGlobalTimerUpdates(
+      (cfg) => {
+        setGlobalTimerCfg(cfg);
+      },
+      { enableRealtime: true }
+    );
+    const unsubMap = subscribeMapConfigUpdates(
+      (cfg) => {
+        setMapConfigState(cfg);
+      },
+      { enableRealtime: true }
+    );
+    return () => {
+      unsubTimer();
+      unsubMap();
+    };
   }, [isAdmin, adminKey, reloadCatalog]);
 
   // Differential delta log polling + Supabase Realtime push with 15s fallback
@@ -649,10 +698,11 @@ export const AdminDashboard: React.FC = () => {
     };
   }, [isAdmin, adminKey, autoRefresh]);
 
-  const { puzzleLinkById, puzzleLevelById, puzzlePointsById } = useMemo(() => {
+  const { puzzleLinkById, puzzleLevelById, puzzlePointsById, puzzleRevealModeById } = useMemo(() => {
     const linkMap: Record<number, string> = {};
     const levelMap: Record<number, 'L1' | 'L2' | 'L3'> = {};
     const ptsMap: Record<number, number> = {};
+    const revealMap: Record<number, RevealMode> = {};
     puzzles.forEach((p) => {
       const pid = Number(p.id);
       if (pid > 0) {
@@ -660,9 +710,15 @@ export const AdminDashboard: React.FC = () => {
         const numLvl = Number(p.level || 1);
         levelMap[pid] = numLvl === 2 ? 'L2' : numLvl === 3 ? 'L3' : 'L1';
         ptsMap[pid] = Number(p.points || 0);
+        revealMap[pid] = resolveEffectiveRevealMode(p);
       }
     });
-    return { puzzleLinkById: linkMap, puzzleLevelById: levelMap, puzzlePointsById: ptsMap };
+    return {
+      puzzleLinkById: linkMap,
+      puzzleLevelById: levelMap,
+      puzzlePointsById: ptsMap,
+      puzzleRevealModeById: revealMap,
+    };
   }, [puzzles]);
 
   const blockedTeamsCount = useMemo(
@@ -706,6 +762,61 @@ export const AdminDashboard: React.FC = () => {
     });
     return map;
   }, [teamProgressRows]);
+
+  const handleTeamTimerUpdated = useCallback(
+    (upd: {
+      tid: string;
+      team?: string;
+      timerStartedAt: number | null;
+      timerOffsetSeconds: number;
+    }) => {
+      const cleanTid = String(upd.tid || '').trim().toUpperCase();
+      if (!cleanTid) return;
+      setTeamProgressRows((prev) => {
+        const idx = prev.findIndex(
+          (row) => String(row.tid || '').trim().toUpperCase() === cleanTid
+        );
+        if (idx >= 0) {
+          return prev.map((row, i) =>
+            i === idx
+              ? {
+                  ...row,
+                  timerStartedAt:
+                    upd.timerStartedAt !== null && upd.timerStartedAt > 0
+                      ? upd.timerStartedAt
+                      : row.timerStartedAt,
+                  timerOffsetSeconds: upd.timerOffsetSeconds,
+                }
+              : row
+          );
+        }
+        return [
+          ...prev,
+          {
+            tid: cleanTid,
+            teamName: upd.team || cleanTid,
+            email: '',
+            mission: '',
+            language: 'PYTHON',
+            sessionId: '',
+            score: 0,
+            solved: [],
+            unlocked: [],
+            hintsUsed: [],
+            currentPuzzle: 0,
+            tabSwitches: 0,
+            totalSolveSeconds: 0,
+            timerStartedAt: upd.timerStartedAt,
+            timerOffsetSeconds: upd.timerOffsetSeconds,
+            epoch: Math.max(1, lastPollEpochRef.current || 1),
+            registeredAt: '',
+            updatedAt: new Date().toISOString(),
+          },
+        ];
+      });
+    },
+    []
+  );
 
   const typeSelectOptions = useMemo(() => {
     const base = [{ value: 'ALL', label: 'All Types' }];
@@ -1189,6 +1300,20 @@ export const AdminDashboard: React.FC = () => {
       solvedEvents.sort((a, b) => a.timestamp - b.timestamp || a.order - b.order);
       const solvedPuzzles = Array.from(new Set(solvedEvents.map((event) => event.puzzleId)));
       const solved = solvedPuzzles.length;
+      const solvedEndPuzzleIds = solvedPuzzles.filter(
+        (pid) => puzzleRevealModeById[pid] === 'end_celebration'
+      );
+      const solvedMiniPuzzleIds = solvedPuzzles.filter(
+        (pid) => puzzleRevealModeById[pid] === 'mini_celebration'
+      );
+      const solvedMapPuzzleIds = solvedPuzzles.filter(
+        (pid) => puzzleRevealModeById[pid] === 'map_celebration'
+      );
+      const hasEndCelebrationSolved = solvedEndPuzzleIds.length > 0;
+      const hasMiniCelebrationSolved = solvedMiniPuzzleIds.length > 0;
+      const hasMapCelebrationSolved = solvedMapPuzzleIds.length > 0;
+      const hasAnyCelebrationSolved =
+        hasEndCelebrationSolved || hasMiniCelebrationSolved || hasMapCelebrationSolved;
       if (!latestTimestamp) latestTimestamp = t.regTime || '';
       const useAuthoritativeOverall = levelFilter === 'ALL' && Boolean(t.hasAuthoritativeScore);
       const totalTabs = useAuthoritativeOverall
@@ -1218,6 +1343,13 @@ export const AdminDashboard: React.FC = () => {
         timestamp: latestTimestamp,
         solved,
         solvedPuzzleIds: solvedPuzzles,
+        solvedEndPuzzleIds,
+        solvedMiniPuzzleIds,
+        solvedMapPuzzleIds,
+        hasEndCelebrationSolved,
+        hasMiniCelebrationSolved,
+        hasMapCelebrationSolved,
+        hasAnyCelebrationSolved,
         totalHints,
         totalTabs,
         totalSolveSeconds,
@@ -1244,7 +1376,7 @@ export const AdminDashboard: React.FC = () => {
         a.tid.localeCompare(b.tid, undefined, { numeric: true })
     );
     return rows;
-  }, [teamMap, levelFilter]);
+  }, [teamMap, levelFilter, puzzleRevealModeById]);
 
   const lbRows = useMemo(() => {
     let rows = baseLbRows;
@@ -1264,6 +1396,15 @@ export const AdminDashboard: React.FC = () => {
     if (languageFilter !== 'ALL') {
       rows = rows.filter((r) => normalizeLanguageFilterValue(r.language) === languageFilter);
     }
+    if (celebrationFilter === 'ANY') {
+      rows = rows.filter((r) => r.hasAnyCelebrationSolved);
+    } else if (celebrationFilter === 'END') {
+      rows = rows.filter((r) => r.hasEndCelebrationSolved);
+    } else if (celebrationFilter === 'MINI') {
+      rows = rows.filter((r) => r.hasMiniCelebrationSolved);
+    } else if (celebrationFilter === 'MAP') {
+      rows = rows.filter((r) => r.hasMapCelebrationSolved);
+    }
     if (securityFilter.hint) rows = rows.filter((r) => r.hasHint);
     if (securityFilter.malpractice) rows = rows.filter((r) => r.hasMalpractice);
     if (securityFilter.exit || securityFilter.repeat) {
@@ -1272,7 +1413,7 @@ export const AdminDashboard: React.FC = () => {
       );
     }
     return rows;
-  }, [baseLbRows, normalizedSearch, typeFilter, languageFilter, securityFilter]);
+  }, [baseLbRows, normalizedSearch, typeFilter, languageFilter, celebrationFilter, securityFilter]);
 
   const filteredSummary = useMemo(
     () => ({
@@ -1288,6 +1429,7 @@ export const AdminDashboard: React.FC = () => {
     if (activeTab !== 'LOGS') return [];
     const hasRowFilter =
       typeFilter !== 'ALL' ||
+      celebrationFilter !== 'ALL' ||
       securityFilter.hint ||
       securityFilter.malpractice ||
       securityFilter.exit ||
@@ -1311,6 +1453,23 @@ export const AdminDashboard: React.FC = () => {
       chronologicalRecs.forEach(({ record: r, level }) => {
           if (hasRowFilter) {
             if (typeFilter !== 'ALL' && !missionMatchesFilter(r.mission, typeFilter)) return;
+            if (celebrationFilter !== 'ALL') {
+              const st = String(r.status || '').trim().toUpperCase();
+              const isSolvedRow = st === 'SOLVED' || st === 'REPEAT_SOLVE';
+              if (!isSolvedRow) return;
+              const mode = puzzleRevealModeById[r.puzzleId] || 'normal';
+              if (
+                celebrationFilter === 'ANY' &&
+                mode !== 'end_celebration' &&
+                mode !== 'mini_celebration' &&
+                mode !== 'map_celebration'
+              ) {
+                return;
+              }
+              if (celebrationFilter === 'END' && mode !== 'end_celebration') return;
+              if (celebrationFilter === 'MINI' && mode !== 'mini_celebration') return;
+              if (celebrationFilter === 'MAP' && mode !== 'map_celebration') return;
+            }
             if (securityFilter.hint && !r.hintUsed) return;
             if (securityFilter.malpractice && (r.tabSwitches || 0) <= 0) return;
             if (securityFilter.exit || securityFilter.repeat) {
@@ -1325,11 +1484,27 @@ export const AdminDashboard: React.FC = () => {
         });
     });
     return rows;
-  }, [filteredStandardTeams, activeTab, typeFilter, securityFilter, levelFilter]);
+  }, [
+    filteredStandardTeams,
+    activeTab,
+    typeFilter,
+    celebrationFilter,
+    puzzleRevealModeById,
+    securityFilter,
+    levelFilter,
+  ]);
 
   useEffect(() => {
     setTablePage(1);
-  }, [activeTab, normalizedSearch, typeFilter, levelFilter, languageFilter, securityFilter]);
+  }, [
+    activeTab,
+    normalizedSearch,
+    typeFilter,
+    levelFilter,
+    languageFilter,
+    celebrationFilter,
+    securityFilter,
+  ]);
 
   const sortedRegMissionRows = useMemo(() => {
     if (activeTab !== 'REG') return [];
@@ -1386,6 +1561,7 @@ export const AdminDashboard: React.FC = () => {
     typeFilter !== 'ALL' ||
     levelFilter !== 'ALL' ||
     languageFilter !== 'ALL' ||
+    celebrationFilter !== 'ALL' ||
     securityFilter.hint ||
     securityFilter.malpractice ||
     securityFilter.exit ||
@@ -1396,6 +1572,7 @@ export const AdminDashboard: React.FC = () => {
     setTypeFilter('ALL');
     setLevelFilter('ALL');
     setLanguageFilter('ALL');
+    setCelebrationFilter('ALL');
     setSecurityFilter({ hint: false, malpractice: false, exit: false, repeat: false });
   };
 
@@ -1644,16 +1821,18 @@ export const AdminDashboard: React.FC = () => {
         return <Layers className="w-4 h-4 shrink-0" />;
       case 'CREATE':
         return <Database className="w-4 h-4 shrink-0" />;
-      case 'PENALTIES':
+      case 'TIMER':
         return <ShieldAlert className="w-4 h-4 shrink-0" />;
-      case 'DEVICES':
-        return <Smartphone className="w-4 h-4 shrink-0" />;
+      case 'MAP':
+        return <Compass className="w-4 h-4 shrink-0" />;
       case 'ADMINS':
         return <ShieldCheck className="w-4 h-4 shrink-0" />;
       case 'ATTACKS':
         return <Sparkles className="w-4 h-4 shrink-0" />;
     }
   };
+
+  const attentionAlertCount = blockedTeamsCount + deviceLockBadgeCount;
 
   const liveNavTabs: AdminTab[] = ['REG', 'LB', 'LOGS'];
   const creatorNavTabs: { mode: CreatorMode; label: string; Icon: React.ElementType; count?: number }[] = [
@@ -1899,7 +2078,7 @@ export const AdminDashboard: React.FC = () => {
             <nav className="space-y-6" aria-label="Console Navigation">
               <div>
                 <div className="px-2.5 mb-2 text-[11px] font-medium text-slate-500">
-                  Live Operations
+                  Live Monitor
                 </div>
                 <div className="space-y-1">
                   {liveNavTabs.map((tab) => {
@@ -1939,7 +2118,76 @@ export const AdminDashboard: React.FC = () => {
 
               <div>
                 <div className="px-2.5 mb-2 text-[11px] font-medium text-slate-500">
-                  Event Data
+                  Event Controls
+                </div>
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    id="tab-TIMER"
+                    onClick={() => {
+                      setControlInitialFilter(undefined);
+                      setActiveTab('TIMER');
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activeTab === 'TIMER'
+                        ? 'bg-emerald-600/15 text-emerald-300'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Clock className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{TAB_META.TIMER.label}</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                      {attentionAlertCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded font-mono tabular-nums text-[10px] font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/35">
+                          {attentionAlertCount}
+                        </span>
+                      )}
+                      <span
+                        className={`font-mono tabular-nums text-[11px] ${
+                          globalTimerCfg.enabled
+                            ? globalTimerCfg.durationSeconds <= 0
+                              ? 'text-rose-400'
+                              : 'text-emerald-400'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {globalTimerCfg.enabled
+                          ? `${Math.max(0, Math.round(globalTimerCfg.durationSeconds / 60))}m`
+                          : 'Off'}
+                      </span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    id="tab-MAP"
+                    onClick={() => setActiveTab('MAP')}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activeTab === 'MAP'
+                        ? 'bg-cyan-600/15 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Compass className="w-4 h-4 shrink-0" />
+                      <span className="truncate">{TAB_META.MAP.label}</span>
+                    </span>
+                    <span
+                      className={`font-mono tabular-nums text-[11px] ${
+                        mapConfigState.enabled ? 'text-cyan-400' : 'text-slate-500'
+                      }`}
+                    >
+                      {mapConfigState.totalFragments}p
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <div className="px-2.5 mb-2 text-[11px] font-medium text-slate-500">
+                  Catalog &amp; Tools
                 </div>
                 <div className="space-y-1">
                   {creatorNavTabs.map(({ mode, label, Icon, count }) => {
@@ -1969,61 +2217,6 @@ export const AdminDashboard: React.FC = () => {
                   })}
                   <button
                     type="button"
-                    id="tab-PENALTIES"
-                    onClick={() => setActiveTab('PENALTIES')}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      activeTab === 'PENALTIES'
-                        ? 'bg-rose-600/15 text-rose-300'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      {tabIcon('PENALTIES')}
-                      <span className="truncate">{TAB_META.PENALTIES.label}</span>
-                    </span>
-                    {blockedTeamsCount > 0 && (
-                      <span className="font-mono tabular-nums text-[11px] text-rose-400">
-                        {blockedTeamsCount}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    id="tab-DEVICES"
-                    onClick={() => setActiveTab('DEVICES')}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      activeTab === 'DEVICES'
-                        ? 'bg-amber-600/15 text-amber-300'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      {tabIcon('DEVICES')}
-                      <span className="truncate">{TAB_META.DEVICES.label}</span>
-                    </span>
-                    {deviceLockBadgeCount > 0 && (
-                      <span className="font-mono tabular-nums text-[11px] text-amber-400">
-                        {deviceLockBadgeCount}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    id="tab-ADMINS"
-                    onClick={() => setActiveTab('ADMINS')}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      activeTab === 'ADMINS'
-                        ? 'bg-indigo-600/15 text-indigo-300'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      {tabIcon('ADMINS')}
-                      <span className="truncate">{TAB_META.ADMINS.label}</span>
-                    </span>
-                  </button>
-                  <button
-                    type="button"
                     id="tab-ATTACKS"
                     onClick={() => setActiveTab('ATTACKS')}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
@@ -2038,6 +2231,21 @@ export const AdminDashboard: React.FC = () => {
                     </span>
                     <span className="font-mono tabular-nums text-[11px] text-slate-500">
                       {MAX_ATTACK_ID}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    id="tab-ADMINS"
+                    onClick={() => setActiveTab('ADMINS')}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      activeTab === 'ADMINS'
+                        ? 'bg-indigo-600/15 text-indigo-300'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      {tabIcon('ADMINS')}
+                      <span className="truncate">{TAB_META.ADMINS.label}</span>
                     </span>
                   </button>
                 </div>
@@ -2119,7 +2327,7 @@ export const AdminDashboard: React.FC = () => {
                 <span className="hidden sm:inline">{autoRefresh ? 'Auto-sync: On' : 'Paused'}</span>
               </button>
 
-              {activeTab !== 'CREATE' && activeTab !== 'ATTACKS' && activeTab !== 'ADMINS' && activeTab !== 'PENALTIES' && activeTab !== 'DEVICES' && (
+              {activeTab !== 'CREATE' && activeTab !== 'TIMER' && activeTab !== 'MAP' && activeTab !== 'ATTACKS' && activeTab !== 'ADMINS' && (
                 <button
                   type="button"
                   onClick={handleExportCsv}
@@ -2159,6 +2367,36 @@ export const AdminDashboard: React.FC = () => {
                 {TAB_META[tab].shortLabel}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                setControlInitialFilter(undefined);
+                setActiveTab('TIMER');
+              }}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                activeTab === 'TIMER'
+                  ? 'bg-emerald-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200 bg-slate-900/60'
+              }`}
+            >
+              <span>{TAB_META.TIMER.shortLabel}</span>
+              {attentionAlertCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded font-mono text-[10px] bg-rose-500/25 text-rose-200">
+                  {attentionAlertCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('MAP')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                activeTab === 'MAP'
+                  ? 'bg-cyan-600 text-white'
+                  : 'text-slate-400 hover:text-slate-200 bg-slate-900/60'
+              }`}
+            >
+              {TAB_META.MAP.shortLabel}
+            </button>
             {creatorNavTabs.map(({ mode, label }) => (
               <button
                 key={mode}
@@ -2178,25 +2416,14 @@ export const AdminDashboard: React.FC = () => {
             ))}
             <button
               type="button"
-              onClick={() => setActiveTab('PENALTIES')}
+              onClick={() => setActiveTab('ATTACKS')}
               className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeTab === 'PENALTIES'
-                  ? 'bg-rose-600 text-white'
+                activeTab === 'ATTACKS'
+                  ? 'bg-indigo-600 text-white'
                   : 'text-slate-400 hover:text-slate-200 bg-slate-900/60'
               }`}
             >
-              {TAB_META.PENALTIES.shortLabel}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('DEVICES')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeTab === 'DEVICES'
-                  ? 'bg-amber-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200 bg-slate-900/60'
-              }`}
-            >
-              {TAB_META.DEVICES.shortLabel}
+              {TAB_META.ATTACKS.shortLabel}
             </button>
             <button
               type="button"
@@ -2208,17 +2435,6 @@ export const AdminDashboard: React.FC = () => {
               }`}
             >
               {TAB_META.ADMINS.shortLabel}
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('ATTACKS')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                activeTab === 'ATTACKS'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-400 hover:text-slate-200 bg-slate-900/60'
-              }`}
-            >
-              {TAB_META.ATTACKS.shortLabel}
             </button>
           </div>
 
@@ -2281,13 +2497,21 @@ export const AdminDashboard: React.FC = () => {
               <Suspense fallback={<AdminPanelFallback />}>
                 <AdminAttackLabPanel />
               </Suspense>
-            ) : activeTab === 'PENALTIES' ? (
+            ) : activeTab === 'TIMER' ? (
               <Suspense fallback={<AdminPanelFallback />}>
-                <AdminPenaltyPanel
+                <AdminTeamControlsPanel
                   adminKey={adminKey}
                   teams={teams}
+                  teamProgressRows={teamProgressRows}
                   tabSwitchesByTid={tabSwitchesByTid}
+                  initialSearchTid={timerFocusTid}
+                  initialFilter={controlInitialFilter}
+                  onClearInitialFocus={() => {
+                    setTimerFocusTid('');
+                    setControlInitialFilter(undefined);
+                  }}
                   onCatalogUpdated={() => reloadCatalog(adminKey)}
+                  onDeviceLocksSynced={handleDeviceLocksSynced}
                   onTeamTabSwitchesReset={(resetTid) => {
                     setTeamProgressRows((prev) =>
                       prev.map((row) =>
@@ -2297,15 +2521,16 @@ export const AdminDashboard: React.FC = () => {
                       )
                     );
                   }}
+                  onTeamTimerUpdated={handleTeamTimerUpdated}
                 />
               </Suspense>
-            ) : activeTab === 'DEVICES' ? (
+            ) : activeTab === 'MAP' ? (
               <Suspense fallback={<AdminPanelFallback />}>
-                <AdminDeviceLocksPanel
+                <AdminMapPanel
                   adminKey={adminKey}
-                  teams={teams}
-                  onDeviceLocksSynced={handleDeviceLocksSynced}
+                  puzzles={puzzles}
                   onCatalogUpdated={() => reloadCatalog(adminKey)}
+                  onMapConfigUpdated={setMapConfigState}
                 />
               </Suspense>
             ) : activeTab === 'ADMINS' ? (
@@ -2350,7 +2575,7 @@ export const AdminDashboard: React.FC = () => {
               </Suspense>
             ) : (
               <>
-                {/* Unified Summary Strip (No stacked cards-within-cards or border-l-4 stripes) */}
+                {/* Unified Summary Strip */}
                 <section
                   aria-label="Event summary"
                   className="rounded-xl border border-slate-800/80 bg-slate-800/80 grid grid-cols-2 lg:grid-cols-4 gap-px overflow-hidden"
@@ -2378,15 +2603,29 @@ export const AdminDashboard: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="bg-[#0E1420] p-3.5 sm:px-5 sm:py-4 min-w-0">
-                    <div className="text-xs text-slate-400 truncate">Teams With Tab Switches</div>
-                    <div className="mt-1.5 text-xl sm:text-2xl font-semibold text-white font-mono tabular-nums">
-                      {filteredSummary.flaggedTabCount}
+                  <div className="bg-[#0E1420] p-3.5 sm:px-5 sm:py-4 min-w-0 flex flex-col justify-between">
+                    <div className="text-xs text-slate-400 truncate">Tab Switches &amp; Alerts</div>
+                    <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                      <span className="text-xl sm:text-2xl font-semibold text-white font-mono tabular-nums">
+                        {filteredSummary.flaggedTabCount}
+                      </span>
+                      {attentionAlertCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setControlInitialFilter('NEEDS_ACTION');
+                            setActiveTab('TIMER');
+                          }}
+                          className="text-[11px] font-medium text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer whitespace-nowrap"
+                        >
+                          {attentionAlertCount} alert{attentionAlertCount === 1 ? '' : 's'} →
+                        </button>
+                      )}
                     </div>
                   </div>
 
                   <div className="bg-[#0E1420] p-3.5 sm:px-5 sm:py-4 min-w-0">
-                    <div className="text-xs text-slate-400 truncate">Backend Feed</div>
+                    <div className="text-xs text-slate-400 truncate">Live Sync</div>
                     <div
                       id="systemStatus"
                       className={`mt-1.5 text-sm sm:text-base font-semibold flex items-center gap-1.5 ${
@@ -2404,176 +2643,210 @@ export const AdminDashboard: React.FC = () => {
                       )}
                       <span className="truncate">{systemStatusText}</span>
                     </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 truncate">{lastUpdatedText}</div>
                   </div>
                 </section>
 
-                {/* Clean Horizontal Filter Bar */}
-                <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
-                  <div className="relative w-full sm:flex-1 sm:min-w-[220px] sm:max-w-sm">
-                    <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      id="teamSearch"
-                      value={searchTerm}
-                      onChange={(e) => setSearchTerm(e.target.value)}
-                      placeholder="Search team name, TID, or email..."
-                      className="w-full h-10 bg-[#0E1420] border border-slate-800 text-slate-200 text-xs rounded-lg pl-9 pr-8 focus:outline-none focus:border-indigo-500 transition-colors"
-                    />
-                    {searchTerm && (
-                      <button
-                        type="button"
-                        onClick={() => setSearchTerm('')}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-white cursor-pointer"
-                        aria-label="Clear search"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  <div
-                    className={`grid ${activeTab === 'LB' || activeTab === 'REG' ? 'grid-cols-3' : 'grid-cols-2'} sm:flex sm:items-center gap-2.5 w-full sm:w-auto`}
-                  >
-                    <div className="w-full sm:w-40">
-                      <CustomSelect
-                        id="typeFilter"
-                        value={typeFilter}
-                        onChange={setTypeFilter}
-                        options={typeSelectOptions}
-                        placeholder="All Types"
-                        playClick={false}
+                {/* Clean Two-Row Filter Toolbar */}
+                <section className="rounded-xl border border-slate-800/80 bg-[#0E1420] p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="relative w-full sm:flex-1 sm:min-w-[220px] sm:max-w-sm">
+                      <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        id="teamSearch"
+                        value={searchTerm}
+                        onChange={(e) => setSearchTerm(e.target.value)}
+                        placeholder="Search team name, TID, or email..."
+                        className="w-full h-10 bg-[#090D16] border border-slate-800 text-slate-200 text-xs rounded-lg pl-9 pr-8 focus:outline-none focus:border-indigo-500 transition-colors"
                       />
+                      {searchTerm && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchTerm('')}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-white cursor-pointer"
+                          aria-label="Clear search"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
 
-                    <div className="w-full sm:w-36">
-                      <CustomSelect
-                        id="levelFilter"
-                        value={levelFilter}
-                        onChange={setLevelFilter}
-                        options={levelSelectOptions}
-                        placeholder="All Levels"
-                        playClick={false}
-                      />
-                    </div>
-
-                    {(activeTab === 'LB' || activeTab === 'REG') && (
+                    <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2 w-full sm:w-auto">
                       <div className="w-full sm:w-36">
                         <CustomSelect
-                          id="languageFilter"
-                          value={languageFilter}
-                          onChange={setLanguageFilter}
-                          options={[
-                            { value: 'ALL', label: 'All Languages' },
-                            { value: 'PYTHON', label: 'Python' },
-                            { value: 'CPP', label: 'C++' },
-                          ]}
-                          placeholder="All Languages"
+                          id="typeFilter"
+                          size="compact"
+                          value={typeFilter}
+                          onChange={setTypeFilter}
+                          options={typeSelectOptions}
+                          placeholder="All Types"
                           playClick={false}
                         />
                       </div>
+
+                      <div className="w-full sm:w-36">
+                        <CustomSelect
+                          id="levelFilter"
+                          size="compact"
+                          value={levelFilter}
+                          onChange={setLevelFilter}
+                          options={levelSelectOptions}
+                          placeholder="All Levels"
+                          playClick={false}
+                        />
+                      </div>
+
+                      {(activeTab === 'LB' || activeTab === 'REG') && (
+                        <div className="w-full sm:w-36">
+                          <CustomSelect
+                            id="languageFilter"
+                            size="compact"
+                            value={languageFilter}
+                            onChange={setLanguageFilter}
+                            options={[
+                              { value: 'ALL', label: 'All Languages' },
+                              { value: 'PYTHON', label: 'Python' },
+                              { value: 'CPP', label: 'C++' },
+                            ]}
+                            placeholder="All Languages"
+                            playClick={false}
+                          />
+                        </div>
+                      )}
+
+                      {(activeTab === 'LB' || activeTab === 'LOGS') && (
+                        <div className="w-full sm:w-44">
+                          <CustomSelect
+                            id="celebrationFilter"
+                            size="compact"
+                            value={celebrationFilter}
+                            onChange={(val) => setCelebrationFilter(val as CelebrationFilter)}
+                            options={[
+                              { value: 'ALL', label: 'All Progress' },
+                              { value: 'ANY', label: 'Any Celebration' },
+                              { value: 'END', label: 'End Celebration' },
+                              { value: 'MINI', label: 'Mini Celebration' },
+                              { value: 'MAP', label: 'Map Celebration' },
+                            ]}
+                            placeholder="All Progress"
+                            playClick={false}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {hasActiveFilters && (
+                      <button
+                        type="button"
+                        onClick={clearAllFilters}
+                        className="h-9 px-3 rounded-lg border border-slate-800 bg-[#090D16] text-xs font-medium text-slate-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Reset filters</span>
+                      </button>
                     )}
                   </div>
 
-                  {activeTab !== 'REG' && (
-                    <div
-                      className="w-full xl:w-auto inline-flex flex-wrap items-center gap-0.5 p-1 rounded-lg bg-[#0E1420] border border-slate-800/80"
-                      role="group"
-                      aria-label="Activity flags"
-                    >
-                      <button
-                        type="button"
-                        id="filterAll"
-                        aria-pressed={
-                          !securityFilter.hint &&
-                          !securityFilter.malpractice &&
-                          !securityFilter.exit &&
-                          !securityFilter.repeat
-                        }
-                        onClick={() =>
-                          setSecurityFilter({
-                            hint: false,
-                            malpractice: false,
-                            exit: false,
-                            repeat: false,
-                          })
-                        }
-                        className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          !securityFilter.hint &&
-                          !securityFilter.malpractice &&
-                          !securityFilter.exit &&
-                          !securityFilter.repeat
-                            ? 'bg-indigo-600 text-white'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    {activeTab !== 'REG' ? (
+                      <div
+                        className="inline-flex flex-wrap items-center gap-0.5 p-1 rounded-lg bg-[#090D16] border border-slate-800/80"
+                        role="group"
+                        aria-label="Activity flags"
                       >
-                        All
-                      </button>
-                      <button
-                        type="button"
-                        id="filterHint"
-                        aria-pressed={securityFilter.hint}
-                        onClick={() => setSecurityFilter((current) => ({ ...current, hint: !current.hint }))}
-                        className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          securityFilter.hint
-                            ? 'bg-indigo-600 text-white'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        Hint Used
-                      </button>
-                      <button
-                        type="button"
-                        id="filterMalpractice"
-                        aria-pressed={securityFilter.malpractice}
-                        onClick={() => setSecurityFilter((current) => ({ ...current, malpractice: !current.malpractice }))}
-                        className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          securityFilter.malpractice
-                            ? 'bg-indigo-600 text-white'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        Tab Switches
-                      </button>
-                      <button
-                        type="button"
-                        id="filterExit"
-                        aria-pressed={securityFilter.exit}
-                        onClick={() => setSecurityFilter((current) => ({ ...current, exit: !current.exit }))}
-                        className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          securityFilter.exit
-                            ? 'bg-orange-600 text-white'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        Exit
-                      </button>
-                      <button
-                        type="button"
-                        id="filterRepeat"
-                        aria-pressed={securityFilter.repeat}
-                        onClick={() => setSecurityFilter((current) => ({ ...current, repeat: !current.repeat }))}
-                        className={`px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                          securityFilter.repeat
-                            ? 'bg-amber-600 text-white'
-                            : 'text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        Repeat
-                      </button>
-                    </div>
-                  )}
+                        <button
+                          type="button"
+                          id="filterAll"
+                          aria-pressed={
+                            !securityFilter.hint &&
+                            !securityFilter.malpractice &&
+                            !securityFilter.exit &&
+                            !securityFilter.repeat
+                          }
+                          onClick={() =>
+                            setSecurityFilter({
+                              hint: false,
+                              malpractice: false,
+                              exit: false,
+                              repeat: false,
+                            })
+                          }
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            !securityFilter.hint &&
+                            !securityFilter.malpractice &&
+                            !securityFilter.exit &&
+                            !securityFilter.repeat
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          All Activity
+                        </button>
+                        <button
+                          type="button"
+                          id="filterHint"
+                          aria-pressed={securityFilter.hint}
+                          onClick={() => setSecurityFilter((current) => ({ ...current, hint: !current.hint }))}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            securityFilter.hint
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Hint Used
+                        </button>
+                        <button
+                          type="button"
+                          id="filterMalpractice"
+                          aria-pressed={securityFilter.malpractice}
+                          onClick={() => setSecurityFilter((current) => ({ ...current, malpractice: !current.malpractice }))}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            securityFilter.malpractice
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Tab Switches
+                        </button>
+                        <button
+                          type="button"
+                          id="filterExit"
+                          aria-pressed={securityFilter.exit}
+                          onClick={() => setSecurityFilter((current) => ({ ...current, exit: !current.exit }))}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            securityFilter.exit
+                              ? 'bg-orange-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Exit
+                        </button>
+                        <button
+                          type="button"
+                          id="filterRepeat"
+                          aria-pressed={securityFilter.repeat}
+                          onClick={() => setSecurityFilter((current) => ({ ...current, repeat: !current.repeat }))}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                            securityFilter.repeat
+                              ? 'bg-amber-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Repeat
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-slate-400">
+                        Showing team registrations locked to a mission and language
+                      </span>
+                    )}
 
-                  {hasActiveFilters && (
-                    <button
-                      type="button"
-                      onClick={clearAllFilters}
-                      className="h-9 px-3 rounded-lg text-xs font-medium text-slate-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Clear filters</span>
-                    </button>
-                  )}
-                </div>
+                    <span className="text-xs font-mono tabular-nums text-slate-400 ml-auto">
+                      {activeTableTotalRows} {activeTableTotalRows === 1 ? 'record' : 'records'}
+                    </span>
+                  </div>
+                </section>
 
                 {/* High-Readability Semantic Data Table */}
                 <div className="rounded-xl border border-slate-800/80 bg-[#0E1420] overflow-hidden">
@@ -2628,9 +2901,28 @@ export const AdminDashboard: React.FC = () => {
                                     {r.solved}
                                   </td>
                                   <td className="py-3 px-4 font-mono tabular-nums text-cyan-300">
-                                    {r.solvedPuzzleIds.length > 0
-                                      ? `[${r.solvedPuzzleIds.join(', ')}]`
-                                      : '-'}
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span>
+                                        {r.solvedPuzzleIds.length > 0
+                                          ? `[${r.solvedPuzzleIds.join(', ')}]`
+                                          : '-'}
+                                      </span>
+                                      {r.hasEndCelebrationSolved && (
+                                        <span className="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-yellow-500/20 text-yellow-200 border border-yellow-500/40">
+                                          End
+                                        </span>
+                                      )}
+                                      {r.hasMiniCelebrationSolved && (
+                                        <span className="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-500/15 text-amber-200 border border-amber-500/35">
+                                          Mini
+                                        </span>
+                                      )}
+                                      {r.hasMapCelebrationSolved && (
+                                        <span className="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-cyan-500/15 text-cyan-200 border border-cyan-500/35">
+                                          Map
+                                        </span>
+                                      )}
+                                    </div>
                                   </td>
                                   <td
                                     className={`py-3 px-4 font-mono tabular-nums text-right ${
@@ -2780,22 +3072,39 @@ export const AdminDashboard: React.FC = () => {
                                 </td>
                                 <td className="py-2.5 px-3 font-mono text-slate-400">{level}</td>
                                 <td className="py-2.5 px-3 font-mono tabular-nums">
-                                  {lvlData.puzzleId && lid ? (
-                                    <a
-                                      href={`/?linkid=${encodeURIComponent(lid)}`}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className="inline-flex items-center gap-1 text-cyan-300 hover:text-cyan-200 hover:underline underline-offset-2"
-                                      title={`Open Puzzle ${lvlData.puzzleId} (${lid})`}
-                                    >
-                                      <span>P{lvlData.puzzleId}</span>
-                                      <ExternalLink className="w-3 h-3" />
-                                    </a>
-                                  ) : lvlData.puzzleId ? (
-                                    <span className="text-slate-300">P{lvlData.puzzleId}</span>
-                                  ) : (
-                                    <span className="text-slate-600">-</span>
-                                  )}
+                                  <div className="inline-flex items-center gap-1.5">
+                                    {lvlData.puzzleId && lid ? (
+                                      <a
+                                        href={`/?linkid=${encodeURIComponent(lid)}`}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-1 text-cyan-300 hover:text-cyan-200 hover:underline underline-offset-2"
+                                        title={`Open Puzzle ${lvlData.puzzleId} (${lid})`}
+                                      >
+                                        <span>P{lvlData.puzzleId}</span>
+                                        <ExternalLink className="w-3 h-3" />
+                                      </a>
+                                    ) : lvlData.puzzleId ? (
+                                      <span className="text-slate-300">P{lvlData.puzzleId}</span>
+                                    ) : (
+                                      <span className="text-slate-600">-</span>
+                                    )}
+                                    {isSolved && puzzleRevealModeById[lvlData.puzzleId] === 'end_celebration' && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-yellow-500/20 text-yellow-200 border border-yellow-500/40">
+                                        End
+                                      </span>
+                                    )}
+                                    {isSolved && puzzleRevealModeById[lvlData.puzzleId] === 'mini_celebration' && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-amber-500/15 text-amber-200 border border-amber-500/35">
+                                        Mini
+                                      </span>
+                                    )}
+                                    {isSolved && puzzleRevealModeById[lvlData.puzzleId] === 'map_celebration' && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-sans font-semibold bg-cyan-500/15 text-cyan-200 border border-cyan-500/35">
+                                        Map
+                                      </span>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="py-2.5 px-3 font-medium">
                                   {isExitStatus ? (

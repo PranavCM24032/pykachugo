@@ -13,11 +13,14 @@ interface CachedPoolEntry {
   expiresAt: number;
 }
 
+const MAX_PUZZLE_ID_PARAM = 100_000_000_000;
+const MAX_PARAM_VERSION = 1_000_000;
 const CACHE_TTL_MS = 300_000;
 const ALIAS_CACHE_TTL_MS = 25_000;
 const STALE_FALLBACK_MAX_AGE_MS = 900_000;
 const UPSTREAM_TIMEOUT_MS = 6000;
 const MAX_POOL_ENTRIES = 96;
+const MAX_ALIAS_ENTRIES = 32;
 const MAX_POOL_BYTES = 8 * 1024 * 1024; // 8 MB UTF-16 budget per edge isolate
 const MAX_LATEST_ENTRIES = 48;
 const MAX_LATEST_BYTES = 4 * 1024 * 1024;
@@ -26,14 +29,24 @@ const MAX_BODY_BYTES = 2048;
 const ALIGNED_CACHE_CONTROL = 'public, max-age=30, s-maxage=300, stale-while-revalidate=3600';
 const ALIAS_CACHE_CONTROL = 'public, max-age=5, s-maxage=25, stale-while-revalidate=60';
 
+interface UpstreamPoolResult {
+  status: number;
+  body: string;
+  etag?: string;
+  authEpoch?: number;
+  authVersion?: number;
+  hasPuzzles?: boolean;
+  isAuthFail?: boolean;
+  errorCacheControl?: string;
+  cacheHeader: string;
+}
+
 const memoryCache = new Map<string, CachedPoolEntry>();
+const aliasPoolCache = new Map<string, CachedPoolEntry>();
 let totalPoolBytes = 0;
 const latestByRootDigest = new Map<string, CachedPoolEntry>();
 let totalLatestBytes = 0;
-const inFlightRequests = new Map<
-  string,
-  Promise<{ status: number; body: string; etag?: string; cacheControl: string; cacheHeader: string }>
->();
+const inFlightRequests = new Map<string, Promise<UpstreamPoolResult>>();
 
 function getEnvVar(name: string): string {
   const procEnv = (
@@ -51,12 +64,12 @@ function isValidHttpUrl(raw: string): boolean {
   }
 }
 
-function parsePositiveInt(raw: string | null, fallback = 0): number {
+function parsePositiveInt(raw: string | null, fallback = 0, max = MAX_PARAM_VERSION): number {
   const value = String(raw || '').trim();
   if (!/^\d+$/.test(value)) return fallback;
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1) return fallback;
-  return parsed;
+  return Math.min(max, parsed);
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -103,16 +116,29 @@ function pruneExpiredPoolEntries(now: number): void {
       deletePoolEntry(key);
     }
   }
+  for (const [key, entry] of aliasPoolCache.entries()) {
+    if (entry.expiresAt <= now) {
+      aliasPoolCache.delete(key);
+    }
+  }
 }
 
 function getLruPoolEntry(key: string, now: number): CachedPoolEntry | undefined {
   const entry = memoryCache.get(key);
-  if (!entry) return undefined;
-  if (entry.expiresAt > now) {
-    memoryCache.delete(key);
-    memoryCache.set(key, entry);
+  if (entry) {
+    if (entry.expiresAt > now) {
+      memoryCache.delete(key);
+      memoryCache.set(key, entry);
+    }
+    return entry;
   }
-  return entry;
+  const alias = aliasPoolCache.get(key);
+  if (alias && alias.expiresAt > now) {
+    aliasPoolCache.delete(key);
+    aliasPoolCache.set(key, alias);
+    return alias;
+  }
+  return undefined;
 }
 
 function setBoundedPoolCache(key: string, entry: CachedPoolEntry, now: number): void {
@@ -131,6 +157,18 @@ function setBoundedPoolCache(key: string, entry: CachedPoolEntry, now: number): 
   }
   memoryCache.set(key, entry);
   totalPoolBytes += entry.byteLength;
+}
+
+function setBoundedAliasPoolCache(key: string, entry: CachedPoolEntry, now: number): void {
+  if (entry.byteLength > MAX_POOL_BYTES / 4) return;
+  aliasPoolCache.delete(key);
+  pruneExpiredPoolEntries(now);
+  while (aliasPoolCache.size >= MAX_ALIAS_ENTRIES) {
+    const oldestKey = aliasPoolCache.keys().next().value;
+    if (!oldestKey) break;
+    aliasPoolCache.delete(oldestKey);
+  }
+  aliasPoolCache.set(key, entry);
 }
 
 function setBoundedLatestEntry(key: string, entry: CachedPoolEntry): void {
@@ -251,7 +289,15 @@ export default async function handler(request: Request): Promise<Response> {
     );
   }
 
-  const rootId = parsePositiveInt(url.searchParams.get('rootId'), 0);
+  const rawRootParam = url.searchParams.get('rootId');
+  const rootText = String(rawRootParam || '').trim();
+  const parsedRootRaw = /^\d+$/.test(rootText) ? Number(rootText) : 0;
+  const rootId =
+    Number.isSafeInteger(parsedRootRaw) &&
+    parsedRootRaw >= 1 &&
+    parsedRootRaw <= MAX_PUZZLE_ID_PARAM
+      ? parsedRootRaw
+      : 0;
   if (rootId < 1) {
     return buildResponse(
       request,
@@ -281,7 +327,11 @@ export default async function handler(request: Request): Promise<Response> {
   const now = Date.now();
 
   const cached = getLruPoolEntry(cacheKey, now);
-  if (cached && cached.expiresAt > now) {
+  if (
+    cached &&
+    cached.expiresAt > now &&
+    (cached.epoch > reqEpoch || (cached.epoch === reqEpoch && cached.catalogVersion >= reqVersion))
+  ) {
     const alignedHit = cached.epoch === reqEpoch && cached.catalogVersion === reqVersion;
     return buildResponse(
       request,
@@ -293,7 +343,8 @@ export default async function handler(request: Request): Promise<Response> {
     );
   }
 
-  let pending = inFlightRequests.get(cacheKey);
+  // Coalesce concurrent upstream fetches across identical (rootId, startCode) regardless of ?epoch=&v=
+  let pending = inFlightRequests.get(rootDigestKey);
   if (!pending) {
     if (inFlightRequests.size >= MAX_IN_FLIGHT_KEYS) {
       const latestForKey = latestByRootDigest.get(rootDigestKey);
@@ -307,9 +358,16 @@ export default async function handler(request: Request): Promise<Response> {
           latestForKey.etag
         );
       }
+      return buildResponse(
+        request,
+        JSON.stringify({ error: 'Puzzle pool edge cache is busy. Please retry.' }),
+        503,
+        'no-store',
+        'BYPASS'
+      );
     }
 
-    pending = (async () => {
+    pending = (async (): Promise<UpstreamPoolResult> => {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
       try {
@@ -331,27 +389,6 @@ export default async function handler(request: Request): Promise<Response> {
         const rawText = await rpcRes.text();
         if (!rpcRes.ok) {
           const isAuthFail = rawText.toLowerCase().includes('invalid start');
-          if (!isAuthFail) {
-            const latestForRequest = latestByRootDigest.get(rootDigestKey);
-            const fallbackStale =
-              cached?.epoch === reqEpoch && cached.catalogVersion === reqVersion
-                ? cached
-                : latestForRequest?.epoch === reqEpoch && latestForRequest.catalogVersion === reqVersion
-                  ? latestForRequest
-                  : null;
-            if (
-              fallbackStale &&
-              Date.now() - fallbackStale.expiresAt < STALE_FALLBACK_MAX_AGE_MS
-            ) {
-              return {
-                status: 200,
-                body: fallbackStale.body,
-                etag: fallbackStale.etag,
-                cacheControl: 'no-store',
-                cacheHeader: 'STALE',
-              };
-            }
-          }
           const isMissing = rpcRes.status === 404 || rawText.includes('PGRST202');
           return {
             status: isMissing
@@ -370,7 +407,8 @@ export default async function handler(request: Request): Promise<Response> {
                   ? 'Invalid start code'
                   : 'Upstream linked pool lookup failed',
             }),
-            cacheControl: 'no-store',
+            isAuthFail,
+            errorCacheControl: 'no-store',
             cacheHeader: 'BYPASS',
           };
         }
@@ -383,7 +421,6 @@ export default async function handler(request: Request): Promise<Response> {
         const authEpoch = Math.max(1, Number(parsed.epoch || 1));
         const authVersion = Math.max(1, Number(parsed.catalogVersion || 1));
         const hasPuzzles = Array.isArray(parsed.puzzles) && parsed.puzzles.length > 0;
-        const versionAligned = authEpoch === reqEpoch && authVersion === reqVersion;
         const etag = hasPuzzles
           ? await computeWeakEtag(rootId, authEpoch, authVersion, rawText)
           : undefined;
@@ -402,73 +439,97 @@ export default async function handler(request: Request): Promise<Response> {
           };
           setBoundedLatestEntry(rootDigestKey, exactEntry);
           setBoundedPoolCache(exactKey, exactEntry, updatedAt);
-          if (cacheKey !== exactKey) {
-            setBoundedPoolCache(
-              cacheKey,
-              {
-                body: rawText,
-                byteLength,
-                etag,
-                epoch: authEpoch,
-                catalogVersion: authVersion,
-                expiresAt: updatedAt + ALIAS_CACHE_TTL_MS,
-              },
-              updatedAt
-            );
-          }
         }
 
         return {
           status: 200,
           body: rawText,
           etag,
-          cacheControl: !hasPuzzles
-            ? 'no-store'
-            : versionAligned
-              ? ALIGNED_CACHE_CONTROL
-              : ALIAS_CACHE_CONTROL,
+          authEpoch,
+          authVersion,
+          hasPuzzles,
           cacheHeader: 'MISS',
         };
       } catch {
-        const latestForRequest = latestByRootDigest.get(rootDigestKey);
-        const fallbackStale =
-          cached?.epoch === reqEpoch && cached.catalogVersion === reqVersion
-            ? cached
-            : latestForRequest?.epoch === reqEpoch && latestForRequest.catalogVersion === reqVersion
-              ? latestForRequest
-              : null;
-        if (
-          fallbackStale &&
-          Date.now() - fallbackStale.expiresAt < STALE_FALLBACK_MAX_AGE_MS
-        ) {
-          return {
-            status: 200,
-            body: fallbackStale.body,
-            etag: fallbackStale.etag,
-            cacheControl: 'no-store',
-            cacheHeader: 'STALE',
-          };
-        }
         return {
           status: 503,
           body: JSON.stringify({ error: 'Failed to reach upstream linked puzzle pool' }),
-          cacheControl: 'no-store',
+          errorCacheControl: 'no-store',
           cacheHeader: 'BYPASS',
         };
       } finally {
         clearTimeout(timeoutId);
-        inFlightRequests.delete(cacheKey);
+        inFlightRequests.delete(rootDigestKey);
       }
     })();
-    inFlightRequests.set(cacheKey, pending);
+    inFlightRequests.set(rootDigestKey, pending);
   }
 
   const result = await pending;
+  if (result.status !== 200) {
+    if (!result.isAuthFail) {
+      const latestForRequest = latestByRootDigest.get(rootDigestKey);
+      const fallbackStale =
+        cached?.epoch === reqEpoch && cached.catalogVersion === reqVersion
+          ? cached
+          : latestForRequest?.epoch === reqEpoch && latestForRequest.catalogVersion === reqVersion
+            ? latestForRequest
+            : null;
+      if (
+        fallbackStale &&
+        Date.now() - fallbackStale.expiresAt < STALE_FALLBACK_MAX_AGE_MS
+      ) {
+        return buildResponse(
+          request,
+          fallbackStale.body,
+          200,
+          'no-store',
+          'STALE',
+          fallbackStale.etag
+        );
+      }
+    }
+    return buildResponse(
+      request,
+      result.body,
+      result.status,
+      result.errorCacheControl || 'no-store',
+      result.cacheHeader,
+      result.etag
+    );
+  }
+
+  const authEpoch = result.authEpoch ?? 1;
+  const authVersion = result.authVersion ?? 1;
+  const exactKey = `${authEpoch}:${authVersion}:${rootDigestKey}`;
+  const isAtLeastRequested =
+    authEpoch > reqEpoch || (authEpoch === reqEpoch && authVersion >= reqVersion);
+  if (result.hasPuzzles && result.etag && cacheKey !== exactKey && isAtLeastRequested) {
+    const aliasNow = Date.now();
+    setBoundedAliasPoolCache(
+      cacheKey,
+      {
+        body: result.body,
+        byteLength: result.body.length * 2,
+        etag: result.etag,
+        epoch: authEpoch,
+        catalogVersion: authVersion,
+        expiresAt: aliasNow + ALIAS_CACHE_TTL_MS,
+      },
+      aliasNow
+    );
+  }
+
+  const versionAligned = authEpoch === reqEpoch && authVersion === reqVersion;
   return buildResponse(
     request,
     result.body,
-    result.status,
-    result.cacheControl,
+    200,
+    !result.hasPuzzles || !isAtLeastRequested
+      ? 'no-store'
+      : versionAligned
+        ? ALIGNED_CACHE_CONTROL
+        : ALIAS_CACHE_CONTROL,
     result.cacheHeader,
     result.etag
   );

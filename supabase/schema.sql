@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS public.game_meta (
   catalog_version INTEGER NOT NULL DEFAULT 1 CHECK (catalog_version >= 1),
   tab_switch_limit INTEGER NOT NULL DEFAULT 0 CHECK (tab_switch_limit >= 0),
   tab_switch_limits JSONB NOT NULL DEFAULT '{"mode":"overall","overall":0,"l1":0,"l2":0,"l3":0}'::JSONB,
+  global_timer JSONB NOT NULL DEFAULT '{"enabled":false,"durationSeconds":0,"updatedAt":null}'::JSONB,
+  map_config JSONB NOT NULL DEFAULT '{"enabled":false,"totalFragments":6,"updatedAt":null}'::JSONB,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -22,6 +24,12 @@ ALTER TABLE public.game_meta
 
 ALTER TABLE public.game_meta
   ADD COLUMN IF NOT EXISTS tab_switch_limits JSONB NOT NULL DEFAULT '{"mode":"overall","overall":0,"l1":0,"l2":0,"l3":0}'::JSONB;
+
+ALTER TABLE public.game_meta
+  ADD COLUMN IF NOT EXISTS global_timer JSONB NOT NULL DEFAULT '{"enabled":false,"durationSeconds":0,"updatedAt":null}'::JSONB;
+
+ALTER TABLE public.game_meta
+  ADD COLUMN IF NOT EXISTS map_config JSONB NOT NULL DEFAULT '{"enabled":false,"totalFragments":6,"updatedAt":null}'::JSONB;
 
 -- 2. Admins Credentials (Verified server-side via verify_admin_login RPC using bcrypt password_hash)
 CREATE TABLE IF NOT EXISTS public.admins (
@@ -167,7 +175,8 @@ CREATE TABLE IF NOT EXISTS public.puzzles (
   pokemon_id BIGINT NOT NULL DEFAULT 25,
   pokemon_name TEXT NOT NULL DEFAULT 'Pikachu',
   attack_id INTEGER CHECK (attack_id IS NULL OR (attack_id >= 1 AND attack_id <= 36)),
-  reveal_mode TEXT CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'end_celebration')),
+  reveal_mode TEXT CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'map_celebration', 'end_celebration')),
+  map_reward TEXT CHECK (map_reward IS NULL OR map_reward IN ('none', 'fragment', 'complete')),
   answer_digest TEXT,
   start_code_digest TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -215,7 +224,38 @@ BEGIN
 END $$;
 
 ALTER TABLE public.puzzles
-  ADD COLUMN IF NOT EXISTS reveal_mode TEXT CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'end_celebration'));
+  ADD COLUMN IF NOT EXISTS reveal_mode TEXT CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'map_celebration', 'end_celebration'));
+
+DO $$
+DECLARE
+  v_cname TEXT;
+BEGIN
+  FOR v_cname IN
+    SELECT conname
+    FROM pg_constraint
+    WHERE conrelid = 'public.puzzles'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ~* 'reveal_mode'
+      AND pg_get_constraintdef(oid) !~* 'map_celebration'
+  LOOP
+    EXECUTE format('ALTER TABLE public.puzzles DROP CONSTRAINT IF EXISTS %I', v_cname);
+  END LOOP;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'public.puzzles'::regclass
+      AND contype = 'c'
+      AND pg_get_constraintdef(oid) ~* 'reveal_mode'
+      AND pg_get_constraintdef(oid) ~* 'map_celebration'
+  ) THEN
+    ALTER TABLE public.puzzles
+      ADD CONSTRAINT puzzles_reveal_mode_check
+      CHECK (reveal_mode IS NULL OR reveal_mode IN ('start', 'normal', 'mini_celebration', 'map_celebration', 'end_celebration'));
+  END IF;
+END $$;
+
+ALTER TABLE public.puzzles
+  ADD COLUMN IF NOT EXISTS map_reward TEXT CHECK (map_reward IS NULL OR map_reward IN ('none', 'fragment', 'complete'));
 
 DO $$
 BEGIN
@@ -364,6 +404,12 @@ ALTER TABLE public.team_progress
 ALTER TABLE public.team_progress
   ADD COLUMN IF NOT EXISTS gameplay_state JSONB NOT NULL DEFAULT '{}'::JSONB;
 
+ALTER TABLE public.team_progress
+  ADD COLUMN IF NOT EXISTS timer_started_at BIGINT NOT NULL DEFAULT 0;
+
+ALTER TABLE public.team_progress
+  ADD COLUMN IF NOT EXISTS timer_offset_seconds INTEGER NOT NULL DEFAULT 0;
+
 DO $$
 BEGIN
   IF EXISTS (
@@ -496,6 +542,7 @@ CREATE INDEX IF NOT EXISTS idx_puzzle_logs_tid_epoch_puzzle ON public.puzzle_log
 CREATE INDEX IF NOT EXISTS idx_puzzle_logs_tid_epoch_active ON public.puzzle_logs (tid, epoch, last_active DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_created ON public.puzzle_logs (epoch, created_at);
 CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_last_active_id ON public.puzzle_logs (epoch, last_active ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_last_active_desc ON public.puzzle_logs (epoch, last_active DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_puzzle_logs_epoch_action ON public.puzzle_logs (epoch, action);
 
 -- Normalize player login IDs and aliases (preserve existing emails while ensuring @pykachu.go alias exists).
@@ -586,10 +633,10 @@ BEGIN
     WHERE bucket_key IN (
       SELECT bucket_key
       FROM public.rate_limit_windows
-      WHERE updated_at < v_now - INTERVAL '1 day'
+      WHERE updated_at < v_now - INTERVAL '1 hour'
         AND bucket_key <> p_bucket_key
       ORDER BY updated_at
-      LIMIT 100
+      LIMIT 150
     );
   END IF;
 
@@ -610,6 +657,10 @@ BEGIN
   ), '{}'::TIMESTAMPTZ[]) INTO v_pruned;
 
   v_count := COALESCE(array_length(v_pruned, 1), 0);
+  IF v_count > v_max THEN
+    v_pruned := v_pruned[(v_count - v_max + 1):v_count];
+    v_count := v_max;
+  END IF;
   IF v_count >= v_max THEN
     v_retry_after := GREATEST(
       1,
@@ -666,8 +717,13 @@ DECLARE
   v_epoch INTEGER := 1;
   v_limit INTEGER := 0;
   v_limits JSONB := '{"mode":"overall","overall":0,"l1":0,"l2":0,"l3":0}'::JSONB;
+  v_global_timer JSONB := '{"enabled":false,"durationSeconds":0,"updatedAt":null}'::JSONB;
+  v_map_config JSONB := '{"enabled":false,"totalFragments":6,"updatedAt":null}'::JSONB;
   v_tab_switches INTEGER := 0;
   v_has_progress BOOLEAN := FALSE;
+  v_timer_started_at BIGINT := 0;
+  v_timer_offset_seconds INTEGER := 0;
+  v_server_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
   v_tp RECORD;
 BEGIN
   IF v_email = '' OR v_key = '' THEN
@@ -684,18 +740,8 @@ BEGIN
      OR emails @> ARRAY[v_email]
   LIMIT 1;
 
-  IF NOT FOUND THEN
-    SELECT tid, team, email, emails, security_key, security_key_hash,
-           COALESCE(is_blocked, FALSE) AS is_blocked,
-           COALESCE(blocked_reason, '') AS blocked_reason
-    INTO v_team
-    FROM public.teams
-    WHERE LOWER(TRIM(COALESCE(email, ''))) = v_email
-       OR v_email = ANY (SELECT LOWER(TRIM(e)) FROM UNNEST(emails) AS e)
-    LIMIT 1;
-  END IF;
-
   v_team_found := FOUND;
+  -- Apply sliding-window rate limit BEFORE any fallback sequential scan so email spray never scans public.teams
   v_rl := public._check_sliding_rate_limit(
     'auth:' || CASE
       WHEN v_team_found THEN UPPER(TRIM(v_team.tid))
@@ -710,6 +756,19 @@ BEGIN
       'reason', 'RATE_LIMITED',
       'retryAfterSeconds', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5)
     );
+  END IF;
+
+  IF NOT v_team_found THEN
+    -- Bounded legacy fallback for unnormalized whitespace/casing rows
+    SELECT tid, team, email, emails, security_key, security_key_hash,
+           COALESCE(is_blocked, FALSE) AS is_blocked,
+           COALESCE(blocked_reason, '') AS blocked_reason
+    INTO v_team
+    FROM public.teams
+    WHERE LOWER(TRIM(COALESCE(email, ''))) = v_email
+       OR v_email = ANY (SELECT LOWER(TRIM(e)) FROM UNNEST(emails) AS e)
+    LIMIT 1;
+    v_team_found := FOUND;
   END IF;
 
   IF NOT v_team_found THEN
@@ -824,8 +883,10 @@ BEGIN
         'l2', 0,
         'l3', 0
       )
-    )
-  INTO v_epoch, v_limit, v_limits
+    ),
+    COALESCE(global_timer, '{"enabled":false,"durationSeconds":0,"updatedAt":null}'::JSONB),
+    COALESCE(map_config, '{"enabled":false,"totalFragments":6,"updatedAt":null}'::JSONB)
+  INTO v_epoch, v_limit, v_limits, v_global_timer, v_map_config
   FROM public.game_meta
   WHERE id = 1;
 
@@ -836,7 +897,10 @@ BEGIN
     tp.hints_used,
     COALESCE(tp.state_version, 1) AS state_version,
     COALESCE(tp.starter_root_id, 0) AS starter_root_id,
-    COALESCE(tp.current_puzzle, 0) AS current_puzzle
+    COALESCE(tp.current_puzzle, 0) AS current_puzzle,
+    COALESCE(tp.timer_started_at, 0) AS timer_started_at,
+    COALESCE(tp.timer_offset_seconds, 0) AS timer_offset_seconds,
+    tp.gameplay_state
   INTO v_tp
   FROM public.team_progress tp
   WHERE tp.tid = v_tid
@@ -845,6 +909,14 @@ BEGIN
 
   IF FOUND THEN
     v_tab_switches := GREATEST(0, COALESCE(v_tp.tab_switches, 0));
+    v_timer_offset_seconds := COALESCE(v_tp.timer_offset_seconds, 0);
+    v_timer_started_at := GREATEST(0::BIGINT, COALESCE(v_tp.timer_started_at, 0::BIGINT));
+    IF v_timer_started_at = 0
+       AND v_tp.gameplay_state IS NOT NULL
+       AND jsonb_typeof(v_tp.gameplay_state) = 'object'
+       AND (v_tp.gameplay_state->>'globalTimerStartedAt') ~ '^[0-9]+$' THEN
+      v_timer_started_at := GREATEST(0::BIGINT, (v_tp.gameplay_state->>'globalTimerStartedAt')::BIGINT);
+    END IF;
     v_has_progress :=
       COALESCE(v_tp.score, 0) <> 0
       OR COALESCE(ARRAY_LENGTH(v_tp.solved, 1), 0) > 0
@@ -852,7 +924,9 @@ BEGIN
       OR v_tab_switches > 0
       OR COALESCE(v_tp.state_version, 1) > 1
       OR COALESCE(v_tp.starter_root_id, 0) > 0
-      OR COALESCE(v_tp.current_puzzle, 0) > 0;
+      OR COALESCE(v_tp.current_puzzle, 0) > 0
+      OR v_timer_started_at > 0
+      OR v_timer_offset_seconds <> 0;
   ELSE
     v_has_progress := EXISTS (
       SELECT 1
@@ -873,7 +947,12 @@ BEGIN
     'epoch', v_epoch,
     'tabSwitchLimit', v_limit,
     'tabSwitchLimits', v_limits,
+    'globalTimer', v_global_timer,
+    'mapConfig', v_map_config,
     'tabSwitches', v_tab_switches,
+    'timerStartedAt', v_timer_started_at,
+    'timerOffsetSeconds', v_timer_offset_seconds,
+    'serverNowMs', v_server_now_ms,
     'hasProgress', v_has_progress
   );
 END;
@@ -972,15 +1051,16 @@ DECLARE
   v_team_exists BOOLEAN := FALSE;
   v_prog RECORD;
   v_starter_unlocked BIGINT[];
+  v_locked_timer_start BIGINT := 0;
+  v_timer_offset_seconds INTEGER := 0;
+  v_gameplay_out JSONB := '{}'::JSONB;
+  v_server_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
 BEGIN
   IF v_tid = '' THEN
     RAISE EXCEPTION 'Team ID is required';
   END IF;
 
-  SELECT (
-    EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
-    OR EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid)
-  ) INTO v_team_exists;
+  SELECT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid) INTO v_team_exists;
   IF NOT v_team_exists THEN
     RAISE EXCEPTION 'Unauthorized team ID %', v_tid;
   END IF;
@@ -1031,13 +1111,13 @@ BEGIN
     INSERT INTO public.team_progress (
       tid, team_name, email, mission, language, session_id,
       score, solved, unlocked, hints_used, current_puzzle, tab_switches, total_solve_seconds,
-      epoch, registered_at, updated_at
+      timer_started_at, timer_offset_seconds, epoch, registered_at, updated_at
     ) VALUES (
       v_tid, TRIM(p_team_name), NULLIF(v_email, ''), TRIM(p_mission),
       CASE WHEN UPPER(TRIM(p_language)) IN ('CPP', 'C++') THEN 'C++' ELSE 'PYTHON' END,
       TRIM(COALESCE(p_session_id, '')),
       0, '{}'::BIGINT[], COALESCE(v_starter_unlocked, '{}'::BIGINT[]), '{}'::BIGINT[],
-      0, 0, 0, v_remote_epoch, NOW(), NOW()
+      0, 0, 0, 0, 0, v_remote_epoch, NOW(), NOW()
     )
     ON CONFLICT (tid) DO UPDATE SET
       team_name = EXCLUDED.team_name,
@@ -1057,6 +1137,8 @@ BEGIN
       starter_root_id = 0,
       starter_key_digest = '',
       gameplay_state = '{}'::JSONB,
+      timer_started_at = 0,
+      timer_offset_seconds = 0,
       epoch = EXCLUDED.epoch,
       registered_at = COALESCE(public.team_progress.registered_at, NOW()),
       updated_at = NOW();
@@ -1084,10 +1166,24 @@ BEGIN
     starter_root_id,
     starter_key_digest,
     gameplay_state,
+    timer_started_at,
+    timer_offset_seconds,
     updated_at
   INTO v_prog
   FROM public.team_progress
   WHERE tid = v_tid;
+
+  v_locked_timer_start := GREATEST(0::BIGINT, COALESCE(v_prog.timer_started_at, 0::BIGINT));
+  v_timer_offset_seconds := COALESCE(v_prog.timer_offset_seconds, 0);
+  v_gameplay_out := COALESCE(v_prog.gameplay_state, '{}'::JSONB);
+  IF v_locked_timer_start = 0
+     AND jsonb_typeof(v_gameplay_out) = 'object'
+     AND (v_gameplay_out->>'globalTimerStartedAt') ~ '^[0-9]+$' THEN
+    v_locked_timer_start := GREATEST(0::BIGINT, (v_gameplay_out->>'globalTimerStartedAt')::BIGINT);
+  END IF;
+  IF v_locked_timer_start > 0 AND jsonb_typeof(v_gameplay_out) = 'object' THEN
+    v_gameplay_out := jsonb_set(v_gameplay_out, '{globalTimerStartedAt}', to_jsonb(v_locked_timer_start), TRUE);
+  END IF;
 
   INSERT INTO public.puzzle_logs (
     id, submission_id, action, level, tid, team_name, email, mission, language,
@@ -1140,108 +1236,12 @@ BEGIN
       'currentStep', COALESCE(NULLIF(v_prog.current_step, ''), '2'),
       'starterRootId', COALESCE(v_prog.starter_root_id, 0),
       'starterKeyDigest', COALESCE(v_prog.starter_key_digest, ''),
-      'gameplayState', COALESCE(v_prog.gameplay_state, '{}'::JSONB),
+      'gameplayState', v_gameplay_out,
+      'timerStartedAt', v_locked_timer_start,
+      'timerOffsetSeconds', v_timer_offset_seconds,
+      'serverNowMs', v_server_now_ms,
       'updatedAt', v_prog.updated_at
     )
-  );
-END;
-$$;
-
--- D. Authorized Bulk Puzzle Catalog Retrieval (Selective Columns + Digests, No Plaintext Secrets)
-DROP FUNCTION IF EXISTS public.get_authorized_puzzle_catalog(TEXT, TEXT);
-CREATE OR REPLACE FUNCTION public.get_authorized_puzzle_catalog(
-  p_tid TEXT,
-  p_session_id TEXT DEFAULT '',
-  p_session_token TEXT DEFAULT ''
-)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, extensions
-AS $$
-DECLARE
-  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
-  v_rl_bucket TEXT;
-  v_meta RECORD;
-  v_puzzles JSONB;
-  v_memes JSONB;
-  v_rl JSONB;
-BEGIN
-  IF v_tid = '' OR NOT EXISTS (
-    SELECT 1 FROM public.teams WHERE tid = v_tid OR UPPER(tid) = v_tid
-  ) THEN
-    RAISE EXCEPTION 'Unauthorized team access';
-  END IF;
-
-  PERFORM public._assert_team_session(v_tid, p_session_id, p_session_token);
-
-  v_rl_bucket := 'catalog:' || v_tid;
-  v_rl := public._check_sliding_rate_limit(v_rl_bucket, 60, 12);
-  IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
-    RAISE EXCEPTION 'Catalog rate limit exceeded. Wait %s', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5);
-  END IF;
-
-  SELECT COALESCE(epoch, 1) AS epoch, COALESCE(catalog_version, 1) AS catalog_version
-  INTO v_meta
-  FROM public.game_meta
-  WHERE id = 1;
-
-  SELECT COALESCE(
-    jsonb_agg(
-      jsonb_build_object(
-        'id', p.id,
-        'linkid', p.linkid,
-        'badgeId', p.badge_id,
-        'questionPython', p.question_python,
-        'questionCpp', p.question_cpp,
-        'nextPuzzleId', p.next_puzzle_id,
-        'requiresStartCode', p.requires_start_code OR (COALESCE(TRIM(p.start_code), '') <> ''),
-        'startCodeDigest', CASE
-          WHEN COALESCE(TRIM(p.start_code), '') <> ''
-          THEN COALESCE(NULLIF(p.start_code_digest, ''), encode(digest(UPPER(TRIM(p.start_code)), 'sha256'), 'hex'))
-          ELSE NULL
-        END,
-        'answerDigest', COALESCE(
-          NULLIF(p.answer_digest, ''),
-          encode(digest(UPPER(TRIM(p.answer)), 'sha256'), 'hex')
-        ),
-        'locationClue', p.location_clue,
-        'level', p.level,
-        'points', p.points,
-        'hint', p.hint,
-        'hasHint', p.has_hint,
-        'hintPenalty', p.hint_penalty,
-        'tabSwitchPenaltySeconds', p.tab_switch_penalty_seconds,
-        'pokemonId', p.pokemon_id,
-        'pokemonName', p.pokemon_name,
-        'attackId', p.attack_id,
-        'revealMode', p.reveal_mode
-      )
-      ORDER BY p.id ASC
-    ),
-    '[]'::JSONB
-  ) INTO v_puzzles
-  FROM public.puzzles p;
-
-  SELECT COALESCE(
-    jsonb_agg(
-      jsonb_build_object(
-        'memeid', m.memeid,
-        'ytlink', m.ytlink,
-        'starttime', m.starttime,
-        'endtime', m.endtime
-      )
-      ORDER BY m.memeid ASC
-    ),
-    '[]'::JSONB
-  ) INTO v_memes
-  FROM public.memes m;
-
-  RETURN jsonb_build_object(
-    'epoch', GREATEST(1, COALESCE(v_meta.epoch, 1)),
-    'catalogVersion', GREATEST(1, COALESCE(v_meta.catalog_version, 1)),
-    'puzzles', v_puzzles,
-    'memes', v_memes
   );
 END;
 $$;
@@ -1265,31 +1265,31 @@ DECLARE
   v_rl JSONB;
 BEGIN
   IF v_tid <> '' AND v_tid <> 'GUEST' AND v_tid <> 'EDGE_CACHE' THEN
-    IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
-       AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid) THEN
       RAISE EXCEPTION 'Unauthorized team access';
     END IF;
   END IF;
 
-  v_rl_bucket := 'starter:' || CASE
-    WHEN v_tid = 'EDGE_CACHE' THEN 'edge'
-    WHEN v_tid IN ('GUEST', '') AND COALESCE(TRIM(p_session_id), '') <> ''
-      THEN 'guest:' || LEFT(encode(digest(TRIM(p_session_id), 'sha256'), 'hex'), 12)
-    WHEN v_tid IN ('GUEST', '')
-      THEN 'anon:' || (floor(random() * 16)::INTEGER)::TEXT
-    ELSE v_tid
-  END;
-  v_rl := public._check_sliding_rate_limit(
-    v_rl_bucket,
-    60,
-    CASE
-      WHEN v_tid = 'EDGE_CACHE' THEN 600
-      WHEN v_tid IN ('GUEST', '') THEN 40
-      ELSE 25
-    END
-  );
-  IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
-    RAISE EXCEPTION 'Starter pack rate limit exceeded. Wait %s', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5);
+  -- Skip DB write-lock rate limiting for Edge cache coalescer reads
+  IF v_tid <> 'EDGE_CACHE' THEN
+    v_rl_bucket := 'starter:' || CASE
+      WHEN v_tid IN ('GUEST', '') AND COALESCE(TRIM(p_session_id), '') <> ''
+        THEN 'guest:' || LEFT(encode(digest(TRIM(p_session_id), 'sha256'), 'hex'), 12)
+      WHEN v_tid IN ('GUEST', '')
+        THEN 'anon:' || (floor(random() * 16)::INTEGER)::TEXT
+      ELSE v_tid
+    END;
+    v_rl := public._check_sliding_rate_limit(
+      v_rl_bucket,
+      60,
+      CASE
+        WHEN v_tid IN ('GUEST', '') THEN 40
+        ELSE 25
+      END
+    );
+    IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+      RAISE EXCEPTION 'Starter pack rate limit exceeded. Wait %s', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5);
+    END IF;
   END IF;
 
   SELECT COALESCE(epoch, 1) AS epoch, COALESCE(catalog_version, 1) AS catalog_version
@@ -1326,7 +1326,8 @@ BEGIN
         'pokemonId', p.pokemon_id,
         'pokemonName', p.pokemon_name,
         'attackId', p.attack_id,
-        'revealMode', p.reveal_mode
+        'revealMode', p.reveal_mode,
+        'mapReward', p.map_reward
       )
       ORDER BY p.id ASC
     ),
@@ -1396,8 +1397,7 @@ BEGIN
   END IF;
 
   IF v_tid <> '' AND v_tid <> 'GUEST' AND v_tid <> 'EDGE_CACHE' THEN
-    IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
-       AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid) THEN
       RAISE EXCEPTION 'Unauthorized team access';
     END IF;
   END IF;
@@ -1411,22 +1411,24 @@ BEGIN
     RAISE EXCEPTION 'Root puzzle not found';
   END IF;
 
-  v_rl_bucket := 'pool:' ||
-    CASE
-      WHEN v_tid = 'EDGE_CACHE' THEN 'edge'
-      WHEN v_tid IN ('GUEST', '') AND COALESCE(TRIM(p_session_id), '') <> ''
-        THEN 'guest:' || LEFT(encode(digest(TRIM(p_session_id), 'sha256'), 'hex'), 12)
-      WHEN v_tid IN ('GUEST', '')
-        THEN 'anon:' || (floor(random() * 16)::INTEGER)::TEXT
-      ELSE v_tid
-    END || ':' || p_root_id::TEXT;
-  v_rl := public._check_sliding_rate_limit(
-    v_rl_bucket,
-    60,
-    CASE WHEN v_tid = 'EDGE_CACHE' THEN 600 ELSE 60 END
-  );
-  IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
-    RAISE EXCEPTION 'Linked puzzle pool rate limit exceeded. Wait %s', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5);
+  -- Skip DB write-lock rate limiting for Edge cache coalescer reads
+  IF v_tid <> 'EDGE_CACHE' THEN
+    v_rl_bucket := 'pool:' ||
+      CASE
+        WHEN v_tid IN ('GUEST', '') AND COALESCE(TRIM(p_session_id), '') <> ''
+          THEN 'guest:' || LEFT(encode(digest(TRIM(p_session_id), 'sha256'), 'hex'), 12)
+        WHEN v_tid IN ('GUEST', '')
+          THEN 'anon:' || (floor(random() * 16)::INTEGER)::TEXT
+        ELSE v_tid
+      END || ':' || p_root_id::TEXT;
+    v_rl := public._check_sliding_rate_limit(
+      v_rl_bucket,
+      60,
+      60
+    );
+    IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+      RAISE EXCEPTION 'Linked puzzle pool rate limit exceeded. Wait %s', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5);
+    END IF;
   END IF;
 
   IF v_root.requires_start_code OR COALESCE(TRIM(v_root.start_code), '') <> '' THEN
@@ -1538,7 +1540,8 @@ BEGIN
         'pokemonId', p.pokemon_id,
         'pokemonName', p.pokemon_name,
         'attackId', p.attack_id,
-        'revealMode', p.reveal_mode
+        'revealMode', p.reveal_mode,
+        'mapReward', p.map_reward
       )
       ORDER BY p.id ASC
     ),
@@ -1642,6 +1645,9 @@ BEGIN
   IF p_submissions IS NULL OR jsonb_typeof(p_submissions) <> 'array' THEN
     RETURN '[]'::JSONB;
   END IF;
+  IF jsonb_array_length(p_submissions) > 50 THEN
+    RAISE EXCEPTION 'Submission batch exceeds maximum allowed size (50)';
+  END IF;
 
   FOR v_item IN SELECT * FROM jsonb_array_elements(p_submissions) LOOP
     v_sub_id := TRIM(COALESCE(v_item->>'submissionId', ''));
@@ -1669,9 +1675,8 @@ BEGIN
         CONTINUE;
       END;
 
-      -- Ownership validation (PK fast-path first)
-      IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid)
-         AND NOT EXISTS (SELECT 1 FROM public.teams WHERE UPPER(tid) = v_tid) THEN
+      -- Ownership validation (PK lookup)
+      IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid) THEN
         v_results := v_results || jsonb_build_object(
           'submissionId', v_sub_id, 'ok', FALSE, 'error', 'Unknown team ID'
         );
@@ -1722,16 +1727,8 @@ BEGIN
         v_submitted_answer := UPPER(TRIM(COALESCE(v_item->>'submittedAnswer', '')));
         v_is_exit := COALESCE((v_item->>'isExit')::BOOLEAN, FALSE) OR (v_submitted_answer = 'EXITT');
         IF v_is_exit AND (
-          LOWER(TRIM(COALESCE(v_puzzle.reveal_mode, ''))) IN (
-            'mini_celebration', 'minicelebration', 'mini', 'anar', 'mini_celeb',
-            'end_celebration', 'endcelebration', 'isendcelebration', 'is_end_celebration', 'end', 'end_celeb'
-          )
-          OR (
-            LOWER(TRIM(COALESCE(v_puzzle.reveal_mode, ''))) = ''
-            AND NOT COALESCE(v_puzzle.requires_start_code, FALSE)
-            AND COALESCE(TRIM(v_puzzle.start_code), '') = ''
-            AND COALESCE(array_length(v_puzzle.next_puzzle_id, 1), 0) = 0
-          )
+          LOWER(COALESCE(v_puzzle.reveal_mode, '')) IN ('mini_celebration', 'map_celebration', 'end_celebration')
+          OR COALESCE(array_length(v_puzzle.next_puzzle_id, 1), 0) = 0
         ) THEN
           v_results := v_results || jsonb_build_object(
             'submissionId', v_sub_id, 'ok', FALSE, 'error', 'EXITT is disabled for this puzzle'
@@ -1969,6 +1966,14 @@ BEGIN
             ELSE EXCLUDED.tab_switches
           END,
           total_solve_seconds = v_next_solve_seconds,
+          timer_started_at = CASE
+            WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.timer_started_at
+            ELSE 0
+          END,
+          timer_offset_seconds = CASE
+            WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.timer_offset_seconds
+            ELSE 0
+          END,
           epoch = v_epoch,
           updated_at = NOW();
 
@@ -2045,13 +2050,14 @@ BEGIN
           END,
           points = CASE
             WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.points
-            WHEN public.puzzle_logs.status = 'SOLVED' THEN public.puzzle_logs.points
+            WHEN public.puzzle_logs.status IN ('SOLVED', 'EXIT') THEN public.puzzle_logs.points
             ELSE EXCLUDED.points
           END,
           total_score = CASE
             WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.total_score
             WHEN EXCLUDED.status IN ('REPEAT_SOLVE', 'EXIT') THEN EXCLUDED.total_score
-            ELSE GREATEST(public.puzzle_logs.total_score, EXCLUDED.total_score)
+            WHEN public.puzzle_logs.status IN ('SOLVED', 'EXIT') THEN public.puzzle_logs.total_score
+            ELSE EXCLUDED.total_score
           END,
           solve_seconds = CASE
             WHEN EXCLUDED.epoch > public.puzzle_logs.epoch THEN EXCLUDED.solve_seconds
@@ -2245,6 +2251,14 @@ BEGIN
                 starter_key_digest = CASE
                   WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.starter_key_digest
                   ELSE ''
+                END,
+                timer_started_at = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.timer_started_at
+                  ELSE 0
+                END,
+                timer_offset_seconds = CASE
+                  WHEN public.team_progress.epoch = v_epoch THEN public.team_progress.timer_offset_seconds
+                  ELSE 0
                 END,
                 epoch = v_epoch,
                 updated_at = NOW();
@@ -2455,12 +2469,23 @@ DECLARE
   v_next_seconds INTEGER;
   v_next_root BIGINT;
   v_next_digest TEXT;
+  v_locked_timer_start BIGINT := 0;
+  v_incoming_timer_start BIGINT := 0;
+  v_server_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
+  v_clean_gameplay JSONB := COALESCE(p_gameplay_state, '{}'::JSONB);
 BEGIN
   IF v_tid = '' THEN
     RAISE EXCEPTION 'Team ID is required';
   END IF;
 
-  IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid OR UPPER(tid) = v_tid) THEN
+  IF jsonb_typeof(v_clean_gameplay) <> 'object' THEN
+    v_clean_gameplay := '{}'::JSONB;
+  END IF;
+  IF pg_column_size(v_clean_gameplay) > 65536 THEN
+    RAISE EXCEPTION 'Gameplay state snapshot exceeds maximum allowed size';
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.teams WHERE tid = v_tid) THEN
     RAISE EXCEPTION 'Unauthorized team ID %', v_tid;
   END IF;
 
@@ -2492,7 +2517,10 @@ BEGIN
     tab_switches,
     total_solve_seconds,
     starter_root_id,
-    starter_key_digest
+    starter_key_digest,
+    timer_started_at,
+    timer_offset_seconds,
+    gameplay_state
   INTO v_prog
   FROM public.team_progress
   WHERE tid = v_tid
@@ -2514,13 +2542,41 @@ BEGIN
     );
   END IF;
 
+  -- Irreversible timer lock: once started in DB (or stored in gameplay_state), never erase or reset it.
+  v_locked_timer_start := GREATEST(0::BIGINT, COALESCE(v_prog.timer_started_at, 0::BIGINT));
+  IF v_locked_timer_start = 0
+     AND v_prog.gameplay_state IS NOT NULL
+     AND jsonb_typeof(v_prog.gameplay_state) = 'object'
+     AND (v_prog.gameplay_state->>'globalTimerStartedAt') ~ '^[0-9]+$' THEN
+    v_locked_timer_start := GREATEST(0::BIGINT, (v_prog.gameplay_state->>'globalTimerStartedAt')::BIGINT);
+  END IF;
+  IF v_locked_timer_start = 0
+     AND jsonb_typeof(v_clean_gameplay) = 'object'
+     AND (v_clean_gameplay->>'globalTimerStartedAt') ~ '^[0-9]+$' THEN
+    v_incoming_timer_start := (v_clean_gameplay->>'globalTimerStartedAt')::BIGINT;
+    IF v_incoming_timer_start >= (v_server_now_ms - 86400000) AND v_incoming_timer_start <= (v_server_now_ms + 60000) THEN
+      v_locked_timer_start := v_incoming_timer_start;
+    ELSIF v_incoming_timer_start > 0 THEN
+      v_locked_timer_start := v_server_now_ms;
+    END IF;
+  END IF;
+
   -- Reject stale out-of-order autosaves without overwriting newer state
   IF v_incoming_version <= COALESCE(v_prog.state_version, 0) THEN
+    IF v_locked_timer_start > 0 AND COALESCE(v_prog.timer_started_at, 0) = 0 THEN
+      UPDATE public.team_progress
+      SET timer_started_at = v_locked_timer_start,
+          updated_at = NOW()
+      WHERE tid = v_tid;
+    END IF;
     RETURN jsonb_build_object(
       'ok', TRUE,
       'stale', TRUE,
       'epoch', v_remote_epoch,
       'stateVersion', COALESCE(v_prog.state_version, 1),
+      'timerStartedAt', v_locked_timer_start,
+      'timerOffsetSeconds', COALESCE(v_prog.timer_offset_seconds, 0),
+      'serverNowMs', v_server_now_ms,
       'updatedAt', v_prog.updated_at
     );
   END IF;
@@ -2546,6 +2602,10 @@ BEGIN
   v_next_root := COALESCE(v_prog.starter_root_id, 0);
   v_next_digest := COALESCE(v_prog.starter_key_digest, '');
 
+  IF v_locked_timer_start > 0 AND jsonb_typeof(v_clean_gameplay) = 'object' THEN
+    v_clean_gameplay := jsonb_set(v_clean_gameplay, '{globalTimerStartedAt}', to_jsonb(v_locked_timer_start), TRUE);
+  END IF;
+
   UPDATE public.team_progress SET
     session_id = CASE WHEN v_sid <> '' THEN v_sid ELSE session_id END,
     state_version = v_incoming_version,
@@ -2559,7 +2619,8 @@ BEGIN
     hints_used = COALESCE(v_merged_hints, '{}'::BIGINT[]),
     tab_switches = v_next_tabs,
     total_solve_seconds = v_next_seconds,
-    gameplay_state = COALESCE(p_gameplay_state, '{}'::JSONB),
+    timer_started_at = v_locked_timer_start,
+    gameplay_state = v_clean_gameplay,
     updated_at = NOW()
   WHERE tid = v_tid;
 
@@ -2568,6 +2629,9 @@ BEGIN
     'stale', FALSE,
     'epoch', v_remote_epoch,
     'stateVersion', v_incoming_version,
+    'timerStartedAt', v_locked_timer_start,
+    'timerOffsetSeconds', COALESCE(v_prog.timer_offset_seconds, 0),
+    'serverNowMs', v_server_now_ms,
     'updatedAt', NOW()
   );
 END;
@@ -2613,6 +2677,9 @@ DECLARE
   v_gameplay_state JSONB := '{}'::JSONB;
   v_active_penalty JSONB := NULL;
   v_repeat_penalty NUMERIC(10,2) := 0;
+  v_timer_started_at BIGINT := 0;
+  v_timer_offset_seconds INTEGER := 0;
+  v_server_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
 BEGIN
   IF v_tid = '' THEN
     RAISE EXCEPTION 'Team ID is required';
@@ -2645,6 +2712,8 @@ BEGIN
     starter_root_id,
     starter_key_digest,
     gameplay_state,
+    timer_started_at,
+    timer_offset_seconds,
     updated_at
   INTO v_prog
   FROM public.team_progress
@@ -2757,6 +2826,18 @@ BEGIN
     ELSE COALESCE(v_log_tab_switches, 0)
   END;
   v_gameplay_state := CASE WHEN v_has_prog THEN COALESCE(v_prog.gameplay_state, '{}'::JSONB) ELSE '{}'::JSONB END;
+  IF v_has_prog THEN
+    v_timer_started_at := GREATEST(0::BIGINT, COALESCE(v_prog.timer_started_at, 0::BIGINT));
+    v_timer_offset_seconds := COALESCE(v_prog.timer_offset_seconds, 0);
+  END IF;
+  IF v_timer_started_at = 0
+     AND jsonb_typeof(v_gameplay_state) = 'object'
+     AND (v_gameplay_state->>'globalTimerStartedAt') ~ '^[0-9]+$' THEN
+    v_timer_started_at := GREATEST(0::BIGINT, (v_gameplay_state->>'globalTimerStartedAt')::BIGINT);
+  END IF;
+  IF v_timer_started_at > 0 AND jsonb_typeof(v_gameplay_state) = 'object' THEN
+    v_gameplay_state := jsonb_set(v_gameplay_state, '{globalTimerStartedAt}', to_jsonb(v_timer_started_at), TRUE);
+  END IF;
   IF jsonb_typeof(v_gameplay_state->'penalty') = 'object' THEN
     v_active_penalty := v_gameplay_state->'penalty';
   END IF;
@@ -2802,6 +2883,9 @@ BEGIN
       'starterRootId', CASE WHEN v_has_prog THEN COALESCE(v_prog.starter_root_id, 0) ELSE 0 END,
       'starterKeyDigest', CASE WHEN v_has_prog THEN COALESCE(v_prog.starter_key_digest, '') ELSE '' END,
       'gameplayState', v_gameplay_state,
+      'timerStartedAt', v_timer_started_at,
+      'timerOffsetSeconds', v_timer_offset_seconds,
+      'serverNowMs', v_server_now_ms,
       'updatedAt', CASE WHEN v_has_prog THEN COALESCE(v_prog.updated_at, v_log_last_active) ELSE v_log_last_active END
     )
   );
@@ -3065,7 +3149,8 @@ BEGIN
     INTO v_progress
     FROM (
       SELECT tid, team_name, email, mission, language, session_id, score, solved, unlocked,
-             hints_used, current_puzzle, tab_switches, total_solve_seconds, epoch, registered_at, updated_at
+             hints_used, current_puzzle, tab_switches, total_solve_seconds, timer_started_at, timer_offset_seconds,
+             epoch, registered_at, updated_at
       FROM public.team_progress
       WHERE epoch = v_epoch
         AND (p_since_iso IS NULL OR updated_at >= p_since_iso)
@@ -3075,10 +3160,10 @@ BEGIN
   END IF;
 
   IF p_since_iso IS NULL THEN
-    SELECT COALESCE(jsonb_agg(to_jsonb(pl)), '[]'::JSONB)
-    INTO v_logs
-    FROM (
-      SELECT *
+    -- Single descending index scan on idx_puzzle_logs_epoch_last_active_desc (zero work_mem sort)
+    IF v_offset < 10000 THEN
+      SELECT COALESCE(jsonb_agg(to_jsonb(pl)), '[]'::JSONB)
+      INTO v_logs
       FROM (
         SELECT id, action, level, tid, team_name, email, mission, language, session_id,
                puzzle_id, linkid, status, wrong_attempts, tab_switches, hint_used, scan_count,
@@ -3087,12 +3172,10 @@ BEGIN
         FROM public.puzzle_logs
         WHERE epoch = v_epoch
         ORDER BY last_active DESC, id DESC
-        LIMIT 10000
-      ) latest_window
-      ORDER BY last_active ASC, id ASC
-      OFFSET v_offset
-      LIMIT v_limit
-    ) pl;
+        OFFSET v_offset
+        LIMIT LEAST(v_limit, 10000 - v_offset)
+      ) pl;
+    END IF;
   ELSE
     SELECT COALESCE(jsonb_agg(to_jsonb(pl)), '[]'::JSONB)
     INTO v_logs
@@ -3228,9 +3311,9 @@ BEGIN
   IF v_clean_tid = '' THEN
     RETURN;
   END IF;
-  DELETE FROM public.puzzle_logs WHERE UPPER(tid) = v_clean_tid;
-  DELETE FROM public.team_progress WHERE UPPER(tid) = v_clean_tid;
-  DELETE FROM public.teams WHERE UPPER(tid) = v_clean_tid;
+  DELETE FROM public.puzzle_logs WHERE tid = v_clean_tid;
+  DELETE FROM public.team_progress WHERE tid = v_clean_tid;
+  DELETE FROM public.teams WHERE tid = v_clean_tid;
   PERFORM public._admin_bump_catalog_ver();
 END;
 $$;
@@ -3293,7 +3376,7 @@ SET search_path = public, extensions
 AS $$
 BEGIN
   PERFORM public._assert_admin(p_email, p_password);
-  DELETE FROM public.memes WHERE UPPER(memeid) = UPPER(TRIM(COALESCE(p_memeid, '')));
+  DELETE FROM public.memes WHERE memeid = UPPER(TRIM(COALESCE(p_memeid, '')));
   PERFORM public._admin_bump_catalog_ver();
 END;
 $$;
@@ -3325,7 +3408,7 @@ BEGIN
       id, linkid, badge_id, question_python, question_cpp, answer,
       next_puzzle_id, start_code, requires_start_code, location_clue,
       level, points, hint, has_hint, hint_penalty, tab_switch_penalty_seconds,
-      pokemon_id, pokemon_name, attack_id, reveal_mode, updated_at
+      pokemon_id, pokemon_name, attack_id, reveal_mode, map_reward, updated_at
     ) VALUES (
       v_pid,
       UPPER(TRIM(COALESCE(v_item->>'linkid', ''))),
@@ -3351,8 +3434,13 @@ BEGIN
         ELSE NULL
       END,
       CASE
-        WHEN LOWER(TRIM(COALESCE(v_item->>'reveal_mode', ''))) IN ('start', 'normal', 'mini_celebration', 'end_celebration')
+        WHEN LOWER(TRIM(COALESCE(v_item->>'reveal_mode', ''))) IN ('start', 'normal', 'mini_celebration', 'map_celebration', 'end_celebration')
         THEN LOWER(TRIM(v_item->>'reveal_mode'))
+        ELSE NULL
+      END,
+      CASE
+        WHEN LOWER(TRIM(COALESCE(v_item->>'map_reward', ''))) IN ('none', 'fragment', 'complete')
+        THEN LOWER(TRIM(v_item->>'map_reward'))
         ELSE NULL
       END,
       NOW()
@@ -3377,6 +3465,7 @@ BEGIN
       pokemon_name = EXCLUDED.pokemon_name,
       attack_id = EXCLUDED.attack_id,
       reveal_mode = EXCLUDED.reveal_mode,
+      map_reward = EXCLUDED.map_reward,
       updated_at = NOW();
     v_count := v_count + 1;
   END LOOP;
@@ -3580,7 +3669,6 @@ REVOKE EXECUTE ON FUNCTION
   public._admin_bump_catalog_ver(),
   public._check_sliding_rate_limit(TEXT, INTEGER, INTEGER),
   public._assert_team_session(TEXT, TEXT, TEXT),
-  public.get_authorized_puzzle_catalog(TEXT, TEXT, TEXT),
   public.verify_team_start_code(TEXT, TEXT, BIGINT, TEXT, TEXT)
 FROM PUBLIC, anon, authenticated;
 
@@ -3786,7 +3874,7 @@ BEGIN
       multi_device_attempts = 0,
       last_multi_device_at = NULL,
       updated_at = NOW()
-  WHERE UPPER(TRIM(tid)) = v_tid
+  WHERE tid = v_tid
   RETURNING team INTO v_team_name;
 
   IF v_team_name IS NULL THEN
@@ -3844,13 +3932,20 @@ DECLARE
   v_sid TEXT := LOWER(TRIM(COALESCE(p_session_id, '')));
   v_limit INTEGER := 0;
   v_limits JSONB := '{"mode":"overall","overall":0,"l1":0,"l2":0,"l3":0}'::JSONB;
+  v_global_timer JSONB := '{"enabled":false,"durationSeconds":0,"updatedAt":null}'::JSONB;
+  v_map_config JSONB := '{"enabled":false,"totalFragments":6,"updatedAt":null}'::JSONB;
   v_blocked BOOLEAN := FALSE;
   v_reason TEXT := '';
   v_locked_session TEXT := '';
   v_team_found BOOLEAN := FALSE;
   v_session_revoked BOOLEAN := FALSE;
   v_epoch INTEGER := 1;
+  v_catalog_version INTEGER := 1;
   v_tab_switches INTEGER := 0;
+  v_team_timer_started_at BIGINT := 0;
+  v_team_timer_offset_seconds INTEGER := 0;
+  v_team_gameplay JSONB := NULL;
+  v_server_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
 BEGIN
   SELECT
     GREATEST(0, COALESCE(tab_switch_limit, 0)),
@@ -3864,8 +3959,11 @@ BEGIN
         'l3', 0
       )
     ),
-    GREATEST(1, COALESCE(epoch, 1))
-  INTO v_limit, v_limits, v_epoch
+    COALESCE(global_timer, '{"enabled":false,"durationSeconds":0,"updatedAt":null}'::JSONB),
+    COALESCE(map_config, '{"enabled":false,"totalFragments":6,"updatedAt":null}'::JSONB),
+    GREATEST(1, COALESCE(epoch, 1)),
+    GREATEST(1, COALESCE(catalog_version, 1))
+  INTO v_limit, v_limits, v_global_timer, v_map_config, v_epoch, v_catalog_version
   FROM public.game_meta
   WHERE id = 1;
 
@@ -3890,15 +3988,27 @@ BEGIN
              AND s.expires_at > NOW()
          ) THEN
         v_session_revoked := TRUE;
+      ELSE
+        -- Only return team-specific tab/timer telemetry to an authenticated, non-revoked active session
+        SELECT
+          COALESCE(tp.tab_switches, 0),
+          COALESCE(tp.timer_started_at, 0),
+          COALESCE(tp.timer_offset_seconds, 0),
+          tp.gameplay_state
+        INTO v_tab_switches, v_team_timer_started_at, v_team_timer_offset_seconds, v_team_gameplay
+        FROM public.team_progress tp
+        WHERE tp.tid = v_tid
+          AND tp.epoch = v_epoch
+        LIMIT 1;
+
+        IF COALESCE(v_team_timer_started_at, 0) = 0
+           AND v_team_gameplay IS NOT NULL
+           AND jsonb_typeof(v_team_gameplay) = 'object'
+           AND (v_team_gameplay->>'globalTimerStartedAt') ~ '^[0-9]+$' THEN
+          v_team_timer_started_at := GREATEST(0::BIGINT, (v_team_gameplay->>'globalTimerStartedAt')::BIGINT);
+        END IF;
       END IF;
     END IF;
-
-    SELECT COALESCE(tp.tab_switches, 0)
-    INTO v_tab_switches
-    FROM public.team_progress tp
-    WHERE tp.tid = v_tid
-      AND tp.epoch = v_epoch
-    LIMIT 1;
   END IF;
 
   RETURN jsonb_build_object(
@@ -3907,7 +4017,147 @@ BEGIN
     'sessionRevoked', COALESCE(v_session_revoked, FALSE),
     'tabSwitchLimit', COALESCE(v_limit, 0),
     'tabSwitchLimits', v_limits,
-    'tabSwitches', COALESCE(v_tab_switches, 0)
+    'globalTimer', v_global_timer,
+    'mapConfig', v_map_config,
+    'epoch', v_epoch,
+    'catalogVersion', v_catalog_version,
+    'tabSwitches', COALESCE(v_tab_switches, 0),
+    'teamTimerStartedAt', COALESCE(v_team_timer_started_at, 0),
+    'teamTimerOffsetSeconds', COALESCE(v_team_timer_offset_seconds, 0),
+    'serverNowMs', v_server_now_ms
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.start_team_timer(
+  p_tid TEXT,
+  p_session_id TEXT DEFAULT '',
+  p_session_token TEXT DEFAULT '',
+  p_started_at_ms BIGINT DEFAULT 0
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_sid TEXT := TRIM(COALESCE(p_session_id, ''));
+  v_epoch INTEGER := 1;
+  v_server_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
+  v_candidate_start BIGINT := v_server_now_ms;
+  v_effective_start BIGINT := 0;
+  v_offset_seconds INTEGER := 0;
+  v_prog RECORD;
+  v_team RECORD;
+  v_starter_unlocked BIGINT[];
+BEGIN
+  IF v_tid = '' THEN
+    RAISE EXCEPTION 'Team ID is required.';
+  END IF;
+
+  PERFORM public._assert_team_session(v_tid, v_sid, p_session_token);
+
+  SELECT GREATEST(1, COALESCE(epoch, 1))
+  INTO v_epoch
+  FROM public.game_meta
+  WHERE id = 1;
+
+  IF p_started_at_ms IS NOT NULL
+     AND p_started_at_ms >= (v_server_now_ms - 86400000)
+     AND p_started_at_ms <= v_server_now_ms THEN
+    v_candidate_start := p_started_at_ms;
+  END IF;
+
+  SELECT epoch, timer_started_at, timer_offset_seconds, gameplay_state
+  INTO v_prog
+  FROM public.team_progress
+  WHERE tid = v_tid
+  FOR UPDATE;
+
+  IF FOUND AND COALESCE(v_prog.epoch, 1) = v_epoch THEN
+    v_offset_seconds := COALESCE(v_prog.timer_offset_seconds, 0);
+    v_effective_start := GREATEST(0::BIGINT, COALESCE(v_prog.timer_started_at, 0::BIGINT));
+    IF v_effective_start = 0
+       AND v_prog.gameplay_state IS NOT NULL
+       AND jsonb_typeof(v_prog.gameplay_state) = 'object'
+       AND (v_prog.gameplay_state->>'globalTimerStartedAt') ~ '^[0-9]+$' THEN
+      v_effective_start := GREATEST(0::BIGINT, (v_prog.gameplay_state->>'globalTimerStartedAt')::BIGINT);
+    END IF;
+    IF v_effective_start = 0 THEN
+      v_effective_start := v_candidate_start;
+    END IF;
+    -- Persist timer_started_at write-once if column wasn't stamped yet
+    IF COALESCE(v_prog.timer_started_at, 0) = 0 THEN
+      UPDATE public.team_progress
+      SET timer_started_at = v_effective_start,
+          gameplay_state = CASE
+            WHEN gameplay_state IS NOT NULL AND jsonb_typeof(gameplay_state) = 'object'
+              THEN jsonb_set(gameplay_state, '{globalTimerStartedAt}', to_jsonb(v_effective_start), TRUE)
+            ELSE jsonb_build_object('globalTimerStartedAt', v_effective_start)
+          END,
+          updated_at = NOW()
+      WHERE tid = v_tid AND epoch = v_epoch;
+    END IF;
+  ELSE
+    SELECT team, COALESCE(email, '') AS email
+    INTO v_team
+    FROM public.teams
+    WHERE tid = v_tid
+    LIMIT 1;
+
+    SELECT ARRAY(
+      SELECT DISTINCT p.id
+      FROM public.puzzles p
+      WHERE p.requires_start_code = TRUE
+         OR NOT EXISTS (
+           SELECT 1 FROM public.puzzles parent
+           WHERE parent.id <> p.id AND p.id = ANY(parent.next_puzzle_id)
+         )
+      ORDER BY p.id
+    ) INTO v_starter_unlocked;
+
+    v_effective_start := v_candidate_start;
+    v_offset_seconds := 0;
+
+    INSERT INTO public.team_progress (
+      tid, team_name, email, mission, language, session_id,
+      score, solved, unlocked, hints_used, current_puzzle, tab_switches, total_solve_seconds,
+      timer_started_at, timer_offset_seconds, gameplay_state, epoch, registered_at, updated_at
+    ) VALUES (
+      v_tid, COALESCE(NULLIF(TRIM(v_team.team), ''), v_tid), NULLIF(LOWER(TRIM(COALESCE(v_team.email, ''))), ''),
+      '', 'PYTHON', v_sid,
+      0, '{}'::BIGINT[], COALESCE(v_starter_unlocked, '{}'::BIGINT[]), '{}'::BIGINT[],
+      0, 0, 0, v_effective_start, 0,
+      jsonb_build_object('globalTimerStartedAt', v_effective_start),
+      v_epoch, NOW(), NOW()
+    )
+    ON CONFLICT (tid) DO UPDATE SET
+      score = 0,
+      solved = '{}'::BIGINT[],
+      unlocked = EXCLUDED.unlocked,
+      hints_used = '{}'::BIGINT[],
+      current_puzzle = 0,
+      tab_switches = 0,
+      total_solve_seconds = 0,
+      state_version = 1,
+      current_step = '3',
+      starter_root_id = 0,
+      starter_key_digest = '',
+      timer_started_at = v_effective_start,
+      timer_offset_seconds = 0,
+      gameplay_state = EXCLUDED.gameplay_state,
+      epoch = EXCLUDED.epoch,
+      updated_at = NOW();
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'tid', v_tid,
+    'epoch', v_epoch,
+    'timerStartedAt', v_effective_start,
+    'timerOffsetSeconds', v_offset_seconds,
+    'serverNowMs', v_server_now_ms
   );
 END;
 $$;
@@ -4139,6 +4389,235 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.admin_set_global_timer(
+  p_email TEXT,
+  p_password TEXT,
+  p_mode TEXT DEFAULT 'set',
+  p_minutes INTEGER DEFAULT 0
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_mode TEXT := LOWER(TRIM(COALESCE(p_mode, 'set')));
+  v_minutes INTEGER := GREATEST(-1440, LEAST(1440, COALESCE(p_minutes, 0)));
+  v_existing JSONB := '{"enabled":false,"durationSeconds":0,"updatedAt":null}'::JSONB;
+  v_enabled BOOLEAN := FALSE;
+  v_duration_seconds INTEGER := 0;
+  v_clean JSONB;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+
+  SELECT COALESCE(global_timer, '{"enabled":false,"durationSeconds":0,"updatedAt":null}'::JSONB)
+  INTO v_existing
+  FROM public.game_meta
+  WHERE id = 1;
+
+  IF v_mode = 'disable' THEN
+    v_enabled := FALSE;
+    v_duration_seconds := 0;
+  ELSIF v_mode = 'adjust' THEN
+    v_enabled := COALESCE((v_existing->>'enabled')::BOOLEAN, FALSE);
+    v_duration_seconds := GREATEST(0, COALESCE((v_existing->>'durationSeconds')::INTEGER, 0));
+    v_duration_seconds := GREATEST(0, LEAST(86400, v_duration_seconds + (v_minutes * 60)));
+    IF v_minutes > 0 AND NOT v_enabled THEN
+      v_enabled := TRUE;
+    END IF;
+  ELSE
+    IF v_minutes <= 0 THEN
+      v_enabled := FALSE;
+      v_duration_seconds := 0;
+    ELSE
+      v_enabled := TRUE;
+      v_duration_seconds := LEAST(86400, v_minutes * 60);
+    END IF;
+  END IF;
+
+  v_clean := jsonb_build_object(
+    'enabled', v_enabled,
+    'durationSeconds', v_duration_seconds,
+    'updatedAt', NOW()
+  );
+
+  INSERT INTO public.game_meta (id, epoch, catalog_version, global_timer, updated_at)
+  VALUES (1, 1, 1, v_clean, NOW())
+  ON CONFLICT (id) DO UPDATE SET
+    global_timer = EXCLUDED.global_timer,
+    updated_at = NOW();
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'globalTimer', v_clean
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_set_map_config(
+  p_email TEXT,
+  p_password TEXT,
+  p_enabled BOOLEAN DEFAULT FALSE,
+  p_total_fragments INTEGER DEFAULT 6
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_enabled BOOLEAN := COALESCE(p_enabled, FALSE);
+  v_total_fragments INTEGER := GREATEST(1, LEAST(20, COALESCE(p_total_fragments, 6)));
+  v_clean JSONB;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+
+  v_clean := jsonb_build_object(
+    'enabled', v_enabled,
+    'totalFragments', v_total_fragments,
+    'updatedAt', NOW()
+  );
+
+  INSERT INTO public.game_meta (id, epoch, catalog_version, map_config, updated_at)
+  VALUES (1, 1, 1, v_clean, NOW())
+  ON CONFLICT (id) DO UPDATE SET
+    map_config = EXCLUDED.map_config,
+    updated_at = NOW();
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'mapConfig', v_clean
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.admin_adjust_team_timer(
+  p_email TEXT,
+  p_password TEXT,
+  p_tid TEXT,
+  p_mode TEXT DEFAULT 'adjust',
+  p_minutes INTEGER DEFAULT 0
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions
+AS $$
+DECLARE
+  v_tid TEXT := UPPER(TRIM(COALESCE(p_tid, '')));
+  v_mode TEXT := LOWER(TRIM(COALESCE(p_mode, 'adjust')));
+  v_minutes INTEGER := GREATEST(-1440, LEAST(1440, COALESCE(p_minutes, 0)));
+  v_epoch INTEGER := 1;
+  v_team RECORD;
+  v_prog RECORD;
+  v_next_offset INTEGER := 0;
+  v_timer_started_at BIGINT := 0;
+  v_starter_unlocked BIGINT[];
+  v_server_now_ms BIGINT := FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT;
+BEGIN
+  PERFORM public._assert_admin(p_email, p_password);
+
+  IF v_tid = '' THEN
+    RAISE EXCEPTION 'Team ID is required.';
+  END IF;
+
+  SELECT tid, team, COALESCE(email, '') AS email
+  INTO v_team
+  FROM public.teams
+  WHERE tid = v_tid
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Team % not found.', v_tid;
+  END IF;
+
+  SELECT GREATEST(1, COALESCE(epoch, 1))
+  INTO v_epoch
+  FROM public.game_meta
+  WHERE id = 1;
+
+  SELECT epoch, timer_started_at, timer_offset_seconds
+  INTO v_prog
+  FROM public.team_progress
+  WHERE tid = v_tid
+  FOR UPDATE;
+
+  IF FOUND AND COALESCE(v_prog.epoch, 1) = v_epoch THEN
+    v_timer_started_at := GREATEST(0::BIGINT, COALESCE(v_prog.timer_started_at, 0::BIGINT));
+    IF v_mode = 'reset' THEN
+      v_next_offset := 0;
+    ELSIF v_mode = 'set' THEN
+      v_next_offset := GREATEST(-86400, LEAST(86400, v_minutes * 60));
+    ELSE
+      v_next_offset := GREATEST(-86400, LEAST(86400, COALESCE(v_prog.timer_offset_seconds, 0) + (v_minutes * 60)));
+    END IF;
+
+    -- Preserves timer_started_at (reverse countdown never pauses/resets)
+    UPDATE public.team_progress
+    SET timer_offset_seconds = v_next_offset,
+        updated_at = NOW()
+    WHERE tid = v_tid
+      AND epoch = v_epoch;
+  ELSE
+    v_timer_started_at := 0;
+    IF v_mode = 'reset' THEN
+      v_next_offset := 0;
+    ELSE
+      v_next_offset := GREATEST(-86400, LEAST(86400, v_minutes * 60));
+    END IF;
+
+    SELECT ARRAY(
+      SELECT DISTINCT p.id
+      FROM public.puzzles p
+      WHERE p.requires_start_code = TRUE
+         OR NOT EXISTS (
+           SELECT 1 FROM public.puzzles parent
+           WHERE parent.id <> p.id AND p.id = ANY(parent.next_puzzle_id)
+         )
+      ORDER BY p.id
+    ) INTO v_starter_unlocked;
+
+    INSERT INTO public.team_progress (
+      tid, team_name, email, mission, language, session_id,
+      score, solved, unlocked, hints_used, current_puzzle, tab_switches, total_solve_seconds,
+      timer_started_at, timer_offset_seconds, epoch, registered_at, updated_at
+    ) VALUES (
+      v_tid, COALESCE(NULLIF(TRIM(v_team.team), ''), v_tid),
+      NULLIF(LOWER(TRIM(COALESCE(v_team.email, ''))), ''), '', 'PYTHON', '',
+      0, '{}'::BIGINT[], COALESCE(v_starter_unlocked, '{}'::BIGINT[]), '{}'::BIGINT[],
+      0, 0, 0, 0, v_next_offset, v_epoch, NOW(), NOW()
+    )
+    ON CONFLICT (tid) DO UPDATE SET
+      score = 0,
+      solved = '{}'::BIGINT[],
+      unlocked = EXCLUDED.unlocked,
+      hints_used = '{}'::BIGINT[],
+      current_puzzle = 0,
+      tab_switches = 0,
+      total_solve_seconds = 0,
+      state_version = 1,
+      current_step = '2',
+      starter_root_id = 0,
+      starter_key_digest = '',
+      gameplay_state = '{}'::JSONB,
+      timer_started_at = 0,
+      timer_offset_seconds = v_next_offset,
+      epoch = EXCLUDED.epoch,
+      updated_at = NOW();
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', TRUE,
+    'tid', v_tid,
+    'team', TRIM(v_team.team),
+    'epoch', v_epoch,
+    'timerStartedAt', v_timer_started_at,
+    'timerOffsetSeconds', v_next_offset,
+    'serverNowMs', v_server_now_ms
+  );
+END;
+$$;
+
 -- K. Admin Device Share-Lock Inspection & Resolution RPCs
 CREATE OR REPLACE FUNCTION public.admin_list_device_locks(
   p_email TEXT,
@@ -4254,6 +4733,7 @@ DECLARE
   v_sid TEXT := LOWER(TRIM(COALESCE(p_session_id, '')));
   v_token TEXT := LOWER(TRIM(COALESCE(p_session_token, '')));
   v_team RECORD;
+  v_rl JSONB;
 BEGIN
   IF v_tid <> '' AND v_sid <> '' AND v_token <> '' THEN
     SELECT t.tid, t.team, COALESCE(t.is_blocked, FALSE) AS is_blocked
@@ -4274,21 +4754,23 @@ BEGIN
       RETURN jsonb_build_object('ok', FALSE, 'error', 'Team is blocked.');
     END IF;
   ELSIF v_email <> '' AND v_key <> '' THEN
+    v_rl := public._check_sliding_rate_limit(
+      'clear_lock:' || LEFT(encode(digest(v_email, 'sha256'), 'hex'), 16),
+      60,
+      15
+    );
+    IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+      RETURN jsonb_build_object(
+        'ok', FALSE,
+        'error', 'Too many lock-clear attempts. Please wait a moment and try again.'
+      );
+    END IF;
     SELECT tid, team, security_key_hash, COALESCE(is_blocked, FALSE) AS is_blocked
     INTO v_team
     FROM public.teams
     WHERE LOWER(email) = v_email
        OR emails @> ARRAY[v_email]
     LIMIT 1;
-
-    IF NOT FOUND THEN
-      SELECT tid, team, security_key_hash, COALESCE(is_blocked, FALSE) AS is_blocked
-      INTO v_team
-      FROM public.teams
-      WHERE LOWER(TRIM(COALESCE(email, ''))) = v_email
-         OR v_email = ANY (SELECT LOWER(TRIM(e)) FROM UNNEST(emails) AS e)
-      LIMIT 1;
-    END IF;
 
     IF NOT FOUND THEN
       RETURN jsonb_build_object('ok', FALSE, 'error', 'Invalid email or security key.');
@@ -4379,9 +4861,13 @@ DROP FUNCTION IF EXISTS public.report_team_tab_switch_block(TEXT, TEXT, INTEGER,
 
 REVOKE ALL ON FUNCTION
   public.check_team_block_status(TEXT, TEXT),
+  public.start_team_timer(TEXT, TEXT, TEXT, BIGINT),
   public.report_team_tab_switch_block(TEXT, TEXT, INTEGER, TEXT, TEXT, INTEGER),
   public.admin_set_team_blocked(TEXT, TEXT, TEXT, BOOLEAN, TEXT, BOOLEAN),
   public.admin_set_tab_switch_limit(TEXT, TEXT, INTEGER, JSONB),
+  public.admin_set_global_timer(TEXT, TEXT, TEXT, INTEGER),
+  public.admin_set_map_config(TEXT, TEXT, BOOLEAN, INTEGER),
+  public.admin_adjust_team_timer(TEXT, TEXT, TEXT, TEXT, INTEGER),
   public.admin_list_device_locks(TEXT, TEXT),
   public.admin_clear_team_device_lock(TEXT, TEXT, TEXT),
   public.clear_team_device_lock(TEXT, TEXT, TEXT, TEXT, TEXT),
@@ -4402,15 +4888,36 @@ GRANT EXECUTE ON FUNCTION public.revoke_admin_session(TEXT, TEXT) TO anon, authe
 
 GRANT EXECUTE ON FUNCTION
   public.check_team_block_status(TEXT, TEXT),
+  public.start_team_timer(TEXT, TEXT, TEXT, BIGINT),
   public.report_team_tab_switch_block(TEXT, TEXT, INTEGER, TEXT, TEXT, INTEGER),
   public.admin_set_team_blocked(TEXT, TEXT, TEXT, BOOLEAN, TEXT, BOOLEAN),
   public.admin_set_tab_switch_limit(TEXT, TEXT, INTEGER, JSONB),
+  public.admin_set_global_timer(TEXT, TEXT, TEXT, INTEGER),
+  public.admin_set_map_config(TEXT, TEXT, BOOLEAN, INTEGER),
+  public.admin_adjust_team_timer(TEXT, TEXT, TEXT, TEXT, INTEGER),
   public.admin_list_device_locks(TEXT, TEXT),
   public.admin_clear_team_device_lock(TEXT, TEXT, TEXT),
   public.clear_team_device_lock(TEXT, TEXT, TEXT, TEXT, TEXT),
   public.admin_clear_all_device_locks(TEXT, TEXT),
   public.admin_prune_stale_data(TEXT, TEXT)
 TO anon, authenticated;
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.game_meta;
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+  WHEN undefined_object THEN NULL;
+END $$;
+
+DO $$
+BEGIN
+  ALTER PUBLICATION supabase_realtime ADD TABLE public.team_progress;
+EXCEPTION
+  WHEN duplicate_object THEN NULL;
+  WHEN undefined_object THEN NULL;
+END $$;
+
 
 
 

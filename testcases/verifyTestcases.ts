@@ -93,6 +93,15 @@ import {
   parseTeamsSpreadsheet,
 } from '../src/utils/excelCatalog';
 import {
+  clampTotalMapFragments,
+  computeMapTileRects,
+  computeMapUnlockState,
+  MAP_IMAGE_PATH,
+  normalizeMapConfig,
+  normalizeMapReward,
+  resolveEffectiveMapReward,
+} from '../src/utils/mapProgress';
+import {
   CircularTimestampBuffer,
   RequestPriority,
   SlidingWindowRateLimiter,
@@ -114,16 +123,25 @@ import {
   adminClearTeamDeviceLock,
   adminListDeviceLocks,
   authenticateTeamCredentials,
+  buildBasicResumeFromTeamState,
+  clampTeamTimerOffsetSeconds,
   clearActiveAdminSession,
   clearActiveTeamSession,
   clearTeamDeviceLock,
+  computeGlobalTimerRemainingMs,
+  computeGlobalTimerUnclampedRemainingMs,
   extractMissionLevelNumber,
   fetchTeamBlockStatus,
+  normalizeGlobalTimerConfig,
   normalizeTabSwitchLimits,
+  readLocalTeamTimerOffset,
+  readLocalTeamTimerStart,
   resolveTabSwitchLimitForLevel,
   retrieveAndCacheStarterPackOnLogin,
   verifyAdminCredentials,
   wipeAllLocalGameStorage,
+  writeLocalTeamTimerOffset,
+  writeLocalTeamTimerStart,
 } from '../src/services/gameBackend';
 import starterPackHandler from '../api/starter-pack';
 import puzzlePoolHandler from '../api/puzzle-pool';
@@ -889,6 +907,261 @@ const tests: Record<string, TestFn> = {
     }
   },
 
+  'TC-EDGE-09': async () => {
+    const prevFetch = globalThis.fetch;
+    try {
+      // 1. Starter Pack coalesces concurrent cold misses across mismatched ?epoch=&v= into 1 upstream RPC
+      let starterUpstreamHits = 0;
+      globalThis.fetch = (async () => {
+        starterUpstreamHits += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response(
+          JSON.stringify({
+            epoch: 77,
+            catalogVersion: 2,
+            puzzles: [{ id: 7701, linkid: 'SP77', requiresStartCode: true }],
+            memes: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const [spResA, spResB] = await Promise.all([
+        starterPackHandler(new Request('https://example.com/api/starter-pack?epoch=77&v=1')),
+        starterPackHandler(new Request('https://example.com/api/starter-pack?epoch=77&v=2')),
+      ]);
+      assert.equal(spResA.status, 200);
+      assert.equal(spResB.status, 200);
+      assert.equal(starterUpstreamHits, 1, 'Starter pack cold stampede must coalesce to 1 upstream RPC');
+
+      const spAlignedHit = await starterPackHandler(
+        new Request('https://example.com/api/starter-pack?epoch=77&v=2')
+      );
+      assert.equal(spAlignedHit.status, 200);
+      assert.equal(spAlignedHit.headers.get('X-Starter-Cache'), 'HIT');
+      assert.equal(starterUpstreamHits, 1);
+
+      // 2. Puzzle Pool coalesces concurrent cold misses sharing (rootId, startCode) across mismatched ?epoch=&v=
+      let poolUpstreamHits = 0;
+      globalThis.fetch = (async () => {
+        poolUpstreamHits += 1;
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response(
+          JSON.stringify({
+            epoch: 77,
+            catalogVersion: 2,
+            puzzles: [{ id: 777, linkid: 'PP777' }, { id: 778, linkid: 'PP778' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const [ppResA, ppResB] = await Promise.all([
+        puzzlePoolHandler(
+          new Request('https://example.com/api/puzzle-pool?rootId=777&epoch=77&v=1', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ startCode: 'CONCUR77' }),
+          })
+        ),
+        puzzlePoolHandler(
+          new Request('https://example.com/api/puzzle-pool?rootId=777&epoch=77&v=2', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ startCode: 'concur77' }),
+          })
+        ),
+      ]);
+      assert.equal(ppResA.status, 200);
+      assert.equal(ppResB.status, 200);
+      assert.equal(poolUpstreamHits, 1, 'Puzzle pool concurrent requests must coalesce to 1 upstream RPC');
+
+      const ppAlignedHit = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=777&epoch=77&v=2', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ startCode: 'CONCUR77' }),
+        })
+      );
+      assert.equal(ppAlignedHit.status, 200);
+      assert.equal(ppAlignedHit.headers.get('X-Pool-Cache'), 'HIT');
+      assert.equal(poolUpstreamHits, 1);
+
+      // 3. Verify version param bounds & isolated alias caches exist across edge handlers
+      const spSrc = readRepoFile('api/starter-pack.ts');
+      const ppSrc = readRepoFile('api/puzzle-pool.ts');
+      const rsSrc = readRepoFile('api/restore-state.ts');
+      assert.ok(spSrc.includes('MAX_PARAM_VERSION = 1_000_000'));
+      assert.ok(spSrc.includes('aliasCache'));
+      assert.ok(ppSrc.includes('MAX_PARAM_VERSION = 1_000_000'));
+      assert.ok(ppSrc.includes('aliasPoolCache'));
+      assert.ok(rsSrc.includes('Math.min(1_000_000'));
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  },
+
+  'TC-EDGE-10': async () => {
+    const prevFetch = globalThis.fetch;
+    let statusRpcHits = 0;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/rest/v1/rpc/check_team_block_status')) {
+          statusRpcHits += 1;
+          await new Promise((r) => setTimeout(r, 20));
+          return new Response(
+            JSON.stringify({
+              isBlocked: false,
+              blockedReason: '',
+              sessionRevoked: false,
+              tabSwitchLimit: 2,
+              tabSwitchLimits: { mode: 'overall', overall: 2, l1: 0, l2: 0, l3: 0 },
+              globalTimer: { enabled: false, durationSeconds: 0, updatedAt: null },
+              mapConfig: { enabled: true, totalFragments: 6, updatedAt: null },
+              epoch: 5,
+              catalogVersion: 9,
+              tabSwitches: 0,
+              teamTimerStartedAt: 0,
+              teamTimerOffsetSeconds: 0,
+              serverNowMs: 1_700_000_999_000,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch URL in TC-EDGE-10: ${url}`);
+      }) as typeof fetch;
+
+      const [s1, s2] = await Promise.all([
+        fetchTeamBlockStatus('T777', 'sid_concur'),
+        fetchTeamBlockStatus('T777', 'sid_concur'),
+      ]);
+      assert.equal(statusRpcHits, 1, 'Concurrent fetchTeamBlockStatus calls must coalesce');
+      assert.equal(s1.fromServer, true);
+      assert.equal(s1.epoch, 5);
+      assert.equal(s1.catalogVersion, 9);
+      assert.equal(s2.epoch, 5);
+      assert.equal(s2.catalogVersion, 9);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    const backendSrc = readRepoFile('src/services/gameBackend.ts');
+    assert.ok(backendSrc.includes(".channel('game-meta-live')"));
+    assert.ok(backendSrc.includes('ensureSharedGameMetaChannel'));
+    assert.ok(backendSrc.includes('releaseSharedGameMetaChannelIfIdle'));
+    assert.ok(backendSrc.includes('if (options?.enableRealtime)'));
+    assert.equal(backendSrc.includes(".channel('global-timer-live')"), false);
+    assert.equal(backendSrc.includes(".channel('map-config-live')"), false);
+    assert.equal(backendSrc.includes("table: 'puzzle_logs'"), false);
+
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.ok(appSrc.includes('lastServerStatusCheckAtRef'));
+    assert.ok(appSrc.includes('applyServerEpochAdvance'));
+    assert.ok(appSrc.includes('reconnectJitterTimer'));
+    assert.ok(appSrc.includes('onlineTimerAnchorJitter'));
+    assert.ok(appSrc.includes('Date.now() - lastServerStatusCheckAtRef.current < 5_000'));
+    assert.ok(appSrc.includes('Date.now() - lastServerStatusCheckAtRef.current < 15_000'));
+    assert.equal(appSrc.includes('enableRealtime: true'), false);
+
+    const controlsSrc = readRepoFile('src/components/admin/AdminTeamControlsPanel.tsx');
+    assert.ok(controlsSrc.includes('pollLocksInFlight'));
+    assert.ok(controlsSrc.includes('enableRealtime: true'));
+    assert.ok(readRepoFile('src/components/admin/AdminDashboard.tsx').includes('enableRealtime: true'));
+    assert.ok(readRepoFile('src/components/admin/AdminMapPanel.tsx').includes('enableRealtime: true'));
+  },
+
+  'TC-EDGE-11': async () => {
+    const prevFetch = globalThis.fetch;
+    let starterHits = 0;
+    let poolHits = 0;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/rest/v1/rpc/get_starter_puzzle_pack')) {
+          starterHits += 1;
+          const version = starterHits === 1 ? 1 : 2;
+          return new Response(
+            JSON.stringify({
+              epoch: 99,
+              catalogVersion: version,
+              starterOnly: true,
+              puzzles: [{ id: 1, linkid: `SP_V${version}`, level: 1, points: 10, pokemonId: 25 }],
+              memes: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.endsWith('/rest/v1/rpc/get_linked_puzzle_pool')) {
+          poolHits += 1;
+          const version = poolHits === 1 ? 1 : 2;
+          return new Response(
+            JSON.stringify({
+              epoch: 99,
+              catalogVersion: version,
+              rootPuzzleId: 5,
+              puzzles: [{ id: 5, linkid: `PP_V${version}`, level: 1, points: 10, pokemonId: 25 }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch URL in TC-EDGE-11: ${url}`);
+      }) as typeof fetch;
+
+      // 1. Stale upstream (epoch=99, v=1) requested as ?epoch=99&v=2 must NOT alias-cache or get s-maxage
+      const spStale = await starterPackHandler(new Request('https://example.com/api/starter-pack?epoch=99&v=2'));
+      assert.equal(spStale.status, 200);
+      assert.equal(spStale.headers.get('cache-control'), 'no-store');
+
+      // Because stale alias was NOT cached, the next ?epoch=99&v=2 call refreshes upstream and gets v=2
+      const spFresh = await starterPackHandler(new Request('https://example.com/api/starter-pack?epoch=99&v=2'));
+      assert.equal(spFresh.status, 200);
+      assert.equal(starterHits, 2);
+      const spBody = (await spFresh.json()) as { catalogVersion: number };
+      assert.equal(spBody.catalogVersion, 2);
+
+      // 2. Same anti-poisoning protection for /api/puzzle-pool
+      const ppStale = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=5&epoch=99&v=2', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ startCode: 'GUARD99' }),
+        })
+      );
+      assert.equal(ppStale.status, 200);
+      assert.equal(ppStale.headers.get('cache-control'), 'no-store');
+
+      const ppFresh = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=5&epoch=99&v=2', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ startCode: 'GUARD99' }),
+        })
+      );
+      assert.equal(ppFresh.status, 200);
+      assert.equal(poolHits, 2);
+      const ppBody = (await ppFresh.json()) as { catalogVersion: number };
+      assert.equal(ppBody.catalogVersion, 2);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // 3. Verify SQL Free-Tier RAM, security, index & log guards
+    const sql = readRepoFile('supabase/schema.sql');
+    assert.ok(sql.includes('idx_puzzle_logs_epoch_last_active_desc'));
+    assert.ok(sql.includes("IF v_tid <> 'EDGE_CACHE' THEN"));
+    assert.ok(sql.includes("INTERVAL '1 hour'"));
+    assert.ok(sql.includes('pg_column_size(v_clean_gameplay) > 65536'));
+    assert.ok(sql.includes("'clear_lock:' || LEFT(encode(digest(v_email, 'sha256'), 'hex'), 16)"));
+    assert.ok(sql.includes("WHEN public.puzzle_logs.status IN ('SOLVED', 'EXIT') THEN public.puzzle_logs.total_score"));
+
+    // 4. Verify client removes redundant current-puzzle RPC write and reverses descending log snapshots
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.equal(appSrc.includes('updateTeamCurrentPuzzleInDb('), false);
+    const backendSrc = readRepoFile('src/services/gameBackend.ts');
+    assert.ok(backendSrc.includes('[...rpcBatch.collectedRpcLogs].reverse()'));
+  },
+
   // ===== 05: Admin Catalog CSV, Reveal Modes, Attacks & Schema =====
   'TC-ADM-01': () => {
     const csvInput = `\uFEFFname,note\r\n"Alice","Line 1\nLine ""2"""\r\n"Bob","a,b"`;
@@ -946,6 +1219,8 @@ const tests: Record<string, TestFn> = {
   'TC-ADM-03': () => {
     assert.equal(normalizeRevealMode('isEndCelebration'), 'end_celebration');
     assert.equal(normalizeRevealMode('anar'), 'mini_celebration');
+    assert.equal(normalizeRevealMode('Map Celebration'), 'map_celebration');
+    assert.equal(normalizeRevealMode('map_celeb'), 'map_celebration');
     assert.equal(normalizeRevealMode('Start Selection'), 'start');
     assert.equal(normalizeRevealMode('normal reveal'), 'normal');
 
@@ -962,7 +1237,23 @@ const tests: Record<string, TestFn> = {
       true
     );
     assert.equal(
+      isEndRevealPuzzle({ revealMode: 'map_celebration', nextPuzzleId: [5] }),
+      false
+    );
+    assert.equal(
+      isEndRevealPuzzle({ revealMode: 'map_celebration', nextPuzzleId: [] }),
+      true
+    );
+    assert.equal(
       isExitAllowedForPuzzle({ revealMode: 'end_celebration', nextPuzzleId: [] }),
+      false
+    );
+    assert.equal(
+      isExitAllowedForPuzzle({ revealMode: 'map_celebration', nextPuzzleId: [2] }),
+      false
+    );
+    assert.equal(
+      isExitAllowedForPuzzle({ revealMode: 'mini_celebration', nextPuzzleId: [2] }),
       false
     );
     assert.equal(
@@ -984,10 +1275,26 @@ const tests: Record<string, TestFn> = {
       false
     );
     assert.equal(
+      canUseExitForPuzzle({ revealMode: 'map_celebration', nextPuzzleId: [2], points: 10 }, 100),
+      false
+    );
+    assert.equal(
       canUseExitForPuzzle({ revealMode: 'end_celebration', nextPuzzleId: [], points: 10 }, 100),
       false
     );
     assert.equal(getRevealModeMeta('mini_celebration').shortLabel, 'Mini Celeb');
+    assert.equal(getRevealModeMeta('map_celebration').shortLabel, 'Map Celeb');
+
+    const schemaExitSrc = readRepoFile('supabase/schema.sql');
+    assert.ok(schemaExitSrc.includes('EXITT is disabled for this puzzle'));
+
+    const adminDashSrc = readRepoFile('src/components/admin/AdminDashboard.tsx');
+    assert.ok(adminDashSrc.includes('celebrationFilter'));
+    assert.ok(adminDashSrc.includes('puzzleRevealModeById'));
+    assert.ok(adminDashSrc.includes('hasEndCelebrationSolved'));
+    assert.ok(adminDashSrc.includes('hasMiniCelebrationSolved'));
+    assert.ok(adminDashSrc.includes('hasMapCelebrationSolved'));
+    assert.ok(adminDashSrc.includes("activeTab === 'LB' || activeTab === 'LOGS'"));
   },
 
   'TC-ADM-04': () => {
@@ -1069,7 +1376,7 @@ const tests: Record<string, TestFn> = {
     assert.ok(sql.includes('public.admin_delete_puzzle(TEXT, TEXT, BIGINT'));
     assert.ok(sql.includes('DROP FUNCTION IF EXISTS public.get_linked_puzzle_pool(INTEGER'));
     assert.ok(sql.includes("'unknown:' || LEFT(encode(digest(v_email, 'sha256'), 'hex'), 16)"));
-    assert.ok(sql.includes("WHEN v_tid = 'EDGE_CACHE' THEN 600"));
+    assert.ok(sql.includes("IF v_tid <> 'EDGE_CACHE' THEN"));
 
     const seedSql = readRepoFile('supabase/seed.sql');
     assert.ok(seedSql.includes("'{}'::BIGINT[]"));
@@ -1443,18 +1750,63 @@ const tests: Record<string, TestFn> = {
       'admin_get_catalog must strip raw device/session lock tokens'
     );
 
-    const panelPath = path.join(ROOT_DIR, 'src/components/admin/AdminDeviceLocksPanel.tsx');
-    assert.equal(fs.existsSync(panelPath), true, 'AdminDeviceLocksPanel.tsx missing');
-    const panelSrc = readRepoFile('src/components/admin/AdminDeviceLocksPanel.tsx');
+    const panelPath = path.join(ROOT_DIR, 'src/components/admin/AdminTeamControlsPanel.tsx');
+    assert.equal(fs.existsSync(panelPath), true, 'AdminTeamControlsPanel.tsx missing');
+    const panelSrc = readRepoFile('src/components/admin/AdminTeamControlsPanel.tsx');
     assert.ok(panelSrc.includes('adminListDeviceLocks'));
     assert.ok(panelSrc.includes('adminClearTeamDeviceLock'));
     assert.ok(panelSrc.includes('adminClearAllDeviceLocks'));
     assert.ok(panelSrc.includes('Clear Lock & Logout'));
+    assert.ok(panelSrc.includes('adminSetTeamBlocked'));
+    assert.ok(panelSrc.includes('adminSetTabSwitchLimits'));
 
     const dashboardSrc = readRepoFile('src/components/admin/AdminDashboard.tsx');
-    assert.ok(dashboardSrc.includes('AdminDeviceLocksPanel'));
-    assert.ok(dashboardSrc.includes("'DEVICES'"));
-    assert.ok(dashboardSrc.includes('tab-DEVICES'));
+    assert.ok(dashboardSrc.includes('AdminTeamControlsPanel'));
+    assert.ok(dashboardSrc.includes("activeTab === 'TIMER'"));
+    assert.ok(dashboardSrc.includes('tab-TIMER'));
+    assert.equal(dashboardSrc.includes("'DEVICES'"), false);
+    assert.equal(dashboardSrc.includes("'PENALTIES'"), false);
+  },
+
+  'TC-ADM-11': () => {
+    const sql = readRepoFile('supabase/schema.sql');
+    assert.ok(
+      sql.includes('jsonb_array_length(p_submissions) > 50'),
+      'sync_submission_batch must enforce a hard maximum batch size of 50'
+    );
+    assert.equal(
+      sql.includes('get_authorized_puzzle_catalog'),
+      false,
+      'Dead revoked RPC get_authorized_puzzle_catalog must be removed from schema.sql'
+    );
+
+    const checkFnMatch = sql.match(
+      /CREATE OR REPLACE FUNCTION public\.check_team_block_status[\s\S]*?\$\$;/
+    );
+    assert.ok(checkFnMatch, 'check_team_block_status RPC must exist');
+    assert.ok(checkFnMatch[0].includes("'epoch', v_epoch"));
+    assert.ok(checkFnMatch[0].includes("'catalogVersion', v_catalog_version"));
+
+    const backendSrc = readRepoFile('src/services/gameBackend.ts');
+    assert.equal(backendSrc.includes('get_authorized_puzzle_catalog'), false);
+    assert.equal(backendSrc.includes('bumpSupabaseCatalogVersion'), false);
+    assert.equal(
+      /\.from\(\s*['"](?:teams|puzzles|memes|team_progress|puzzle_logs)['"]\s*\)/.test(backendSrc),
+      false,
+      'gameBackend.ts must not contain unreachable direct table .from() queries'
+    );
+
+    for (const deadRel of [
+      'src/components/admin/AdminDeviceLocksPanel.tsx',
+      'src/components/admin/AdminPenaltyPanel.tsx',
+      'src/utils/mobileKeyboardPan.ts',
+    ]) {
+      assert.equal(
+        fs.existsSync(path.join(ROOT_DIR, deadRel)),
+        false,
+        `Orphan dead file ${deadRel} must remain deleted`
+      );
+    }
   },
 
   'TC-AUDIT-01': () => {
@@ -1947,19 +2299,467 @@ const tests: Record<string, TestFn> = {
       overrides?: Record<string, string>;
     };
     const lock = JSON.parse(readRepoFile('package-lock.json')) as {
-      packages?: Record<string, {
-        dependencies?: Record<string, string>;
-        devDependencies?: Record<string, string>;
-        version?: string;
-      }>;
+      packages?: Record<string, { dependencies?: Record<string, string>; devDependencies?: Record<string, string>; version?: string }>;
     };
     const root = lock.packages?.[''];
     assert.ok(root, 'package-lock.json must contain the root package entry');
     assert.deepEqual(root.dependencies, manifest.dependencies || {});
     assert.deepEqual(root.devDependencies, manifest.devDependencies || {});
     for (const [name, version] of Object.entries(manifest.overrides || {})) {
-      assert.equal(lock.packages?.[`node_modules/${name}`]?.version, version, `Lockfile override mismatch for ${name}`);
+      assert.equal(
+        lock.packages?.[`node_modules/${name}`]?.version,
+        version,
+        `Lockfile override mismatch for ${name}`
+      );
     }
+  },
+
+  'TC-TIMER-01': async () => {
+    const disabled = normalizeGlobalTimerConfig(null);
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.durationSeconds, 0);
+
+    const clamped = normalizeGlobalTimerConfig({
+      enabled: true,
+      durationSeconds: 120_000,
+      updatedAt: '2026-12-11T00:00:00Z',
+    });
+    assert.equal(clamped.enabled, true);
+    assert.equal(clamped.durationSeconds, 86_400);
+
+    await wipeAllLocalGameStorage();
+    writeLocalTeamTimerStart('t009', 3, 1_700_000_500_000);
+    // Earlier timestamp is preserved; newer timestamp does not push start forward
+    writeLocalTeamTimerStart('T009', 3, 1_700_000_999_000);
+    assert.equal(readLocalTeamTimerStart('T009', 3), 1_700_000_500_000);
+    assert.equal(readLocalTeamTimerStart('T009', 4), null);
+    await wipeAllLocalGameStorage();
+
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            found: true,
+            epoch: 3,
+            teamState: {
+              tid: 'T009',
+              teamName: 'CHRONO TEAM',
+              mission: 'L1_PIKACHU',
+              language: 'PYTHON',
+              score: 10,
+              solved: [],
+              unlocked: [1],
+              hintsUsed: [],
+              currentPuzzle: 1,
+              currentStep: '3',
+              tabSwitches: 0,
+              totalSolveSeconds: 0,
+              stateVersion: 1,
+              gameplayState: {
+                globalTimerStartedAt: 1_700_000_123_000,
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+
+      const res = await restoreStateHandler(
+        new Request('https://example.com/api/restore-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tid: 'T009',
+            sessionId: 'SES_TIMER',
+            sessionToken: 'tok_timer_123',
+            epoch: 3,
+            mode: 'basic',
+          }),
+        })
+      );
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { resume: { globalTimerStartedAt?: number | null } };
+      assert.equal(body.resume.globalTimerStartedAt, 1_700_000_123_000);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    const sql = readRepoFile('supabase/schema.sql');
+    assert.ok(sql.includes('global_timer JSONB NOT NULL DEFAULT'));
+    assert.ok(sql.includes('CREATE OR REPLACE FUNCTION public.admin_set_global_timer('));
+    assert.ok(sql.includes('public.admin_set_global_timer(TEXT, TEXT, TEXT, INTEGER)'));
+
+    const scannerSrc = readRepoFile('src/components/steps/Step2Scanner.tsx');
+    assert.ok(scannerSrc.includes('timerExpired'));
+    assert.ok(scannerSrc.includes('Time is over'));
+
+    const adminControlsSrc = readRepoFile('src/components/admin/AdminTeamControlsPanel.tsx');
+    assert.ok(adminControlsSrc.includes('adminSetGlobalTimer'));
+    assert.ok(adminControlsSrc.includes("mode: 'adjust'"));
+    assert.ok(adminControlsSrc.includes("mode: 'disable'"));
+
+    const adminDashSrc = readRepoFile('src/components/admin/AdminDashboard.tsx');
+    assert.ok(adminDashSrc.includes("activeTab === 'TIMER'"));
+    assert.ok(adminDashSrc.includes('AdminTeamControlsPanel'));
+
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.ok(appSrc.includes('globalTimerDisplay'));
+    assert.ok(appSrc.includes('global-timer-bezel'));
+    assert.ok(appSrc.includes('GLOBAL_TIMER_EXPIRY_GRACE_MS = 2000'));
+    assert.ok(appSrc.includes('isGlobalTimerRestricted'));
+    assert.ok(appSrc.includes("currentStep === 3") || appSrc.includes("nextStep === 3"));
+    assert.ok(appSrc.includes('Time is over'));
+    assert.ok(!appSrc.includes('visualViewport'));
+    assert.ok(appSrc.includes('pokedex-speaker-orb'));
+    assert.ok(appSrc.includes('speakWelcomeTeam(resolvedTeamName)'));
+
+    const audioSrc = readRepoFile('src/services/audio.ts');
+    assert.ok(audioSrc.includes('subscribePokedexSpeaking'));
+    assert.ok(audioSrc.includes('speakWelcomeTeam'));
+  },
+
+  'TC-TIMER-02': async () => {
+    const cfg = normalizeGlobalTimerConfig({
+      enabled: true,
+      durationSeconds: 1800, // 30 minutes
+      updatedAt: '2026-12-11T00:00:00Z',
+    });
+    const startMs = 1_700_000_000_000;
+
+    // 1. Unclamped vs clamped remaining ms after expiry + 2s grace
+    const expiredNowMs = startMs + 1_803_000; // 30m + 3s elapsed
+    assert.equal(
+      computeGlobalTimerUnclampedRemainingMs(cfg, startMs, expiredNowMs, 0),
+      -3_000
+    );
+    assert.equal(
+      computeGlobalTimerRemainingMs(cfg, startMs, expiredNowMs, 0),
+      0
+    );
+
+    // 2. Per-team +5m (+300s) rescues an expired team back to 4m57s remaining
+    assert.equal(
+      computeGlobalTimerUnclampedRemainingMs(cfg, startMs, expiredNowMs, 300),
+      297_000
+    );
+    assert.equal(
+      computeGlobalTimerRemainingMs(cfg, startMs, expiredNowMs, 300),
+      297_000
+    );
+
+    // 3. Deducting more minutes than base duration floors cleanly at 0ms
+    assert.equal(
+      computeGlobalTimerRemainingMs(cfg, startMs, startMs + 5_000, -3600),
+      0
+    );
+
+    // 4. Offset clamping [-86400, 86400] & per-(tid, epoch) storage isolation
+    assert.equal(clampTeamTimerOffsetSeconds(150_000), 86_400);
+    assert.equal(clampTeamTimerOffsetSeconds(-150_000), -86_400);
+    assert.equal(clampTeamTimerOffsetSeconds('not-a-num'), 0);
+
+    await wipeAllLocalGameStorage();
+    writeLocalTeamTimerOffset('t042', 2, 600);
+    writeLocalTeamTimerOffset('T042', 3, -300);
+    assert.equal(readLocalTeamTimerOffset('T042', 2), 600);
+    assert.equal(readLocalTeamTimerOffset('T042', 3), -300);
+    assert.equal(readLocalTeamTimerOffset('T043', 2), 0);
+    await wipeAllLocalGameStorage();
+
+    // 5. buildBasicResumeFromTeamState preserves timerStartedAt, teamTimerOffsetSeconds, serverNowMs
+    const basicResume = buildBasicResumeFromTeamState('T042', {
+      tid: 'T042',
+      teamName: 'IRREVERSIBLE SQUAD',
+      email: 'team42@example.com',
+      mission: 'L1_FIRE',
+      language: 'PYTHON',
+      score: 40,
+      solved: [1],
+      unlocked: [2],
+      hintsUsed: [1],
+      currentPuzzle: 2,
+      currentStep: '3',
+      tabSwitches: 1,
+      totalSolveSeconds: 120,
+      stateVersion: 4,
+      timerStartedAt: 1_700_000_000_500,
+      timerOffsetSeconds: 300,
+      serverNowMs: 1_700_000_050_500,
+    });
+    assert.equal(basicResume.globalTimerStartedAt, 1_700_000_000_500);
+    assert.equal(basicResume.teamTimerOffsetSeconds, 300);
+    assert.equal(basicResume.serverNowMs, 1_700_000_050_500);
+
+    // 6. /api/restore-state forwards teamTimerOffsetSeconds + serverNowMs + top-level timerStartedAt
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            found: true,
+            epoch: 2,
+            serverNowMs: 1_700_000_555_000,
+            teamState: {
+              tid: 'T042',
+              teamName: 'IRREVERSIBLE SQUAD',
+              mission: 'L1_FIRE',
+              language: 'PYTHON',
+              score: 25,
+              solved: [1],
+              unlocked: [2],
+              hintsUsed: [],
+              currentPuzzle: 2,
+              currentStep: '2',
+              tabSwitches: 0,
+              totalSolveSeconds: 95,
+              stateVersion: 2,
+              timerStartedAt: 1_700_000_111_000,
+              timerOffsetSeconds: -180,
+              gameplayState: {},
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+
+      const res = await restoreStateHandler(
+        new Request('https://example.com/api/restore-state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            tid: 'T042',
+            sessionId: 'SES_T042',
+            sessionToken: 'tok_t042',
+            epoch: 2,
+            mode: 'basic',
+          }),
+        })
+      );
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as {
+        resume: {
+          globalTimerStartedAt?: number | null;
+          teamTimerOffsetSeconds?: number;
+          serverNowMs?: number | null;
+        };
+      };
+      assert.equal(body.resume.globalTimerStartedAt, 1_700_000_111_000);
+      assert.equal(body.resume.teamTimerOffsetSeconds, -180);
+      assert.equal(body.resume.serverNowMs, 1_700_000_555_000);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+
+    // 7. SQL schema guarantees irreversible timer_started_at + per-team offset RPCs
+    const sql = readRepoFile('supabase/schema.sql');
+    assert.ok(sql.includes('timer_started_at BIGINT NOT NULL DEFAULT 0'));
+    assert.ok(sql.includes('timer_offset_seconds INTEGER NOT NULL DEFAULT 0'));
+    assert.ok(sql.includes('CREATE OR REPLACE FUNCTION public.start_team_timer('));
+    assert.ok(sql.includes('CREATE OR REPLACE FUNCTION public.admin_adjust_team_timer('));
+
+    const blockFnMatch = sql.match(
+      /CREATE OR REPLACE FUNCTION public\.admin_set_team_blocked[\s\S]*?\$\$;/
+    );
+    assert.ok(blockFnMatch, 'admin_set_team_blocked RPC must exist');
+    assert.ok(!blockFnMatch[0].includes('timer_started_at'));
+    assert.ok(!blockFnMatch[0].includes('timer_offset_seconds'));
+
+    const deviceFnMatch = sql.match(
+      /CREATE OR REPLACE FUNCTION public\.admin_clear_team_device_lock[\s\S]*?\$\$;/
+    );
+    assert.ok(deviceFnMatch, 'admin_clear_team_device_lock RPC must exist');
+    assert.ok(!deviceFnMatch[0].includes('timer_started_at'));
+    assert.ok(!deviceFnMatch[0].includes('timer_offset_seconds'));
+
+    // 8. App & Admin UI wiring
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.ok(appSrc.includes('startTeamTimerInDb'));
+    assert.ok(appSrc.includes('subscribeTeamTimerOffsetUpdates'));
+    assert.ok(appSrc.includes('computeGlobalTimerUnclampedRemainingMs'));
+    assert.ok(appSrc.includes('serverClockOffsetMsRef'));
+    assert.ok(!appSrc.includes('visualViewport'));
+
+    const adminControlsSrc = readRepoFile('src/components/admin/AdminTeamControlsPanel.tsx');
+    assert.ok(adminControlsSrc.includes('adminAdjustTeamTimer'));
+    assert.ok(adminControlsSrc.includes('Team Controls by TID'));
+    assert.ok(adminControlsSrc.includes('rowCustomMinutes'));
+    assert.ok(adminControlsSrc.includes('adminSetTeamBlocked'));
+    assert.ok(adminControlsSrc.includes('adminClearTeamDeviceLock'));
+    assert.ok(!adminControlsSrc.includes('TEAM_QUICK_DELTAS'));
+    assert.ok(!adminControlsSrc.includes('QUICK_ADJUST_STEPS'));
+
+    const adminDashSrc = readRepoFile('src/components/admin/AdminDashboard.tsx');
+    assert.ok(adminDashSrc.includes('timerFocusTid'));
+    assert.ok(adminDashSrc.includes('controlInitialFilter'));
+    assert.ok(adminDashSrc.includes('handleTeamTimerUpdated'));
+  },
+
+  'TC-MAP-01': async () => {
+    // 1. Exact gapless non-overlapping partition for 1..20 fragments
+    for (let count = 1; count <= 20; count++) {
+      const rects = computeMapTileRects(count);
+      assert.equal(rects.length, count, `Expected ${count} tiles`);
+      let totalArea = 0;
+      for (let i = 0; i < rects.length; i++) {
+        const a = rects[i];
+        assert.ok(a.leftPct >= -1e-6 && a.leftPct <= 100 + 1e-6);
+        assert.ok(a.topPct >= -1e-6 && a.topPct <= 100 + 1e-6);
+        assert.ok(a.widthPct > 0 && a.heightPct > 0);
+        assert.ok(a.leftPct + a.widthPct <= 100 + 1e-6);
+        assert.ok(a.topPct + a.heightPct <= 100 + 1e-6);
+        totalArea += a.widthPct * a.heightPct;
+        for (let j = i + 1; j < rects.length; j++) {
+          const b = rects[j];
+          const overlapX = Math.max(
+            0,
+            Math.min(a.leftPct + a.widthPct, b.leftPct + b.widthPct) - Math.max(a.leftPct, b.leftPct)
+          );
+          const overlapY = Math.max(
+            0,
+            Math.min(a.topPct + a.heightPct, b.topPct + b.heightPct) - Math.max(a.topPct, b.topPct)
+          );
+          assert.ok(
+            overlapX * overlapY < 1e-4,
+            `Tiles ${i} and ${j} overlap for count=${count}`
+          );
+        }
+      }
+      assert.ok(
+        Math.abs(totalArea - 10_000) < 0.05,
+        `Total map coverage for N=${count} must equal 100% (10000), got ${totalArea}`
+      );
+    }
+
+    // 2. Map config normalization & fragment progression (zero level dependency)
+    assert.equal(clampTotalMapFragments(0), 1);
+    assert.equal(clampTotalMapFragments(99), 20);
+    const cfg = normalizeMapConfig({ enabled: true, totalFragments: 6, updatedAt: '2026-12-12T00:00:00Z' });
+    assert.equal(cfg.enabled, true);
+    assert.equal(cfg.totalFragments, 6);
+
+    const s0 = computeMapUnlockState({ mapConfig: cfg, collectedPuzzleIds: [], mapCompleted: false });
+    assert.equal(s0.unlockedCount, 0);
+    assert.equal(s0.isComplete, false);
+
+    const s2 = computeMapUnlockState({
+      mapConfig: cfg,
+      collectedPuzzleIds: [11, 22, 11],
+      mapCompleted: false,
+    });
+    assert.equal(s2.collectedCount, 2);
+    assert.equal(s2.unlockedCount, 2);
+    assert.equal(s2.isComplete, false);
+
+    const sComplete = computeMapUnlockState({
+      mapConfig: cfg,
+      collectedPuzzleIds: [11],
+      mapCompleted: true,
+    });
+    assert.equal(sComplete.unlockedCount, 6);
+    assert.equal(sComplete.isComplete, true);
+
+    assert.equal(normalizeMapReward('fragment'), 'fragment');
+    assert.equal(normalizeMapReward('complete'), 'complete');
+    assert.equal(normalizeMapReward('FULL'), 'complete');
+    assert.equal(normalizeMapReward(''), undefined);
+    assert.equal(normalizeMapReward('none'), 'none');
+    assert.equal(resolveEffectiveMapReward({ mapReward: 'fragment' }), 'fragment');
+    assert.equal(resolveEffectiveMapReward({}), 'none');
+
+    // 3. CSV import + export preserves mapReward without touching level
+    const csvText = [
+      'id,linkid,answer,questionPython,revealMode,mapReward',
+      '10,XG10,42,"print(42)",normal,fragment',
+      '11,XG11,99,"print(99)",end_celebration,complete',
+    ].join('\n');
+    const parsed = await parsePuzzlesSpreadsheet(
+      new File([csvText], 'puzzles.csv', { type: 'text/csv' })
+    );
+    assert.equal(parsed.errors.length, 0);
+    assert.equal(parsed.valid[0]?.mapReward, 'fragment');
+    assert.equal(parsed.valid[1]?.mapReward, 'complete');
+    const excelSrc = readRepoFile('src/utils/excelCatalog.ts');
+    assert.ok(excelSrc.includes("mapReward: p.mapReward || ''"));
+  },
+
+  'TC-MAP-02': () => {
+    // Verify static asset presence, zero-level-branching, crystal-clear overlay, dedicated Map tab, and wiring
+    assert.ok(fs.existsSync(path.resolve(process.cwd(), 'public', 'assets', 'img', 'map.png')));
+
+    const mapUtilsSrc = readRepoFile('src/utils/mapProgress.ts');
+    assert.equal(/\bpuzzle\.level\b|L1_|L2_|L3_/.test(mapUtilsSrc), false);
+    assert.equal(/\+1/.test(mapUtilsSrc), false);
+    assert.ok(mapUtilsSrc.includes(MAP_IMAGE_PATH));
+
+    const overlaySrc = readRepoFile('src/components/overlays/MapOverlay.tsx');
+    assert.equal(/\blevel\b|L1_|L2_|L3_/i.test(overlaySrc), false);
+    assert.equal(/coordinator|admin controls|MAP SIGNAL OFFLINE/i.test(overlaySrc), false);
+    assert.equal(/Got:|Remaining:|\{unlockedCount\}\s*\/\s*\{totalFragments\}/i.test(overlaySrc), false);
+    assert.ok(overlaySrc.includes('opacity-100'));
+    assert.ok(overlaySrc.includes('p-1 sm:p-1.5'));
+    assert.ok(overlaySrc.includes('ResizeObserver'));
+    assert.ok(overlaySrc.includes('uprightOverride'));
+    assert.ok(overlaySrc.includes('rotate(90deg)'));
+    assert.equal(overlaySrc.includes('backdrop-blur'), false);
+
+    const step4Src = readRepoFile('src/components/steps/Step4Success.tsx');
+    assert.ok(step4Src.includes('onPokemonBallOpen'));
+    assert.ok(step4Src.includes('isRepeatSolveMode'));
+    assert.ok(/shouldRunExitReveal\s*=\s*isRepeatSolveMode\s*\|\|/.test(step4Src));
+    assert.equal(step4Src.includes('mapCelebrationCard'), false);
+    assert.equal(step4Src.includes('MAP COMPLETED!'), false);
+    assert.equal(step4Src.includes('MAP FRAGMENT FOUND'), false);
+    assert.equal(step4Src.includes('MAP CELEBRATION!'), false);
+
+    const dustOverlaySrc = readRepoFile('src/components/overlays/MapDustTransferOverlay.tsx');
+    assert.ok(dustOverlaySrc.includes('MAP_IMAGE_PATH'));
+    assert.ok(dustOverlaySrc.includes('<canvas'));
+    assert.ok(dustOverlaySrc.includes('pokeballStageRef'));
+    assert.ok(dustOverlaySrc.includes('locationCardRef'));
+    assert.ok(dustOverlaySrc.includes('SILVER_SPARKLE_PALETTE'));
+    assert.ok(dustOverlaySrc.includes('#ffffff'));
+    assert.ok(dustOverlaySrc.includes('orbRef'));
+    assert.ok(dustOverlaySrc.includes('onOrbAbsorb'));
+    assert.equal(/<div\b/.test(dustOverlaySrc), false);
+    assert.equal(/ctx\.lineTo\s*\(/.test(dustOverlaySrc), false);
+    assert.equal(/ctx\.stroke\s*\(/.test(dustOverlaySrc), false);
+
+    const adminMapSrc = readRepoFile('src/components/admin/AdminMapPanel.tsx');
+    assert.equal(/\bpuzzle\.level\b|L1_|L2_|L3_/.test(adminMapSrc), false);
+    assert.equal(/\+1/.test(adminMapSrc), false);
+    assert.ok(adminMapSrc.includes('adminSetMapConfig'));
+    assert.ok(adminMapSrc.includes('Global Map Partition'));
+    assert.ok(adminMapSrc.includes('computeMapTileRects'));
+
+    const adminDashboardSrc = readRepoFile('src/components/admin/AdminDashboard.tsx');
+    assert.ok(adminDashboardSrc.includes('AdminMapPanel'));
+    assert.ok(adminDashboardSrc.includes("id=\"tab-MAP\""));
+
+    const adminControlsSrc = readRepoFile('src/components/admin/AdminTeamControlsPanel.tsx');
+    assert.equal(adminControlsSrc.includes('Progressive Map Fragmentation'), false);
+
+    const creatorSrc = readRepoFile('src/components/admin/AdminCreatorPanel.tsx');
+    assert.equal(creatorSrc.includes('puzzleMapRewardSelect'), false);
+    assert.ok(creatorSrc.includes('puzzleRevealModeSelect'));
+    const revealModeSrc = readRepoFile('src/utils/revealMode.ts');
+    assert.ok(revealModeSrc.includes("'map_celebration'"));
+
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.ok(appSrc.includes('setMapOverlayOpen'));
+    assert.ok(appSrc.includes('canUseMapOrb'));
+    assert.ok(/canUseMapOrb\s*=[\s\S]*mapConfig\.enabled/.test(appSrc));
+    assert.ok(appSrc.includes('collectedMapPuzzles'));
+    assert.ok(appSrc.includes('MapOverlay'));
+    assert.ok(appSrc.includes('MapDustTransferOverlay'));
+    assert.ok(appSrc.includes('ballOpenStageElRef'));
+    assert.ok(appSrc.includes('locationCardElRef'));
+    assert.ok(appSrc.includes('isRepeatQrScan'));
+    assert.ok(appSrc.includes('is-orb-absorbing'));
+
+    const sql = readRepoFile('supabase/schema.sql');
+    assert.ok(sql.includes('map_reward TEXT'));
+    assert.ok(sql.includes('map_config JSONB'));
+    assert.ok(sql.includes('CREATE OR REPLACE FUNCTION public.admin_set_map_config('));
+    assert.ok(sql.includes('public.admin_set_map_config(TEXT, TEXT, BOOLEAN, INTEGER)'));
   },
 };
 

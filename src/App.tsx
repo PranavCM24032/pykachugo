@@ -8,6 +8,8 @@ import {
   playSound,
   prewarmCelebrationAudio,
   resumeBgmAfterLockdown,
+  speakWelcomeTeam,
+  subscribePokedexSpeaking,
   toggleBgm,
   toggleMute,
   stopAllCelebrationAudio,
@@ -19,6 +21,7 @@ import {
   clearActiveTeamSession,
   clearGameStateLocal,
   clearTeamDeviceLock,
+  computeGlobalTimerUnclampedRemainingMs,
   computeLocalUnlocked,
   deletePuzzleNotebookEntry,
   extractMissionLevelNumber,
@@ -59,7 +62,11 @@ import {
   puzzleGateMessage,
   puzzleHasHint,
   readCachedCatalogSummaries,
+  readLocalGlobalTimerConfig,
+  readLocalMapConfig,
   readLocalTabSwitchLimits,
+  readLocalTeamTimerOffset,
+  readLocalTeamTimerStart,
   recordPuzzleEventToDb,
   recordPuzzleSolveToDb,
   reportTeamTabSwitchBlock,
@@ -78,15 +85,20 @@ import {
   type TabSwitchLimitsConfig,
   standardizeString,
   startOutboxSyncLoop,
+  startTeamTimerInDb,
   submitAndSyncRegistration,
   subscribeAuthoritativeProgress,
+  subscribeGlobalTimerUpdates,
+  subscribeMapConfigUpdates,
   subscribeSyncStatus,
+  subscribeTeamTimerOffsetUpdates,
   TEAM_SESSION_REVOKED_EVENT,
-  updateTeamCurrentPuzzleInDb,
   verifyTeamStartCode,
   verifyPuzzleAnswer,
   verifyPuzzleStartCode,
   wipeAllLocalGameStorage,
+  writeLocalTeamTimerOffset,
+  writeLocalTeamTimerStart,
 } from './services/gameBackend';
 import {
   canUseExitForPuzzle,
@@ -95,11 +107,13 @@ import {
   isExitScoreEligible,
   resolveEffectiveRevealMode,
 } from './utils/revealMode';
-import { formatPoints } from './utils/formatPoints';
 import {
-  isEditableMobileInput,
-  scrollFocusedInputIntoView,
-} from './utils/mobileKeyboardPan';
+  computeMapUnlockState,
+  normalizeCollectedPuzzleIds,
+  resolveEffectiveMapReward,
+  type MapRewardEvent,
+} from './utils/mapProgress';
+import { formatPoints } from './utils/formatPoints';
 import {
   preloadGameAssets,
   preloadPuzzleFocusAssets,
@@ -108,7 +122,9 @@ import {
 import {
   HINT_SETTINGS,
   STORAGE_KEYS,
+  type GlobalTimerConfig,
   type LanguageCode,
+  type MapConfig,
   type MemeEntry,
   type Puzzle,
   type PuzzleSummary,
@@ -142,6 +158,14 @@ const Step2Scanner = lazy(() => loadStep2Scanner().then((m) => ({ default: m.Ste
 const StartCodeStep = lazy(() => loadStartCodeStep().then((m) => ({ default: m.StartCodeStep })));
 const Step3Puzzle = lazy(() => loadStep3Puzzle().then((m) => ({ default: m.Step3Puzzle })));
 const Step4Success = lazy(() => loadStep4Success().then((m) => ({ default: m.Step4Success })));
+const MapOverlay = lazy(() =>
+  import('./components/overlays/MapOverlay').then((m) => ({ default: m.MapOverlay }))
+);
+const MapDustTransferOverlay = lazy(() =>
+  import('./components/overlays/MapDustTransferOverlay').then((m) => ({
+    default: m.MapDustTransferOverlay,
+  }))
+);
 const PenaltyOverlay = lazy(() =>
   import('./components/overlays/PenaltyOverlay').then((m) => ({ default: m.PenaltyOverlay }))
 );
@@ -168,6 +192,14 @@ const STEP_ORDER: Record<StepId, number> = {
   3: 4,
   4: 5,
 };
+
+function formatGlobalTimerClock(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 
 function checkIsAdminRoute(): boolean {
   const path = window.location.pathname.toLowerCase().replace(/\/+$/, '');
@@ -382,11 +414,35 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   const [tabSwitchCount, setTabSwitchCount] = useState(0);
   const tabSwitchCountRef = useRef(0);
 
+  // Progressive Map Fragmentation State (strictly independent of level)
+  const [mapConfig, setMapConfig] = useState<MapConfig>(() => readLocalMapConfig());
+  const [collectedMapPuzzles, setCollectedMapPuzzles] = useState<number[]>([]);
+  const [mapCompleted, setMapCompleted] = useState(false);
+  const [lastMapRewardEvent, setLastMapRewardEvent] = useState<MapRewardEvent | null>(null);
+  const [mapOverlayOpen, setMapOverlayOpen] = useState(false);
+  const [newlyUnlockedMapIndices, setNewlyUnlockedMapIndices] = useState<number[]>([]);
+  const [hasUnseenMapUpdate, setHasUnseenMapUpdate] = useState(false);
+  const [ballOpenedMapRevealKey, setBallOpenedMapRevealKey] = useState<number | null>(null);
+  const ballOpenStageElRef = useRef<HTMLDivElement | null>(null);
+  const locationCardElRef = useRef<HTMLDivElement | null>(null);
+  const [completedDustRevealKey, setCompletedDustRevealKey] = useState<number | null>(null);
+  const [orbAbsorbPulse, setOrbAbsorbPulse] = useState(false);
+  const mapUnlockState = useMemo(
+    () =>
+      computeMapUnlockState({
+        mapConfig,
+        collectedPuzzleIds: collectedMapPuzzles,
+        mapCompleted,
+      }),
+    [mapConfig, collectedMapPuzzles, mapCompleted]
+  );
+
   // Active Puzzle (only active puzzle + immediate next cards loaded into RAM from IndexedDB)
   const [currentPuzzle, setCurrentPuzzle] = useState<Puzzle | null>(null);
   const [nextPuzzles, setNextPuzzles] = useState<Puzzle[]>([]);
   const [urlLockedPuzzle, setUrlLockedPuzzle] = useState<Puzzle | null>(null);
   const [lastSolveExit, setLastSolveExit] = useState(false);
+  const [lastSolveRepeat, setLastSolveRepeat] = useState(false);
   const [lastSolveRepeatPenaltyPoints, setLastSolveRepeatPenaltyPoints] = useState(0);
   const pendingDeepLinkRef = useRef<{ linkId: string; memeId: string; rawSlug: string } | null>(null);
   const scanPendingRef = useRef(false);
@@ -414,6 +470,34 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   );
   const tabSwitchLimitsRef = useRef<TabSwitchLimitsConfig>(tabSwitchLimits);
   tabSwitchLimitsRef.current = tabSwitchLimits;
+  const [globalTimerConfig, setGlobalTimerConfig] = useState<GlobalTimerConfig>(() =>
+    readLocalGlobalTimerConfig()
+  );
+  const globalTimerConfigRef = useRef<GlobalTimerConfig>(globalTimerConfig);
+  globalTimerConfigRef.current = globalTimerConfig;
+  const [globalTimerStartedAt, setGlobalTimerStartedAt] = useState<number | null>(null);
+  const globalTimerStartedAtRef = useRef<number | null>(null);
+  globalTimerStartedAtRef.current = globalTimerStartedAt;
+  const [teamTimerOffsetSeconds, setTeamTimerOffsetSeconds] = useState<number>(0);
+  const teamTimerOffsetSecondsRef = useRef<number>(0);
+  teamTimerOffsetSecondsRef.current = teamTimerOffsetSeconds;
+  const serverClockOffsetMsRef = useRef<number>(0);
+  const timerStartConfirmedKeyRef = useRef<string>('');
+  const syncServerClockOffset = useCallback((serverNowMs?: number | null) => {
+    if (typeof serverNowMs === 'number' && Number.isFinite(serverNowMs) && serverNowMs > 0) {
+      serverClockOffsetMsRef.current = Math.round(serverNowMs - Date.now());
+    }
+  }, []);
+  const getSynchronizedNowMs = useCallback(
+    () => Date.now() + serverClockOffsetMsRef.current,
+    []
+  );
+  const GLOBAL_TIMER_EXPIRY_GRACE_MS = 2000;
+  const [timerNowMs, setTimerNowMs] = useState<number>(() => Date.now());
+  const [isPokedexSpeaking, setIsPokedexSpeaking] = useState(false);
+  const [isGlobalTimerRestricted, setIsGlobalTimerRestricted] = useState(false);
+  const isGlobalTimerRestrictedRef = useRef(false);
+  isGlobalTimerRestrictedRef.current = isGlobalTimerRestricted;
   const finishSignOutRef = useRef<
     ((
       blockedMessage?: string,
@@ -443,6 +527,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
   // Step 4 Reveal
   const [revealKey, setRevealKey] = useState(0);
+  const revealKeyRef = useRef(0);
+  revealKeyRef.current = revealKey;
   const [screenGlow, setScreenGlow] = useState(false);
   const [screenGlitch, setScreenGlitch] = useState(false);
   const [wrongFxBurstKey, setWrongFxBurstKey] = useState(0);
@@ -488,9 +574,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   const screenGlowTimerRef = useRef<number | null>(null);
 
   // Hardware & DOM Refs
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const shellRef = useRef<HTMLDivElement | null>(null);
   const screenRef = useRef<HTMLDivElement | null>(null);
+  const orbRef = useRef<HTMLButtonElement | null>(null);
+  const orbAbsorbTimerRef = useRef<number | null>(null);
   const celebrationCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const powerTimerRef = useRef<number | null>(null);
   const powerLongPressedRef = useRef(false);
@@ -498,12 +584,39 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   const aux2Ref = useRef<HTMLDivElement | null>(null);
 
   const isLoggedIn = Boolean(currentTeamTid && currentTeamTid.trim() !== '');
+  const canUseMapOrb =
+    isLoggedIn && currentStep !== 0 && currentStep !== 1 && mapConfig.enabled;
   const teamKey = currentTeamTid ? currentTeamTid.trim().toUpperCase() : '';
   const currentTeamTidRef = useRef(currentTeamTid);
   currentTeamTidRef.current = currentTeamTid;
   const isRegSubmittingRef = useRef(isRegSubmitting);
   isRegSubmittingRef.current = isRegSubmitting;
   tabSwitchCountRef.current = tabSwitchCount;
+
+  useEffect(() => {
+    if (!canUseMapOrb) {
+      setMapOverlayOpen(false);
+      setHasUnseenMapUpdate(false);
+      setNewlyUnlockedMapIndices([]);
+    }
+  }, [canUseMapOrb]);
+
+  useEffect(() => {
+    if (currentStep !== 4) {
+      setBallOpenedMapRevealKey(null);
+      ballOpenStageElRef.current = null;
+      locationCardElRef.current = null;
+      setCompletedDustRevealKey(null);
+    }
+  }, [currentStep]);
+
+  useEffect(() => {
+    return () => {
+      if (orbAbsorbTimerRef.current !== null) {
+        window.clearTimeout(orbAbsorbTimerRef.current);
+      }
+    };
+  }, []);
 
   const solvedSet = useMemo(() => new Set<number>(solvedIds.map(Number)), [solvedIds]);
   const unlockedSet = useMemo(() => new Set<number>(unlockedIds.map(Number)), [unlockedIds]);
@@ -569,6 +682,51 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     []
   );
 
+  const lastServerStatusCheckAtRef = useRef<number>(0);
+
+  const applyServerEpochAdvance = useCallback(
+    (nextEpoch: number) => {
+      if (!Number.isFinite(nextEpoch) || nextEpoch <= epoch) return;
+      wipeAllLocalGameStorage(nextEpoch);
+      timerStartConfirmedKeyRef.current = '';
+      globalTimerStartedAtRef.current = null;
+      setGlobalTimerStartedAt(null);
+      teamTimerOffsetSecondsRef.current = 0;
+      setTeamTimerOffsetSeconds(0);
+      setEpoch(nextEpoch);
+      setScore(0);
+      setSolvedIds([]);
+      setUnlockedIds(computeLocalUnlocked(puzzleSummariesRef.current, []));
+      setHintsUsedIds([]);
+      setTabSwitchCount(0);
+      setCollectedMapPuzzles([]);
+      setMapCompleted(false);
+      setLastMapRewardEvent(null);
+      setMapOverlayOpen(false);
+      setNewlyUnlockedMapIndices([]);
+      setHasUnseenMapUpdate(false);
+      setCurrentPuzzle(null);
+      setNextPuzzles([]);
+      setUrlLockedPuzzle(null);
+      showToast('New game started!', 'info');
+      void retrieveAndCacheStarterPackOnLogin({
+        tid: currentTeamTid || 'GUEST',
+        sessionId,
+        epoch: nextEpoch,
+        forceRefresh: true,
+      })
+        .then((res) => {
+          if (res.summaries.length > 0) {
+            setPuzzleSummaries(res.summaries);
+            catalogVersionRef.current = res.catalogVersion;
+            setUnlockedIds(computeLocalUnlocked(res.summaries, []));
+          }
+        })
+        .catch(() => {});
+    },
+    [epoch, currentTeamTid, sessionId, showToast]
+  );
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
@@ -581,6 +739,11 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   // Subscribe to Tier 2 outbox state for safe unload guard
   useEffect(() => {
     return subscribeSyncStatus(setSyncSummary);
+  }, []);
+
+  // Glow the blue Pokédex lens/speaker orb whenever Dexter speaks
+  useEffect(() => {
+    return subscribePokedexSpeaking(setIsPokedexSpeaking);
   }, []);
 
   const clearSyncBarTimers = useCallback(() => {
@@ -670,38 +833,64 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         unlocked: prog.unlocked,
         hintsUsed: prog.hintsUsed,
       });
+      if (prog.gameplayState) {
+        const authMapIds = normalizeCollectedPuzzleIds(prog.gameplayState.collectedMapPuzzles);
+        if (authMapIds.length > 0) {
+          setCollectedMapPuzzles((prev) =>
+            Array.from(new Set([...prev, ...authMapIds])).sort((a, b) => a - b)
+          );
+        }
+        if (prog.gameplayState.mapCompleted) {
+          setMapCompleted(true);
+        }
+      }
     });
   }, [booted, epoch]);
 
-  // Re-warm UI assets and celebration audio automatically if device reconnects online
+  // Re-warm UI assets and celebration audio automatically if device reconnects online (staggered to avoid 300-device bursts)
   useEffect(() => {
     if (!booted) return;
+    let reconnectJitterTimer: number | null = null;
     const handleReconnect = () => {
-      preloadGameAssets([], config);
+      preloadGameAssets(config);
       if (currentPuzzle) {
         const nextTargets = (currentPuzzle.nextPuzzleId || [])
           .map((nid) => puzzleSummaries.find((s) => Number(s.id) === Number(nid)))
           .filter((s): s is PuzzleSummary => Boolean(s));
         preloadPuzzleFocusAssets(currentPuzzle, nextTargets);
       }
-      if (isLoggedIn) {
-        void hydrateMissingTrackPoolsForScan({
-          epoch,
-          tid: currentTeamTid || 'GUEST',
-          sessionId,
-          catalogVersion: catalogVersionRef.current,
-          solvedIds,
-          unlockedIds,
-        })
-          .then((updated) => {
-            if (updated.length > 0) setPuzzleSummaries(updated);
-          })
-          .catch(() => {});
-      }
       prewarmCelebrationAudio();
+      if (isLoggedIn) {
+        if (reconnectJitterTimer !== null) {
+          window.clearTimeout(reconnectJitterTimer);
+        }
+        const jitterMs = 200 + Math.floor(Math.random() * 1400);
+        reconnectJitterTimer = window.setTimeout(() => {
+          reconnectJitterTimer = null;
+          if (!isBrowserOnline()) return;
+          void hydrateMissingTrackPoolsForScan({
+            epoch,
+            tid: currentTeamTid || 'GUEST',
+            sessionId,
+            catalogVersion: catalogVersionRef.current,
+            solvedIds,
+            unlockedIds,
+          })
+            .then((updated) => {
+              if (updated.length > 0) setPuzzleSummaries(updated);
+            })
+            .catch(() => {});
+        }, jitterMs);
+      }
     };
     window.addEventListener('online', handleReconnect);
-    return () => window.removeEventListener('online', handleReconnect);
+    return () => {
+      window.removeEventListener('online', handleReconnect);
+      if (reconnectJitterTimer !== null) {
+        window.clearTimeout(reconnectJitterTimer);
+        reconnectJitterTimer = null;
+      }
+    };
   }, [
     booted,
     puzzleSummaries,
@@ -739,6 +928,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       tabSwitchCount,
       currentPuzzleId: currentPuzzle ? currentPuzzle.id : null,
       lastSolveExit,
+      lastSolveRepeat,
       lastSolveRepeatPenaltyPoints,
       revealKey,
       penaltyVisible,
@@ -747,6 +937,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       penaltyRingIteration,
       penaltyResetCount,
       activeRepeatAnchor: repeatEntryDeductedRef.current,
+      globalTimerStartedAt,
+      collectedMapPuzzles,
+      mapCompleted,
     };
     saveGameStateLocal(snapshot);
     return snapshot;
@@ -762,12 +955,16 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     tabSwitchCount,
     currentPuzzle,
     lastSolveExit,
+    lastSolveRepeat,
     lastSolveRepeatPenaltyPoints,
     revealKey,
     penaltyVisible,
     penaltyTotalSeconds,
     penaltyRingIteration,
     penaltyResetCount,
+    globalTimerStartedAt,
+    collectedMapPuzzles,
+    mapCompleted,
   ]);
 
   // Persist active reveal, notebook, and penalty state locally + to backend (deduplicated so identical snapshots never double-call Supabase).
@@ -790,6 +987,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       hintsUsedIds.length,
       tabSwitchCount,
       lastSolveExit ? 1 : 0,
+      lastSolveRepeat ? 1 : 0,
       lastSolveRepeatPenaltyPoints,
       revealKey,
       penaltyVisible ? 1 : 0,
@@ -797,6 +995,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       penaltyResetCount,
       immediate ? penaltyBucketSec : penaltyVisible ? 'p' : '0',
       repeatEntryDeductedRef.current?.anchorId || '',
+      globalTimerStartedAt ?? 0,
+      collectedMapPuzzles.length,
+      mapCompleted ? 1 : 0,
     ].join('|');
 
     if (!immediate && sig === lastRemoteSaveSigRef.current) return;
@@ -832,9 +1033,13 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             }
           : null,
         lastSolveExit,
+        lastSolveRepeat,
         lastSolveRepeatPenaltyPoints,
         revealKey,
         activeRepeatAnchor: repeatEntryDeductedRef.current,
+        ...(globalTimerStartedAt ? { globalTimerStartedAt } : {}),
+        collectedMapPuzzles,
+        mapCompleted,
         updatedAtClient: Date.now(),
       },
       immediate,
@@ -852,17 +1057,200 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     unlockedIds,
     hintsUsedIds,
     lastSolveExit,
+    lastSolveRepeat,
     lastSolveRepeatPenaltyPoints,
     revealKey,
     penaltyVisible,
     penaltyTotalSeconds,
     penaltyRingIteration,
     penaltyResetCount,
+    globalTimerStartedAt,
+    collectedMapPuzzles,
+    mapCompleted,
   ]);
 
   useEffect(() => {
     persistGameStateSnapshot(false);
   }, [persistGameStateSnapshot]);
+
+  // Subscribe to live Admin Global Timer updates (Supabase Realtime + BroadcastChannel + localStorage)
+  useEffect(() => {
+    return subscribeGlobalTimerUpdates((nextCfg) => {
+      setGlobalTimerConfig(nextCfg);
+      setTimerNowMs(getSynchronizedNowMs());
+    });
+  }, [getSynchronizedNowMs]);
+
+  // Subscribe to live Admin Progressive Map Configuration updates
+  useEffect(() => {
+    return subscribeMapConfigUpdates((nextCfg) => {
+      setMapConfig(nextCfg);
+    });
+  }, []);
+
+  // Subscribe to per-team extra/deducted timer adjustments (local tabs & cross-device block poll)
+  useEffect(() => {
+    if (!booted || !isLoggedIn || !currentTeamTid) return;
+    return subscribeTeamTimerOffsetUpdates(currentTeamTid, epoch, (nextOffset) => {
+      teamTimerOffsetSecondsRef.current = nextOffset;
+      setTeamTimerOffsetSeconds(nextOffset);
+      setTimerNowMs(getSynchronizedNowMs());
+    });
+  }, [booted, isLoggedIn, currentTeamTid, epoch, getSynchronizedNowMs]);
+
+  // Tick global reverse countdown smoothly while enabled and active for this team (never pauses)
+  useEffect(() => {
+    if (!globalTimerConfig.enabled || globalTimerStartedAt === null) return;
+    setTimerNowMs(getSynchronizedNowMs());
+    const id = window.setInterval(() => {
+      setTimerNowMs(getSynchronizedNowMs());
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [globalTimerConfig.enabled, globalTimerStartedAt, getSynchronizedNowMs]);
+
+  // Start the irreversible reverse timer on the team's first Terminal entry (Step 3) and anchor it in DB immediately
+  useEffect(() => {
+    if (!booted || !isLoggedIn || !currentTeamTid) return;
+    const cleanTid = currentTeamTid.trim().toUpperCase();
+    const confirmKey = `${cleanTid}:${epoch}`;
+
+    const syncTimerStartToServer = (candidateStartMs: number) => {
+      if (!isBrowserOnline() || timerStartConfirmedKeyRef.current === confirmKey) return;
+      void startTeamTimerInDb({
+        tid: cleanTid,
+        sessionId,
+        startedAtMs: candidateStartMs,
+        epoch,
+      }).then((res) => {
+        if (currentTeamTidRef.current.trim().toUpperCase() !== cleanTid) return;
+        syncServerClockOffset(res.serverNowMs);
+        if (res.timerOffsetSeconds !== undefined) {
+          teamTimerOffsetSecondsRef.current = res.timerOffsetSeconds;
+          setTeamTimerOffsetSeconds(res.timerOffsetSeconds);
+        }
+        if (res.timerStartedAt !== null && res.timerStartedAt > 0) {
+          setGlobalTimerStartedAt((prev) => {
+            const next = prev && prev > 0 ? Math.min(prev, res.timerStartedAt!) : res.timerStartedAt!;
+            globalTimerStartedAtRef.current = next;
+            return next;
+          });
+        }
+        if (res.ok) {
+          timerStartConfirmedKeyRef.current = confirmKey;
+        }
+      });
+    };
+
+    if (globalTimerStartedAt === null) {
+      const localStart = readLocalTeamTimerStart(cleanTid, epoch);
+      if (localStart !== null) {
+        globalTimerStartedAtRef.current = localStart;
+        setGlobalTimerStartedAt(localStart);
+        const localOffset = readLocalTeamTimerOffset(cleanTid, epoch);
+        teamTimerOffsetSecondsRef.current = localOffset;
+        setTeamTimerOffsetSeconds(localOffset);
+        syncTimerStartToServer(localStart);
+        return;
+      }
+      if (currentStep === 3 && globalTimerConfig.enabled) {
+        const now = Math.max(1, Math.floor(getSynchronizedNowMs()));
+        writeLocalTeamTimerStart(cleanTid, epoch, now);
+        globalTimerStartedAtRef.current = now;
+        setGlobalTimerStartedAt(now);
+        setTimerNowMs(now);
+        syncTimerStartToServer(now);
+      }
+      return;
+    }
+
+    if (globalTimerConfig.enabled && timerStartConfirmedKeyRef.current !== confirmKey) {
+      syncTimerStartToServer(globalTimerStartedAt);
+    }
+
+    let onlineTimerAnchorJitter: number | null = null;
+    const handleOnlineTimerAnchor = () => {
+      if (
+        globalTimerStartedAtRef.current !== null &&
+        globalTimerConfigRef.current.enabled &&
+        timerStartConfirmedKeyRef.current !== confirmKey
+      ) {
+        if (onlineTimerAnchorJitter !== null) {
+          window.clearTimeout(onlineTimerAnchorJitter);
+        }
+        const jitterMs = 200 + Math.floor(Math.random() * 1400);
+        onlineTimerAnchorJitter = window.setTimeout(() => {
+          onlineTimerAnchorJitter = null;
+          if (
+            globalTimerStartedAtRef.current !== null &&
+            globalTimerConfigRef.current.enabled &&
+            timerStartConfirmedKeyRef.current !== confirmKey
+          ) {
+            syncTimerStartToServer(globalTimerStartedAtRef.current);
+          }
+        }, jitterMs);
+      }
+    };
+    window.addEventListener('online', handleOnlineTimerAnchor);
+    return () => {
+      window.removeEventListener('online', handleOnlineTimerAnchor);
+      if (onlineTimerAnchorJitter !== null) {
+        window.clearTimeout(onlineTimerAnchorJitter);
+        onlineTimerAnchorJitter = null;
+      }
+    };
+  }, [
+    booted,
+    isLoggedIn,
+    currentTeamTid,
+    epoch,
+    sessionId,
+    currentStep,
+    globalTimerConfig.enabled,
+    globalTimerStartedAt,
+    getSynchronizedNowMs,
+    syncServerClockOffset,
+  ]);
+
+  const timerUnclampedMs = computeGlobalTimerUnclampedRemainingMs(
+    globalTimerConfig,
+    globalTimerStartedAt,
+    timerNowMs,
+    teamTimerOffsetSeconds
+  );
+  const timerRemainingMs =
+    timerUnclampedMs === null ? null : Math.max(0, timerUnclampedMs);
+  const isGlobalTimerRunning = Boolean(
+    globalTimerConfig.enabled && globalTimerStartedAt !== null
+  );
+  const isGlobalTimerExpired = Boolean(
+    isGlobalTimerRunning && timerRemainingMs !== null && timerRemainingMs <= 0
+  );
+  useEffect(() => {
+    if (!booted || !isLoggedIn || !isGlobalTimerExpired) {
+      isGlobalTimerRestrictedRef.current = false;
+      setIsGlobalTimerRestricted(false);
+      return;
+    }
+    const delayId = window.setTimeout(() => {
+      isGlobalTimerRestrictedRef.current = true;
+      setIsGlobalTimerRestricted(true);
+    }, GLOBAL_TIMER_EXPIRY_GRACE_MS);
+    return () => {
+      window.clearTimeout(delayId);
+    };
+  }, [booted, isLoggedIn, isGlobalTimerExpired]);
+  const timerRemainingSeconds =
+    timerRemainingMs !== null ? Math.ceil(timerRemainingMs / 1000) : 0;
+  const globalTimerDisplayText = !globalTimerConfig.enabled
+    ? '00:00:00'
+    : formatGlobalTimerClock(timerRemainingSeconds);
+  const timerBezelStatusClass = !globalTimerConfig.enabled
+    ? 'is-idle'
+    : isGlobalTimerExpired
+      ? 'is-expired'
+      : isGlobalTimerRunning && timerRemainingSeconds <= 60
+        ? 'is-warning'
+        : '';
 
   // Flush cached gameplay state & outbox immediately when user hides tab or leaves mid-game
   useEffect(() => {
@@ -1027,6 +1415,11 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                     !currentTeamTidRef.current
                   ) {
                     wipeAllLocalGameStorage(res.epoch);
+                    timerStartConfirmedKeyRef.current = '';
+                    globalTimerStartedAtRef.current = null;
+                    setGlobalTimerStartedAt(null);
+                    teamTimerOffsetSecondsRef.current = 0;
+                    setTeamTimerOffsetSeconds(0);
                     setCurrentTeam('');
                     setCurrentTeamTid('');
                     setCurrentMissionLevel('');
@@ -1035,6 +1428,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                     setUnlockedIds(computeLocalUnlocked(res.summaries, []));
                     setHintsUsedIds([]);
                     setTabSwitchCount(0);
+                    setCollectedMapPuzzles([]);
+                    setMapCompleted(false);
+                    setLastMapRewardEvent(null);
+                    setMapOverlayOpen(false);
+                    setNewlyUnlockedMapIndices([]);
+                    setHasUnseenMapUpdate(false);
                     setCurrentPuzzle(null);
                     setNextPuzzles([]);
                     setUrlLockedPuzzle(null);
@@ -1075,7 +1474,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
         const schedulePreload = () => {
           void loadStep2Scanner();
-          preloadGameAssets(effectiveCatalog && loadedSummaries.length > 0 ? loadedSummaries : [], config);
+          preloadGameAssets(config);
         };
         if (typeof window.requestIdleCallback === 'function') {
           window.requestIdleCallback(schedulePreload, { timeout: 1000 });
@@ -1202,6 +1601,11 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                 const activeSummaries =
                   puzzleSummariesRef.current.length > 0 ? puzzleSummariesRef.current : loadedSummaries;
                 wipeAllLocalGameStorage(newEpoch);
+                timerStartConfirmedKeyRef.current = '';
+                globalTimerStartedAtRef.current = null;
+                setGlobalTimerStartedAt(null);
+                teamTimerOffsetSecondsRef.current = 0;
+                setTeamTimerOffsetSeconds(0);
                 setEpoch(newEpoch);
                 scoreRef.current = 0;
                 setScore(0);
@@ -1209,6 +1613,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                 setUnlockedIds(computeLocalUnlocked(activeSummaries, []));
                 setHintsUsedIds([]);
                 setTabSwitchCount(0);
+                setCollectedMapPuzzles([]);
+                setMapCompleted(false);
+                setLastMapRewardEvent(null);
+                setMapOverlayOpen(false);
+                setNewlyUnlockedMapIndices([]);
+                setHasUnseenMapUpdate(false);
                 setCurrentPuzzle(null);
                 setNextPuzzles([]);
                 setUrlLockedPuzzle(null);
@@ -1230,6 +1640,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                   .catch(() => {});
                 return;
               }
+              syncServerClockOffset(lateRestore.serverNowMs);
               if (!lateRestore.found || !lateRestore.teamProgress || lateRestore.epoch !== activeBootEpoch) {
                 return;
               }
@@ -1239,6 +1650,24 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
               }
               if (lp.starterKeyDigest) {
                 starterKeyDigestRef.current = lp.starterKeyDigest;
+              }
+              const lateTimerStartRaw = Number(
+                lp.timerStartedAt ?? lp.gameplayState?.globalTimerStartedAt ?? 0
+              );
+              if (Number.isFinite(lateTimerStartRaw) && lateTimerStartRaw > 0) {
+                const cleanLateStart = Math.floor(lateTimerStartRaw);
+                writeLocalTeamTimerStart(tid, activeBootEpoch, cleanLateStart);
+                setGlobalTimerStartedAt((prev) => {
+                  const next = prev && prev > 0 ? Math.min(prev, cleanLateStart) : cleanLateStart;
+                  globalTimerStartedAtRef.current = next;
+                  return next;
+                });
+                timerStartConfirmedKeyRef.current = `${tid}:${activeBootEpoch}`;
+              }
+              if (lp.timerOffsetSeconds !== undefined) {
+                writeLocalTeamTimerOffset(tid, activeBootEpoch, lp.timerOffsetSeconds);
+                teamTimerOffsetSecondsRef.current = lp.timerOffsetSeconds;
+                setTeamTimerOffsetSeconds(lp.timerOffsetSeconds);
               }
               const hasPendingLocal = await hasPendingPointMutationsIdb(tid, activeBootEpoch);
               if (cancelled || isRegSubmittingRef.current || currentTeamTidRef.current.trim().toUpperCase() !== tid) {
@@ -1267,6 +1696,15 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
               setUnlockedIds(mergedUnlocked);
               setHintsUsedIds(mergedHints);
               setTabSwitchCount((prev) => Math.max(prev, Number(lp.tabSwitches || 0)));
+              const lateMapIds = normalizeCollectedPuzzleIds(lp.gameplayState?.collectedMapPuzzles);
+              if (lateMapIds.length > 0) {
+                setCollectedMapPuzzles((prev) =>
+                  Array.from(new Set([...prev, ...lateMapIds])).sort((a, b) => a - b)
+                );
+              }
+              if (lp.gameplayState?.mapCompleted) {
+                setMapCompleted(true);
+              }
               saveTeamScoreStateLocal(tid, {
                 score: mergedScore,
                 solved: mergedSolved,
@@ -1287,6 +1725,15 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           const restoredHints = remoteProg
             ? Array.from(new Set([...localScoreState.hintsUsed, ...remoteProg.hintsUsed])).sort((a, b) => a - b)
             : localScoreState.hintsUsed;
+          const restoredCollectedMap = Array.from(
+            new Set([
+              ...normalizeCollectedPuzzleIds(savedState.collectedMapPuzzles),
+              ...normalizeCollectedPuzzleIds(remoteProg?.gameplayState?.collectedMapPuzzles),
+            ])
+          ).sort((a, b) => a - b);
+          const restoredMapDone = Boolean(
+            savedState.mapCompleted || remoteProg?.gameplayState?.mapCompleted
+          );
           const hasQueuedBootPoints = remoteProg
             ? await hasPendingPointMutationsIdb(tid, activeBootEpoch)
             : false;
@@ -1330,13 +1777,62 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                 : savedState.currentPuzzleId
                   ? Number(savedState.currentPuzzleId)
                   : null;
+          syncServerClockOffset(remoteRestore?.serverNowMs);
           const remoteGameplay = remoteProg?.gameplayState;
+          const localBootTimerStart = readLocalTeamTimerStart(tid, activeBootEpoch);
+          const remoteBootTimerStartRaw = Number(
+            remoteProg?.timerStartedAt ??
+              remoteGameplay?.globalTimerStartedAt ??
+              savedState.globalTimerStartedAt ??
+              0
+          );
+          const remoteBootTimerStart =
+            Number.isFinite(remoteBootTimerStartRaw) && remoteBootTimerStartRaw > 0
+              ? Math.floor(remoteBootTimerStartRaw)
+              : null;
+          const bootStartCandidates = [localBootTimerStart, remoteBootTimerStart].filter(
+            (v): v is number => v !== null && v > 0
+          );
+          const effectiveBootTimerStart =
+            bootStartCandidates.length > 0 ? Math.min(...bootStartCandidates) : null;
+          if (effectiveBootTimerStart !== null) {
+            writeLocalTeamTimerStart(tid, activeBootEpoch, effectiveBootTimerStart);
+          }
+          if (remoteProg?.timerStartedAt && remoteProg.timerStartedAt > 0) {
+            timerStartConfirmedKeyRef.current = `${tid}:${activeBootEpoch}`;
+          }
+          const effectiveBootTimerOffset =
+            remoteProg?.timerOffsetSeconds ?? readLocalTeamTimerOffset(tid, activeBootEpoch);
+          writeLocalTeamTimerOffset(tid, activeBootEpoch, effectiveBootTimerOffset);
+          teamTimerOffsetSecondsRef.current = effectiveBootTimerOffset;
+          setTeamTimerOffsetSeconds(effectiveBootTimerOffset);
+          globalTimerStartedAtRef.current = effectiveBootTimerStart;
+          setGlobalTimerStartedAt(effectiveBootTimerStart);
+          const bootTimerCfg = readLocalGlobalTimerConfig();
+          const bootTimerUnclampedRem = computeGlobalTimerUnclampedRemainingMs(
+            bootTimerCfg,
+            effectiveBootTimerStart,
+            Date.now() + serverClockOffsetMsRef.current,
+            effectiveBootTimerOffset
+          );
+          const isBootTimerExpired = Boolean(
+            bootTimerCfg.enabled &&
+              effectiveBootTimerStart !== null &&
+              bootTimerUnclampedRem !== null &&
+              bootTimerUnclampedRem <= -GLOBAL_TIMER_EXPIRY_GRACE_MS
+          );
           const effectiveLastSolveExit =
             effectiveStep === 4 &&
             (remoteGameplay?.lastSolveExit === true || savedState.lastSolveExit === true);
           const effectiveRepeatPenalty = Number(
             remoteGameplay?.lastSolveRepeatPenaltyPoints ?? savedState.lastSolveRepeatPenaltyPoints ?? 0
           );
+          const effectiveLastSolveRepeat =
+            effectiveStep === 4 &&
+            !effectiveLastSolveExit &&
+            (remoteGameplay?.lastSolveRepeat === true ||
+              savedState.lastSolveRepeat === true ||
+              effectiveRepeatPenalty > 0);
           const effectiveRevealKey = Number(
             remoteGameplay?.revealKey ?? savedState.revealKey ?? 0
           );
@@ -1366,6 +1862,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           setSolvedIds(restoredSolved);
           setUnlockedIds(restoredUnlocked);
           setHintsUsedIds(restoredHints);
+          setCollectedMapPuzzles(restoredCollectedMap);
+          setMapCompleted(restoredMapDone);
           saveTeamScoreStateLocal(tid, {
             score: restoredScore,
             solved: restoredSolved,
@@ -1373,6 +1871,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             hintsUsed: restoredHints,
           });
           setLastSolveExit(effectiveLastSolveExit);
+          setLastSolveRepeat(effectiveLastSolveRepeat);
           setLastSolveRepeatPenaltyPoints(
             effectiveStep === 4 && Number.isFinite(effectiveRepeatPenalty)
               ? Math.max(0, effectiveRepeatPenalty)
@@ -1464,12 +1963,54 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             if (cancelled) return;
             pendingDeepLinkRef.current = null;
             if (deepPuzzle) {
+              if (isBootTimerExpired) {
+                showToast('Time is over', 'error');
+                playSound('error');
+                setCurrentStep(2);
+                return;
+              }
               const solvedS = new Set<number>(restoredSolved.map(Number));
               const unlockedS = new Set<number>([
                 ...restoredUnlocked.map(Number),
                 ...computeLocalUnlocked(bootSummaries, restoredSolved),
               ]);
               if (isPuzzleAllowed(deepPuzzle, solvedS, unlockedS, bootSummaries)) {
+                const isRepeatDeepLink = solvedS.has(Number(deepPuzzle.id));
+                if (isRepeatDeepLink) {
+                  await Promise.race([
+                    Promise.all([
+                      loadStep4Success(),
+                      deepPuzzle.pokemonId
+                        ? preloadSingleImageAsync(getPokemonArtworkUrl(deepPuzzle.pokemonId), 1800)
+                        : Promise.resolve(null),
+                    ]),
+                    new Promise<void>((resolve) => window.setTimeout(resolve, 1800)),
+                  ]);
+                  if (cancelled) return;
+                  activatePuzzle(deepPuzzle, restoredMission, {
+                    tidOverride: tid,
+                    teamNameOverride: remoteProg?.teamName || savedState.currentTeam || tid,
+                    languageOverride: restoredLanguage,
+                    sessionIdOverride: restoredSessionId,
+                    epochOverride: activeBootEpoch,
+                    scoreOverride: restoredScore,
+                    solvedOverride: restoredSolved,
+                    unlockedOverride: restoredUnlocked,
+                    hintsUsedOverride: restoredHints,
+                  });
+                  repeatEntryDeductedRef.current = null;
+                  deletePuzzleNotebookEntry(tid, Number(deepPuzzle.id));
+                  const repeatPen = Math.round(Math.max(0, Number(deepPuzzle.points || 0)) * 100) / 100;
+                  const nextRevealKey = revealKeyRef.current + 1;
+                  setLastSolveExit(false);
+                  setLastSolveRepeat(true);
+                  setLastSolveRepeatPenaltyPoints(repeatPen);
+                  setRevealKey(nextRevealKey);
+                  playSound('penalty', 0.3);
+                  playSound('hologram');
+                  setCurrentStep(4);
+                  return;
+                }
                 if (isStartingPuzzle(deepPuzzle)) {
                   setUrlLockedPuzzle(deepPuzzle);
                   setCurrentStep('startcode');
@@ -1521,9 +2062,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           }
 
           // Persistence restores ONLY when the trainer left while in the Terminal (Step 3),
-          // always returning to Terminal WITH the Officer Jenny penalty screen.
+          // always returning to Terminal WITH the Officer Jenny penalty screen (unless global timer expired).
           // Leaving from QR (Step 2), startcode, or Pokémon Reveal (Step 4) always returns cleanly to QR (Step 2).
-          if (effectiveStep === 3 && effectivePuzzleId) {
+          if (effectiveStep === 3 && effectivePuzzleId && !isBootTimerExpired) {
             let restoredPuzzle = await getCachedPuzzleById(
               activeBootEpoch,
               Number(effectivePuzzleId)
@@ -1627,6 +2168,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             setUrlLockedPuzzle(null);
             setLastSolveExit(false);
             setLastSolveRepeatPenaltyPoints(0);
+            if (isBootTimerExpired && (effectiveStep === 3 || effectiveStep === 'startcode')) {
+              isGlobalTimerRestrictedRef.current = true;
+              setIsGlobalTimerRestricted(true);
+              showToast('Time is over', 'error');
+              playSound('error');
+            }
             setCurrentStep(2);
             if (restoredSolved.length > 0 || restoredUnlocked.length > 0) {
               void hydrateMissingTrackPoolsForScan({
@@ -1718,13 +2265,17 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     if (currentStep !== 3) return;
     const mode = resolveEffectiveRevealMode(currentPuzzle);
     const needsCelebrationAudio =
-      Boolean(currentPuzzle) && (mode === 'end_celebration' || mode === 'mini_celebration');
+      Boolean(currentPuzzle) &&
+      (mode === 'end_celebration' || mode === 'mini_celebration' || mode === 'map_celebration');
     const schedule =
       typeof window.requestIdleCallback === 'function'
         ? (cb: () => void) => window.requestIdleCallback(cb, { timeout: 250 })
         : (cb: () => void) => window.setTimeout(cb, 80);
     const id = schedule(() => {
       void loadStep4Success();
+      if (mapConfig.enabled) {
+        void import('./components/overlays/MapDustTransferOverlay');
+      }
       if (needsCelebrationAudio) prewarmCelebrationAudio();
     });
     return () => {
@@ -1790,6 +2341,28 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       clearPenalty();
     }
   }, [currentStep, cleanupHintSystem, clearPenalty]);
+
+  // Global Countdown Time-Over Enforcement (after 2s grace delay):
+  // - If player is in Terminal (Step 3) or Start Code ('startcode'), fall back to QR Scanner (Step 2) with "Time is over".
+  // - If player is on Pokemon Reveal (Step 4), allow them to stay on Step 4 until they move forward to Step 2.
+  useEffect(() => {
+    if (!booted || !isLoggedIn || !isGlobalTimerRestricted) return;
+    if (currentStep !== 3 && currentStep !== 'startcode') return;
+
+    cleanupHintSystem();
+    clearPenalty();
+    answerLockedRef.current = false;
+    repeatEntryDeductedRef.current = null;
+    setUnlockCode('');
+    setUnlockFeedback(null);
+    setUrlLockedPuzzle(null);
+    setCurrentPuzzle(null);
+    setNextPuzzles([]);
+    setAnswerValue('');
+    setCurrentStep(2);
+    playSound('error');
+    showToast('Time is over', 'error');
+  }, [booted, isLoggedIn, isGlobalTimerRestricted, currentStep, cleanupHintSystem, clearPenalty, showToast]);
 
   const recordTabSwitchPenalty = useCallback(() => {
     const nextTabs = tabSwitchCountRef.current + 1;
@@ -2337,7 +2910,10 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       setPuzzleStartMs(Date.now());
       setAnswerValue('');
       setLastSolveExit(false);
+      setLastSolveRepeat(false);
       setLastSolveRepeatPenaltyPoints(0);
+      setLastMapRewardEvent(null);
+      setNewlyUnlockedMapIndices([]);
       answerLockedRef.current = false;
       repeatEntryDeductedRef.current = null;
 
@@ -2444,12 +3020,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         }
       }
 
-      const alreadyUpdatedCurrentPuzzle = Boolean(isAlreadySolved && repeatPenalty > 0 && !opts?.isRestore && activeTid);
       if (activeKey) {
         notepadStartLocal(activeKey, puzzle);
-        if (!alreadyUpdatedCurrentPuzzle) {
-          void updateTeamCurrentPuzzleInDb(activeKey, puzzle.id);
-        }
       }
 
       window.requestAnimationFrame(() => {
@@ -2589,7 +3161,14 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       }
 
       const resolvedTid = String(auth.team.tid || '').trim().toUpperCase();
+      syncServerClockOffset(auth.team.serverNowMs);
       let serverZeroedTabSwitches = false;
+      if (auth.team.globalTimer) {
+        setGlobalTimerConfig(auth.team.globalTimer);
+      }
+      if (auth.team.mapConfig) {
+        setMapConfig(auth.team.mapConfig);
+      }
       if (auth.team.tabSwitchLimits) {
         setTabSwitchLimits(auth.team.tabSwitchLimits);
         if (auth.team.tabSwitches === 0) {
@@ -2603,7 +3182,10 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           String(auth.team.sessionId || '').trim() || loginSessionId
         );
         if (loginToken !== loginSyncTokenRef.current) return;
+        syncServerClockOffset(blockCheck.serverNowMs);
         setTabSwitchLimits(blockCheck.tabSwitchLimits);
+        setGlobalTimerConfig(blockCheck.globalTimer);
+        setMapConfig(blockCheck.mapConfig);
         if (blockCheck.isBlocked) {
           resetSyncBar();
           clearActiveTeamSession(resolvedTid);
@@ -2663,6 +3245,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           unlocked: number[];
           hintsUsed: number[];
           tabSwitches: number;
+          collectedMapPuzzles?: number[];
+          mapCompleted?: boolean;
         }
       ) => {
         try {
@@ -2680,6 +3264,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         setUnlockedIds(progress.unlocked);
         setHintsUsedIds(progress.hintsUsed);
         setTabSwitchCount(progress.tabSwitches);
+        setCollectedMapPuzzles(progress.collectedMapPuzzles || []);
+        setMapCompleted(Boolean(progress.mapCompleted));
       };
 
       const hasCachedCatalogLocally = puzzleSummariesRef.current.length > 0;
@@ -2735,12 +3321,23 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           if (loginToken !== loginSyncTokenRef.current || !lateCatalog) return;
           if (lateCatalog.epoch > Math.max(epoch, regResult.epoch)) {
             wipeAllLocalGameStorage(lateCatalog.epoch);
+            timerStartConfirmedKeyRef.current = '';
+            globalTimerStartedAtRef.current = null;
+            setGlobalTimerStartedAt(null);
+            teamTimerOffsetSecondsRef.current = 0;
+            setTeamTimerOffsetSeconds(0);
             setEpoch(lateCatalog.epoch);
             setScore(0);
             setSolvedIds([]);
             setUnlockedIds(computeLocalUnlocked(lateCatalog.summaries, []));
             setHintsUsedIds([]);
             setTabSwitchCount(0);
+            setCollectedMapPuzzles([]);
+            setMapCompleted(false);
+            setLastMapRewardEvent(null);
+            setMapOverlayOpen(false);
+            setNewlyUnlockedMapIndices([]);
+            setHasUnseenMapUpdate(false);
             setCurrentPuzzle(null);
             setNextPuzzles([]);
             setUrlLockedPuzzle(null);
@@ -2751,7 +3348,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             setPuzzleSummaries(lateCatalog.summaries);
             catalogVersionRef.current = lateCatalog.catalogVersion;
             if (lateCatalog.source !== 'indexeddb') {
-              preloadGameAssets(lateCatalog.summaries, config);
+              preloadGameAssets(config);
             }
           }
         });
@@ -2773,6 +3370,11 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       );
       if (epochBumpedMidLogin) {
         wipeAllLocalGameStorage(effectiveEpoch);
+        timerStartConfirmedKeyRef.current = '';
+        globalTimerStartedAtRef.current = null;
+        setGlobalTimerStartedAt(null);
+        teamTimerOffsetSecondsRef.current = 0;
+        setTeamTimerOffsetSeconds(0);
       }
 
       let activeSummaries = catalogResult?.summaries || puzzleSummariesRef.current;
@@ -2780,7 +3382,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         setPuzzleSummaries(catalogResult.summaries);
         catalogVersionRef.current = catalogResult.catalogVersion;
         if (catalogResult.source !== 'indexeddb') {
-          preloadGameAssets(catalogResult.summaries, config);
+          preloadGameAssets(config);
         }
       }
 
@@ -2792,6 +3394,55 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         basicRestoreResult.epoch === effectiveEpoch
           ? basicRestoreResult.resume
           : null;
+
+      syncServerClockOffset(apiResume?.serverNowMs ?? regResult.serverNowMs);
+
+      const loginTimerStartCandidates = epochBumpedMidLogin
+        ? []
+        : [
+            readLocalTeamTimerStart(resolvedTid, effectiveEpoch),
+            auth.team.timerStartedAt ?? null,
+            regResult.teamProgress.timerStartedAt ?? null,
+            Number(regResult.teamProgress.gameplayState?.globalTimerStartedAt ?? 0),
+            apiResume?.globalTimerStartedAt ?? null,
+          ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+      const resolvedLoginTimerStart =
+        loginTimerStartCandidates.length > 0
+          ? Math.floor(Math.min(...loginTimerStartCandidates))
+          : null;
+      if (resolvedLoginTimerStart !== null) {
+        writeLocalTeamTimerStart(resolvedTid, effectiveEpoch, resolvedLoginTimerStart);
+      }
+      if (
+        !epochBumpedMidLogin &&
+        (auth.team.timerStartedAt || regResult.teamProgress.timerStartedAt || apiResume?.globalTimerStartedAt)
+      ) {
+        timerStartConfirmedKeyRef.current = `${resolvedTid}:${effectiveEpoch}`;
+      }
+      const resolvedLoginTimerOffset = epochBumpedMidLogin
+        ? 0
+        : (apiResume?.teamTimerOffsetSeconds ??
+          regResult.teamProgress.timerOffsetSeconds ??
+          auth.team.timerOffsetSeconds ??
+          readLocalTeamTimerOffset(resolvedTid, effectiveEpoch));
+      writeLocalTeamTimerOffset(resolvedTid, effectiveEpoch, resolvedLoginTimerOffset);
+      teamTimerOffsetSecondsRef.current = resolvedLoginTimerOffset;
+      setTeamTimerOffsetSeconds(resolvedLoginTimerOffset);
+      globalTimerStartedAtRef.current = resolvedLoginTimerStart;
+      setGlobalTimerStartedAt(resolvedLoginTimerStart);
+      const loginTimerCfg = auth.team.globalTimer ?? readLocalGlobalTimerConfig();
+      const loginTimerUnclampedRem = computeGlobalTimerUnclampedRemainingMs(
+        loginTimerCfg,
+        resolvedLoginTimerStart,
+        Date.now() + serverClockOffsetMsRef.current,
+        resolvedLoginTimerOffset
+      );
+      const isLoginTimerExpired = Boolean(
+        loginTimerCfg.enabled &&
+          resolvedLoginTimerStart !== null &&
+          loginTimerUnclampedRem !== null &&
+          loginTimerUnclampedRem <= 0
+      );
 
       const mergedSolvedOnLogin = apiResume
         ? Array.from(new Set([...regResult.teamProgress.solved, ...apiResume.solved])).sort(
@@ -2815,12 +3466,24 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         ])
       ).sort((a, b) => a - b);
 
+      const mergedMapPuzzlesOnLogin = Array.from(
+        new Set([
+          ...normalizeCollectedPuzzleIds(regResult.teamProgress.gameplayState?.collectedMapPuzzles),
+          ...normalizeCollectedPuzzleIds(apiResume?.collectedMapPuzzles),
+        ])
+      ).sort((a, b) => a - b);
+      const mergedMapCompletedOnLogin = Boolean(
+        regResult.teamProgress.gameplayState?.mapCompleted || apiResume?.mapCompleted
+      );
+
       const resolvedProgress: Partial<TeamProgressDoc> & {
         score: number;
         solved: number[];
         unlocked: number[];
         hintsUsed: number[];
         tabSwitches: number;
+        collectedMapPuzzles: number[];
+        mapCompleted: boolean;
       } = epochBumpedMidLogin
         ? {
             score: 0,
@@ -2828,6 +3491,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             unlocked: computeLocalUnlocked(activeSummaries, []),
             hintsUsed: [] as number[],
             tabSwitches: 0,
+            collectedMapPuzzles: [] as number[],
+            mapCompleted: false,
             currentPuzzle: 0,
             currentStep: undefined,
             starterRootId: 0,
@@ -2845,6 +3510,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             solved: mergedSolvedOnLogin,
             unlocked: mergedUnlockedOnLogin,
             hintsUsed: mergedHintsOnLogin,
+            collectedMapPuzzles: mergedMapPuzzlesOnLogin,
+            mapCompleted: mergedMapCompletedOnLogin,
             tabSwitches: serverZeroedTabSwitches
               ? 0
               : Math.max(
@@ -2870,17 +3537,26 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             starterKeyDigest:
               regResult.teamProgress.starterKeyDigest || apiResume?.starterKeyDigest || '',
             gameplayState:
-              apiResume?.penalty?.activePenalty || apiResume?.penalty?.lastSolveRepeatPenaltyPoints
+              apiResume?.penalty?.activePenalty ||
+              apiResume?.penalty?.lastSolveRepeatPenaltyPoints ||
+              resolvedLoginTimerStart !== null ||
+              mergedMapPuzzlesOnLogin.length > 0 ||
+              mergedMapCompletedOnLogin
                 ? {
                     ...(regResult.teamProgress.gameplayState || {}),
                     penalty:
                       regResult.teamProgress.gameplayState?.penalty ||
-                      apiResume.penalty.activePenalty ||
+                      apiResume?.penalty?.activePenalty ||
                       null,
                     lastSolveRepeatPenaltyPoints: Math.max(
                       regResult.teamProgress.gameplayState?.lastSolveRepeatPenaltyPoints || 0,
-                      apiResume.penalty.lastSolveRepeatPenaltyPoints || 0
+                      apiResume?.penalty?.lastSolveRepeatPenaltyPoints || 0
                     ),
+                    collectedMapPuzzles: mergedMapPuzzlesOnLogin,
+                    mapCompleted: mergedMapCompletedOnLogin,
+                    ...(resolvedLoginTimerStart !== null
+                      ? { globalTimerStartedAt: resolvedLoginTimerStart }
+                      : {}),
                   }
                 : regResult.teamProgress.gameplayState,
           };
@@ -3018,12 +3694,53 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           pendingDeepLinkRef.current = null;
 
           if (deepPuzzle) {
+            if (isLoginTimerExpired) {
+              showToast('Time is over', 'error');
+              playSound('error');
+              setCurrentStep(2);
+              return;
+            }
             const solvedS = new Set<number>(resolvedProgress.solved.map(Number));
             const unlockedS = new Set<number>([
               ...resolvedProgress.unlocked.map(Number),
               ...computeLocalUnlocked(activeSummaries, resolvedProgress.solved),
             ]);
             if (isPuzzleAllowed(deepPuzzle, solvedS, unlockedS, activeSummaries)) {
+              const isRepeatDeepLink = solvedS.has(Number(deepPuzzle.id));
+              if (isRepeatDeepLink) {
+                await Promise.race([
+                  Promise.all([
+                    loadStep4Success(),
+                    deepPuzzle.pokemonId
+                      ? preloadSingleImageAsync(getPokemonArtworkUrl(deepPuzzle.pokemonId), 1800)
+                      : Promise.resolve(null),
+                  ]),
+                  new Promise<void>((resolve) => window.setTimeout(resolve, 1800)),
+                ]);
+                activatePuzzle(deepPuzzle, formMissionLevel, {
+                  tidOverride: resolvedTid,
+                  teamNameOverride: resolvedTeamName,
+                  languageOverride: formLanguage,
+                  sessionIdOverride: nextSessionId,
+                  epochOverride: effectiveEpoch,
+                  scoreOverride: resolvedProgress.score,
+                  solvedOverride: resolvedProgress.solved,
+                  unlockedOverride: resolvedProgress.unlocked,
+                  hintsUsedOverride: resolvedProgress.hintsUsed,
+                });
+                repeatEntryDeductedRef.current = null;
+                deletePuzzleNotebookEntry(resolvedTid, Number(deepPuzzle.id));
+                const repeatPen = Math.round(Math.max(0, Number(deepPuzzle.points || 0)) * 100) / 100;
+                const nextRevealKey = revealKeyRef.current + 1;
+                setLastSolveExit(false);
+                setLastSolveRepeat(true);
+                setLastSolveRepeatPenaltyPoints(repeatPen);
+                setRevealKey(nextRevealKey);
+                playSound('penalty', 0.3);
+                playSound('hologram');
+                setCurrentStep(4);
+                return;
+              }
               if (isStartingPuzzle(deepPuzzle)) {
                 setUrlLockedPuzzle(deepPuzzle);
                 setCurrentStep('startcode');
@@ -3075,7 +3792,10 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       setNextPuzzles([]);
       setUrlLockedPuzzle(null);
       setLastSolveExit(false);
+      setLastSolveRepeat(false);
       setLastSolveRepeatPenaltyPoints(0);
+      setLastMapRewardEvent(null);
+      setNewlyUnlockedMapIndices([]);
       saveGameStateLocal({
         currentStep: 2,
         currentTeam: resolvedTeamName,
@@ -3086,6 +3806,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         tabSwitchCount: resolvedProgress.tabSwitches,
         currentPuzzleId: null,
         lastSolveExit: false,
+        lastSolveRepeat: false,
         lastSolveRepeatPenaltyPoints: 0,
         revealKey: 0,
         penaltyVisible: false,
@@ -3093,6 +3814,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         penaltyTotalSeconds: 15,
         penaltyRingIteration: 0,
         penaltyResetCount: 0,
+        globalTimerStartedAt: resolvedLoginTimerStart,
+        collectedMapPuzzles: resolvedProgress.collectedMapPuzzles,
+        mapCompleted: resolvedProgress.mapCompleted,
       });
       lastRemoteSaveSigRef.current = [
         resolvedTid,
@@ -3112,13 +3836,18 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         0,
         0,
         0,
+        0,
         '0',
         '',
+        resolvedLoginTimerStart ?? 0,
+        resolvedProgress.collectedMapPuzzles.length,
+        resolvedProgress.mapCompleted ? 1 : 0,
       ].join('|');
       const localNotebook = getPuzzleNotebook(resolvedTid);
       const needsLoginStateSave =
         !regResult.synced ||
         epochBumpedMidLogin ||
+        (resolvedLoginTimerStart !== null && !regResult.teamProgress.timerStartedAt) ||
         (resolvedProgress.currentStep !== undefined &&
           resolvedProgress.currentStep !== 2 &&
           String(resolvedProgress.currentStep) !== '2') ||
@@ -3146,14 +3875,21 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             notebook: localNotebook,
             penalty: null,
             lastSolveExit: false,
+            lastSolveRepeat: false,
             lastSolveRepeatPenaltyPoints: 0,
             revealKey: 0,
+            collectedMapPuzzles: resolvedProgress.collectedMapPuzzles,
+            mapCompleted: resolvedProgress.mapCompleted,
+            ...(resolvedLoginTimerStart !== null
+              ? { globalTimerStartedAt: resolvedLoginTimerStart }
+              : {}),
             updatedAtClient: Date.now(),
           },
           immediate: true,
         }).catch(() => {});
       }
       setCurrentStep(2);
+      speakWelcomeTeam(resolvedTeamName);
     } catch (err) {
       resetSyncBar();
       const msg = err instanceof Error ? err.message : 'Authentication failed.';
@@ -3182,13 +3918,49 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       if (cancelled || inFlight) return;
       if (!isBrowserOnline()) {
         setTabSwitchLimits(readLocalTabSwitchLimits());
+        setGlobalTimerConfig(readLocalGlobalTimerConfig());
+        setMapConfig(readLocalMapConfig());
         return;
       }
       inFlight = true;
       try {
         const status = await fetchTeamBlockStatus(currentTeamTid, sessionId);
         if (cancelled) return;
+        if (status.fromServer) {
+          lastServerStatusCheckAtRef.current = Date.now();
+        }
+        syncServerClockOffset(status.serverNowMs);
         setTabSwitchLimits(status.tabSwitchLimits);
+        setGlobalTimerConfig(status.globalTimer);
+        setMapConfig(status.mapConfig);
+        if (currentTeamTid && status.fromServer && status.epoch <= epoch) {
+          teamTimerOffsetSecondsRef.current = status.teamTimerOffsetSeconds;
+          setTeamTimerOffsetSeconds(status.teamTimerOffsetSeconds);
+          if (status.teamTimerStartedAt !== null && status.teamTimerStartedAt > 0) {
+            const cleanTidUpper = currentTeamTid.trim().toUpperCase();
+            timerStartConfirmedKeyRef.current = `${cleanTidUpper}:${epoch}`;
+            setGlobalTimerStartedAt((prev) => {
+              const next =
+                prev && prev > 0
+                  ? Math.min(prev, status.teamTimerStartedAt!)
+                  : status.teamTimerStartedAt!;
+              globalTimerStartedAtRef.current = next;
+              return next;
+            });
+          } else if (
+            globalTimerStartedAtRef.current !== null &&
+            status.globalTimer.enabled &&
+            isBrowserOnline()
+          ) {
+            void startTeamTimerInDb({
+              tid: currentTeamTid,
+              sessionId,
+              startedAtMs: globalTimerStartedAtRef.current,
+              epoch,
+            });
+          }
+          setTimerNowMs(getSynchronizedNowMs());
+        }
         if (currentTeamTid && status.isBlocked && !blockKickInFlightRef.current) {
           blockKickInFlightRef.current = true;
           const msg =
@@ -3211,6 +3983,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             true
           );
           blockKickInFlightRef.current = false;
+        } else if (status.fromServer && status.epoch > epoch) {
+          applyServerEpochAdvance(status.epoch);
         } else if (
           currentTeamTid &&
           status.fromServer &&
@@ -3229,7 +4003,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     const scheduleNext = () => {
       if (cancelled || !currentTeamTid) return;
       if (timerId !== null) window.clearTimeout(timerId);
-      const jitterMs = Math.floor(Math.random() * 15_000);
+      const jitterMs = Math.floor(Math.random() * 10_000);
       timerId = window.setTimeout(() => {
         timerId = null;
         if (cancelled) return;
@@ -3238,11 +4012,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           return;
         }
         void checkStatus().finally(scheduleNext);
-      }, 60_000 + jitterMs);
+      }, 30_000 + jitterMs);
     };
 
     const onVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden && currentTeamTid) {
+        if (Date.now() - lastServerStatusCheckAtRef.current < 5_000) return;
         void checkStatus().finally(scheduleNext);
       }
     };
@@ -3278,12 +4053,24 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         timerId = null;
       }
     };
-  }, [currentTeamTid, sessionId]);
+  }, [
+    currentTeamTid,
+    sessionId,
+    epoch,
+    getSynchronizedNowMs,
+    syncServerClockOffset,
+    applyServerEpochAdvance,
+  ]);
 
   // Step 2: QR Scan / Manual Entry Handler (Cache-first IndexedDB + Single Bulk Retrieval on Miss/Expiry)
   const handleScanResult = useCallback(
     (rawCode: string) => {
       if (scanPendingRef.current) return;
+      if (isGlobalTimerRestrictedRef.current) {
+        showToast('Time is over', 'error');
+        playSound('error');
+        return;
+      }
       const code = extractUniversalScanCode(rawCode);
       if (!code) {
         showToast('❌ Invalid Signal', 'error');
@@ -3317,6 +4104,11 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           if (catalog.epoch > effEpoch) {
             const resetUnlocked = computeLocalUnlocked(catalog.summaries, []);
             wipeAllLocalGameStorage(catalog.epoch);
+            timerStartConfirmedKeyRef.current = '';
+            globalTimerStartedAtRef.current = null;
+            setGlobalTimerStartedAt(null);
+            teamTimerOffsetSecondsRef.current = 0;
+            setTeamTimerOffsetSeconds(0);
             effEpoch = catalog.epoch;
             effScore = 0;
             scoreRef.current = 0;
@@ -3331,15 +4123,25 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             setHintsUsedIds([]);
             setTabSwitchCount(0);
             tabSwitchCountRef.current = 0;
+            setCollectedMapPuzzles([]);
+            setMapCompleted(false);
+            setLastMapRewardEvent(null);
+            setMapOverlayOpen(false);
+            setNewlyUnlockedMapIndices([]);
+            setHasUnseenMapUpdate(false);
             setCurrentPuzzle(null);
             setNextPuzzles([]);
             setUrlLockedPuzzle(null);
+          } else if (isGlobalTimerRestrictedRef.current) {
+            showToast('Time is over', 'error');
+            playSound('error');
+            return;
           }
           let activeSummaries = catalog.summaries;
           setPuzzleSummaries(activeSummaries);
           catalogVersionRef.current = catalog.catalogVersion;
           if (catalog.source !== 'indexeddb') {
-            preloadGameAssets(activeSummaries, config);
+            preloadGameAssets(config);
           }
 
           // 1. Check meme library directly from IndexedDB
@@ -3431,35 +4233,129 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
           if (teamKey) notepadBumpLocal(teamKey, 'scan', matchedPuzzle);
 
-          if (isStartingPuzzle(matchedPuzzle)) {
+          const matchedPid = Number(matchedPuzzle.id);
+          const isRepeatQrScan = effSolvedSet.has(matchedPid);
+
+          // Ensure un-gated root puzzles also preload any missing downstream chain quietly
+          const knownIds = new Set(activeSummaries.map((s) => Number(s.id)));
+          const hasMissingChild = (matchedPuzzle.nextPuzzleId || []).some(
+            (childId) => !knownIds.has(Number(childId))
+          );
+          if (hasMissingChild) {
+            void preloadLinkedPuzzlePool({
+              rootPuzzleId: matchedPuzzle.id,
+              startCodeDigest: matchedPuzzle.startCodeDigest,
+              tid: scanTid || 'GUEST',
+              sessionId,
+              epoch: catalog.epoch,
+              catalogVersion: catalog.catalogVersion,
+            })
+              .then((poolRes) => {
+                if (isScanStillValid() && poolRes && poolRes.summaries.length > 0) {
+                  setPuzzleSummaries(poolRes.summaries);
+                  catalogVersionRef.current = poolRes.catalogVersion;
+                }
+              })
+              .catch(() => {});
+          }
+
+          if (isRepeatQrScan) {
+            await Promise.race([
+              Promise.all([
+                loadStep4Success(),
+                matchedPuzzle.pokemonId
+                  ? preloadSingleImageAsync(getPokemonArtworkUrl(matchedPuzzle.pokemonId), 1800)
+                  : Promise.resolve(null),
+              ]),
+              new Promise<void>((resolve) => window.setTimeout(resolve, 1800)),
+            ]);
+            if (!isScanStillValid()) return;
+            activatePuzzle(matchedPuzzle, undefined, {
+              epochOverride: effEpoch,
+              scoreOverride: effScore,
+              solvedOverride: effSolved,
+              unlockedOverride: effUnlocked,
+              hintsUsedOverride: effHintsUsed,
+            });
+            repeatEntryDeductedRef.current = null;
+            if (teamKey) {
+              deletePuzzleNotebookEntry(teamKey, matchedPid);
+            }
+            const repeatPen = Math.round(Math.max(0, Number(matchedPuzzle.points || 0)) * 100) / 100;
+            const nextRevealKey = revealKeyRef.current + 1;
+            setLastSolveExit(false);
+            setLastSolveRepeat(true);
+            setLastSolveRepeatPenaltyPoints(repeatPen);
+            setRevealKey(nextRevealKey);
+            playSound('penalty', 0.3);
+            playSound('hologram');
+            setCurrentStep(4);
+            if (scanTid) {
+              const timerStartOnRepeat = globalTimerStartedAtRef.current;
+              lastRemoteSaveSigRef.current = [
+                scanTid,
+                effEpoch,
+                4,
+                matchedPid,
+                currentMissionLevel,
+                currentLanguage,
+                scoreRef.current,
+                effSolved.length,
+                effUnlocked.length,
+                effHintsUsed.length,
+                tabSwitchCountRef.current,
+                0,
+                1,
+                repeatPen,
+                nextRevealKey,
+                0,
+                0,
+                0,
+                '0',
+                '',
+                timerStartOnRepeat ?? 0,
+                collectedMapPuzzles.length,
+                mapCompleted ? 1 : 0,
+              ].join('|');
+              void saveTeamGameplayStateToDb({
+                tid: scanTid,
+                teamName: currentTeam,
+                mission: currentMissionLevel,
+                language: currentLanguage,
+                sessionId,
+                epoch: effEpoch,
+                currentStep: 4,
+                currentPuzzleId: matchedPid,
+                starterRootId: starterRootIdRef.current,
+                starterKeyDigest: starterKeyDigestRef.current,
+                score: scoreRef.current,
+                solved: effSolved,
+                unlocked: effUnlocked,
+                hintsUsed: effHintsUsed,
+                tabSwitches: tabSwitchCountRef.current,
+                gameplayState: {
+                  notebook: getPuzzleNotebook(scanTid),
+                  penalty: null,
+                  lastSolveExit: false,
+                  lastSolveRepeat: true,
+                  lastSolveRepeatPenaltyPoints: repeatPen,
+                  revealKey: nextRevealKey,
+                  activeRepeatAnchor: null,
+                  collectedMapPuzzles,
+                  mapCompleted,
+                  ...(timerStartOnRepeat ? { globalTimerStartedAt: timerStartOnRepeat } : {}),
+                  updatedAtClient: Date.now(),
+                },
+                immediate: true,
+              }).catch(() => {});
+            }
+          } else if (isStartingPuzzle(matchedPuzzle)) {
             setUrlLockedPuzzle(matchedPuzzle);
             setUnlockCode('');
             setUnlockFeedback(null);
             playSound('success');
             setCurrentStep('startcode');
           } else {
-            // Ensure un-gated root puzzles also preload any missing downstream chain quietly
-            const knownIds = new Set(activeSummaries.map((s) => Number(s.id)));
-            const hasMissingChild = (matchedPuzzle.nextPuzzleId || []).some(
-              (childId) => !knownIds.has(Number(childId))
-            );
-            if (hasMissingChild) {
-              void preloadLinkedPuzzlePool({
-                rootPuzzleId: matchedPuzzle.id,
-                startCodeDigest: matchedPuzzle.startCodeDigest,
-                tid: scanTid || 'GUEST',
-                sessionId,
-                epoch: catalog.epoch,
-                catalogVersion: catalog.catalogVersion,
-              })
-                .then((poolRes) => {
-                  if (isScanStillValid() && poolRes && poolRes.summaries.length > 0) {
-                    setPuzzleSummaries(poolRes.summaries);
-                    catalogVersionRef.current = poolRes.catalogVersion;
-                  }
-                })
-                .catch(() => {});
-            }
             await preparePuzzleAttackAssets(matchedPuzzle);
             if (!isScanStillValid()) return;
             activatePuzzle(matchedPuzzle, undefined, {
@@ -3502,6 +4398,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       currentMissionLevel,
       currentLanguage,
       score,
+      collectedMapPuzzles,
+      mapCompleted,
       activatePuzzle,
       preparePuzzleAttackAssets,
     ]
@@ -3512,6 +4410,15 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   const handleUnlockSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (unlockPendingRef.current) return;
+    if (isGlobalTimerRestrictedRef.current) {
+      setUnlockCode('');
+      setUnlockFeedback(null);
+      setUrlLockedPuzzle(null);
+      setCurrentStep(2);
+      playSound('error');
+      showToast('Time is over', 'error');
+      return;
+    }
     const code = standardizeString(unlockCode);
     if (!code) {
       setUnlockFeedback({ message: 'Enter start key', type: 'error' });
@@ -3576,6 +4483,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         const nextUnlockedStart = Array.from(new Set([...unlockedIds, requestedPuzzle.id])).sort(
           (a, b) => a - b
         );
+        const timerStartOnUnlock = globalTimerStartedAtRef.current;
         lastRemoteSaveSigRef.current = [
           cleanTidAtUnlock,
           epoch,
@@ -3590,12 +4498,16 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           tabSwitchCount,
           0,
           0,
+          0,
           revealKey,
           0,
           0,
           0,
           '0',
           '',
+          timerStartOnUnlock ?? 0,
+          collectedMapPuzzles.length,
+          mapCompleted ? 1 : 0,
         ].join('|');
         void saveTeamGameplayStateToDb({
           tid: cleanTidAtUnlock,
@@ -3615,6 +4527,13 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           tabSwitches: tabSwitchCount,
           gameplayState: {
             notebook: getPuzzleNotebook(cleanTidAtUnlock),
+            lastSolveExit: false,
+            lastSolveRepeat: false,
+            lastSolveRepeatPenaltyPoints: 0,
+            revealKey,
+            ...(timerStartOnUnlock ? { globalTimerStartedAt: timerStartOnUnlock } : {}),
+            collectedMapPuzzles,
+            mapCompleted,
             updatedAtClient: Date.now(),
           },
           immediate: true,
@@ -3634,7 +4553,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           if (poolRes && poolRes.summaries.length > 0) {
             setPuzzleSummaries(poolRes.summaries);
             catalogVersionRef.current = poolRes.catalogVersion;
-            preloadGameAssets(poolRes.summaries, config);
+            preloadGameAssets(config);
           }
         })
         .catch(() => {});
@@ -3654,6 +4573,19 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   // Step 3: Local Answer Verification (0 DB calls on wrong attempts) -> Capture exact timestamp on match & send full solve payload
   const handleSubmitAnswer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isGlobalTimerRestrictedRef.current) {
+      cleanupHintSystem();
+      clearPenalty();
+      answerLockedRef.current = false;
+      repeatEntryDeductedRef.current = null;
+      setCurrentPuzzle(null);
+      setNextPuzzles([]);
+      setAnswerValue('');
+      setCurrentStep(2);
+      playSound('error');
+      showToast('Time is over', 'error');
+      return;
+    }
     if (
       currentStep !== 3 ||
       answerLockedRef.current ||
@@ -3830,11 +4762,81 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           : solvedAt;
     const solveSeconds = Math.max(0, Math.floor((solvedAt - effectiveStartMs) / 1000));
 
+    // Progressive Map Fragment / Completion unlock (strictly level-independent; works with normal + start + celebrations + EXIT)
+    const prevCollectedMapSet = new Set<number>(collectedMapPuzzles.map(Number));
+    const configuredMapReward = resolveEffectiveMapReward(currentPuzzle);
+    const puzzleMapReward =
+      configuredMapReward !== 'none'
+        ? configuredMapReward
+        : resolveEffectiveRevealMode(currentPuzzle) === 'map_celebration'
+          ? 'complete'
+          : 'none';
+    let nextCollectedMap = collectedMapPuzzles;
+    let nextMapCompleted = mapCompleted;
+    let nextMapRewardEvent: MapRewardEvent | null = null;
+    const nextNewlyUnlockedTiles: number[] = [];
+
+    if (mapConfig.enabled && puzzleMapReward !== 'none' && !prevCollectedMapSet.has(pid)) {
+      const beforeUnlock = computeMapUnlockState({
+        mapConfig,
+        collectedPuzzleIds: collectedMapPuzzles,
+        mapCompleted,
+      });
+      nextCollectedMap = [...collectedMapPuzzles, pid].sort((a, b) => a - b);
+      if (puzzleMapReward === 'complete') {
+        nextMapCompleted = true;
+      }
+      const afterUnlock = computeMapUnlockState({
+        mapConfig,
+        collectedPuzzleIds: nextCollectedMap,
+        mapCompleted: nextMapCompleted,
+      });
+      if (afterUnlock.isComplete) {
+        nextMapCompleted = true;
+      }
+      for (let idx = beforeUnlock.unlockedCount; idx < afterUnlock.unlockedCount; idx++) {
+        nextNewlyUnlockedTiles.push(idx);
+      }
+      const previewIdx =
+        nextNewlyUnlockedTiles.length > 0
+          ? nextNewlyUnlockedTiles[0]
+          : Math.max(0, afterUnlock.unlockedCount - 1);
+      const previewRect = afterUnlock.rects[previewIdx] ?? null;
+
+      if (afterUnlock.isComplete && !beforeUnlock.isComplete) {
+        nextMapRewardEvent = {
+          kind: 'complete',
+          puzzleId: pid,
+          unlockedCount: afterUnlock.unlockedCount,
+          totalFragments: afterUnlock.totalFragments,
+          newlyUnlockedIndices: nextNewlyUnlockedTiles,
+          previewRect,
+        };
+      } else if (
+        afterUnlock.unlockedCount > beforeUnlock.unlockedCount ||
+        (puzzleMapReward === 'complete' && !beforeUnlock.isComplete)
+      ) {
+        nextMapRewardEvent = {
+          kind: afterUnlock.isComplete ? 'complete' : 'fragment',
+          puzzleId: pid,
+          unlockedCount: afterUnlock.unlockedCount,
+          totalFragments: afterUnlock.totalFragments,
+          newlyUnlockedIndices: nextNewlyUnlockedTiles,
+          previewRect,
+        };
+      }
+    }
+
     scoreRef.current = newScore;
     setScore(newScore);
     setSolvedIds(nextSolved);
     setUnlockedIds(nextUnlocked);
+    setCollectedMapPuzzles(nextCollectedMap);
+    setMapCompleted(nextMapCompleted);
+    setLastMapRewardEvent(nextMapRewardEvent);
+    setNewlyUnlockedMapIndices(nextNewlyUnlockedTiles);
     setLastSolveExit(isExit);
+    setLastSolveRepeat(repeat && !isExit);
     setLastSolveRepeatPenaltyPoints(repeat && !isExit ? repeatPenalty : 0);
 
     if (teamKey) {
@@ -3904,6 +4906,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     if (currentTeamTid) {
       const cleanTid = currentTeamTid.trim().toUpperCase();
       const repeatPenVal = repeat && !isExit ? repeatPenalty : 0;
+      const timerStartOnSolve = globalTimerStartedAtRef.current;
       lastRemoteSaveSigRef.current = [
         cleanTid,
         epoch,
@@ -3917,6 +4920,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         hintsUsedIds.length,
         tabSwitchCount,
         isExit ? 1 : 0,
+        repeat && !isExit ? 1 : 0,
         repeatPenVal,
         nextRevealKey,
         0,
@@ -3924,6 +4928,9 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         0,
         '0',
         '',
+        timerStartOnSolve ?? 0,
+        nextCollectedMap.length,
+        nextMapCompleted ? 1 : 0,
       ].join('|');
       void saveTeamGameplayStateToDb({
         tid: cleanTid,
@@ -3945,9 +4952,13 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           notebook: getPuzzleNotebook(cleanTid),
           penalty: null,
           lastSolveExit: isExit,
+          lastSolveRepeat: repeat && !isExit,
           lastSolveRepeatPenaltyPoints: repeatPenVal,
           revealKey: nextRevealKey,
           activeRepeatAnchor: null,
+          collectedMapPuzzles: nextCollectedMap,
+          mapCompleted: nextMapCompleted,
+          ...(timerStartOnSolve ? { globalTimerStartedAt: timerStartOnSolve } : {}),
           updatedAtClient: Date.now(),
         },
         immediate: true,
@@ -4009,14 +5020,22 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       window.clearTimeout(screenGlowTimerRef.current);
       screenGlowTimerRef.current = null;
     }
+    if (lastMapRewardEvent && canUseMapOrb && completedDustRevealKey !== revealKey) {
+      setHasUnseenMapUpdate(true);
+    }
     setScreenGlow(false);
     setUnlockCode('');
     setUrlLockedPuzzle(null);
     setCurrentPuzzle(null);
     setNextPuzzles([]);
     setLastSolveExit(false);
+    setLastSolveRepeat(false);
     setLastSolveRepeatPenaltyPoints(0);
     setCurrentStep(2);
+    if (isGlobalTimerRestrictedRef.current) {
+      playSound('error');
+      showToast('Time is over', 'error');
+    }
   };
 
   const finishSignOut = (
@@ -4075,6 +5094,11 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       // ignore storage errors
     }
 
+    timerStartConfirmedKeyRef.current = '';
+    globalTimerStartedAtRef.current = null;
+    setGlobalTimerStartedAt(null);
+    teamTimerOffsetSecondsRef.current = 0;
+    setTeamTimerOffsetSeconds(0);
     setCurrentTeam('');
     setCurrentTeamTid('');
     setCurrentMissionLevel('');
@@ -4087,6 +5111,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     setNextPuzzles([]);
     setUrlLockedPuzzle(null);
     setLastSolveExit(false);
+    setLastSolveRepeat(false);
     setLastSolveRepeatPenaltyPoints(0);
     setActiveMeme(null);
     setTabSwitchCount(0);
@@ -4094,6 +5119,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     setSolvedIds([]);
     setUnlockedIds([]);
     setHintsUsedIds([]);
+    setCollectedMapPuzzles([]);
+    setMapCompleted(false);
+    setLastMapRewardEvent(null);
+    setMapOverlayOpen(false);
+    setNewlyUnlockedMapIndices([]);
+    setHasUnseenMapUpdate(false);
     clearGameStateLocal();
 
     if (customToast) {
@@ -4315,45 +5346,27 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     }
   };
 
-  // Re-check server epoch gently whenever logged in & returning to Step 2
+  // Re-check server epoch gently whenever logged in & returning to Step 2 (skipped if block status check refreshed within 15s)
   useEffect(() => {
     if (!isLoggedIn || currentStep !== 2 || !isBrowserOnline()) return;
+    if (
+      lastServerStatusCheckAtRef.current > 0 &&
+      Date.now() - lastServerStatusCheckAtRef.current < 15_000
+    ) {
+      return;
+    }
     fetchServerGameEpoch()
       .then((serverEpoch) => {
         if (serverEpoch > epoch) {
-          wipeAllLocalGameStorage(serverEpoch);
-          setEpoch(serverEpoch);
-          setScore(0);
-          setSolvedIds([]);
-          setUnlockedIds(computeLocalUnlocked(puzzleSummariesRef.current, []));
-          setHintsUsedIds([]);
-          setTabSwitchCount(0);
-          setCurrentPuzzle(null);
-          setNextPuzzles([]);
-          setUrlLockedPuzzle(null);
-          showToast('New game started!', 'info');
-          void retrieveAndCacheStarterPackOnLogin({
-            tid: currentTeamTid || 'GUEST',
-            sessionId,
-            epoch: serverEpoch,
-            forceRefresh: true,
-          })
-            .then((res) => {
-              if (res.summaries.length > 0) {
-                setPuzzleSummaries(res.summaries);
-                catalogVersionRef.current = res.catalogVersion;
-                setUnlockedIds(computeLocalUnlocked(res.summaries, []));
-              }
-            })
-            .catch(() => {});
+          applyServerEpochAdvance(serverEpoch);
         }
       })
       .catch(() => {});
-  }, [isLoggedIn, currentStep, epoch, currentTeamTid, sessionId, showToast]);
+  }, [isLoggedIn, currentStep, epoch, applyServerEpochAdvance]);
 
   // Derived HUD strings
   const hudPointsValue = isLoggedIn ? Math.round(score * 100) / 100 : 0;
-  const hudPoints = `${formatPoints(hudPointsValue)} PTS`;
+  const hudPoints = formatPoints(hudPointsValue);
   const hudTabSwitches = isLoggedIn ? Math.max(0, Math.floor(tabSwitchCount || 0)) : 0;
   const hudTabLimit = isLoggedIn
     ? Math.max(
@@ -4388,146 +5401,64 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         )
       : 0;
 
-  // Keep the shell full-size and give the screen a keyboard-sized scroll area on mobile.
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const viewport = viewportRef.current;
-    const shell = shellRef.current;
-    if (!viewport || !shell) return;
-
-    let idleViewportHeight = window.visualViewport?.height || window.innerHeight;
-    let idleShellHeight = shell.getBoundingClientRect().height || window.innerHeight;
-    let rafId: number | null = null;
-
-    const resetPan = () => {
-      viewport.removeAttribute('data-kbd-active');
-      viewport.style.removeProperty('--kbd-shell-h');
-      viewport.style.removeProperty('--kbd-crt-height');
-    };
-
-    const syncRealMobileKeyboard = () => {
-      const vv = window.visualViewport;
-      const vvHeight = vv ? vv.height : window.innerHeight;
-      const vvOffsetTop = vv ? vv.offsetTop : 0;
-      const focused = document.activeElement;
-      const hasInputFocus =
-        focused instanceof HTMLElement &&
-        viewport.contains(focused) &&
-        isEditableMobileInput(focused);
-
-      if (!hasInputFocus) {
-        idleViewportHeight = Math.max(window.innerHeight, vvHeight);
-        if (viewport.hasAttribute('data-kbd-active')) {
-          resetPan();
-        }
-        idleShellHeight = shell.getBoundingClientRect().height || idleShellHeight;
-        return;
-      }
-
-      const kbdDiff = idleViewportHeight - vvHeight;
-      // Keep the login screen in place; scroll only its focused field into the
-      // visible part of the CRT while the keyboard is open.
-      if (currentStep === 1) {
-        if (viewport.hasAttribute('data-kbd-active')) resetPan();
-        if (kbdDiff >= 110 && focused instanceof HTMLElement) {
-          const flowStep = focused.closest<HTMLElement>('.flow-step');
-          if (flowStep) {
-            scrollFocusedInputIntoView(
-              focused,
-              flowStep,
-              vvOffsetTop,
-              vvOffsetTop + vvHeight
-            );
-          }
-        }
-        return;
-      }
-
-      if (kbdDiff < 110) {
-        idleViewportHeight = Math.max(idleViewportHeight, vvHeight);
-        if (viewport.hasAttribute('data-kbd-active')) {
-          resetPan();
-        }
-        idleShellHeight = shell.getBoundingClientRect().height || idleShellHeight;
-        return;
-      }
-
-      const shellH = Math.max(idleShellHeight, 480);
-      viewport.setAttribute('data-kbd-active', 'on');
-      viewport.style.setProperty('--kbd-shell-h', `${Math.round(shellH)}px`);
-      const crtContainer = shell.querySelector<HTMLElement>('.crt-container');
-      if (!crtContainer) return;
-      const crtTop = crtContainer.getBoundingClientRect().top;
-      const availableCrtHeight = Math.max(180, vvOffsetTop + vvHeight - crtTop - 8);
-      viewport.style.setProperty('--kbd-crt-height', `${Math.round(availableCrtHeight)}px`);
-
-      if (focused instanceof HTMLElement) {
-        const flowStep = focused.closest<HTMLElement>('.flow-step');
-        if (flowStep) {
-          const visibleControl = focused.id === 'puzzleAnswer'
-            ? focused.closest<HTMLElement>('#answerForm') || focused
-            : focused;
-          scrollFocusedInputIntoView(
-            visibleControl,
-            flowStep,
-            vvOffsetTop,
-            vvOffsetTop + vvHeight
-          );
-        }
-      }
-    };
-
-    const scheduleSync = () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        syncRealMobileKeyboard();
-      });
-    };
-
-    const onFocusOut = () => {
-      window.setTimeout(scheduleSync, 90);
-    };
-
-    window.visualViewport?.addEventListener('resize', scheduleSync);
-    window.visualViewport?.addEventListener('scroll', scheduleSync);
-    window.addEventListener('resize', scheduleSync);
-    viewport.addEventListener('focusin', scheduleSync);
-    viewport.addEventListener('focusout', onFocusOut);
-
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.visualViewport?.removeEventListener('resize', scheduleSync);
-      window.visualViewport?.removeEventListener('scroll', scheduleSync);
-      window.removeEventListener('resize', scheduleSync);
-      viewport.removeEventListener('focusin', scheduleSync);
-      viewport.removeEventListener('focusout', onFocusOut);
-      resetPan();
-    };
-  }, [currentStep]);
-
   return (
     <MotionConfig reducedMotion="user">
-      <div
-        ref={viewportRef}
-        className="pokedex-viewport bg-[#050810] font-mono overflow-x-hidden touch-manipulation"
-      >
-      <div ref={shellRef} className="pokedex-shell flex flex-col">
+      <div className="pokedex-viewport bg-[#050810] font-mono overflow-x-hidden touch-manipulation">
+      <div className="pokedex-shell flex flex-col">
         {/* Top Header Section */}
         <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-1.5 sm:gap-3 mb-1 sm:mb-2.5 px-1 sm:px-2 pt-0.5 sm:pt-1 flex-shrink-0">
-          {/* Blue Camera Orb */}
-          <div className="justify-self-start w-[clamp(36px,9vmin,58px)] h-[clamp(36px,9vmin,58px)] rounded-full flex items-center justify-center relative flex-shrink-0">
-            <div className="absolute -inset-1 bg-blue-400/30 rounded-full blur-sm"></div>
-            <div className="absolute inset-0 rounded-full bg-gradient-to-br from-blue-400 via-blue-500 to-blue-600 border-2 sm:border-[3px] md:border-4 border-white shadow-[inset_0_-4px_8px_rgba(0,0,0,0.3),inset_0_4px_8px_rgba(255,255,255,0.2),0_4px_12px_rgba(0,0,0,0.4)] overflow-hidden">
+          {/* Blue Camera / Pokédex Speaker Orb = Interactive Map Toggle Button */}
+          <button
+            ref={orbRef}
+            type="button"
+            disabled={!canUseMapOrb}
+            tabIndex={canUseMapOrb ? undefined : -1}
+            aria-label={
+              !canUseMapOrb
+                ? 'Pokédex Scanner Orb'
+                : mapOverlayOpen
+                  ? 'Close Explorer Map'
+                  : 'Open Explorer Map'
+            }
+            aria-expanded={canUseMapOrb ? mapOverlayOpen : undefined}
+            title={
+              !canUseMapOrb
+                ? undefined
+                : mapOverlayOpen
+                  ? 'Close Explorer Map'
+                  : 'Open Explorer Map'
+            }
+            onClick={() => {
+              if (!canUseMapOrb) return;
+              playSound('toggle', 0.25);
+              setMapOverlayOpen((prev) => {
+                const next = !prev;
+                if (!next) {
+                  setNewlyUnlockedMapIndices([]);
+                }
+                return next;
+              });
+              setHasUnseenMapUpdate(false);
+            }}
+            data-speaking={isPokedexSpeaking ? 'true' : 'false'}
+            className={`pokedex-speaker-orb${isPokedexSpeaking ? ' is-speaking' : ''}${
+              canUseMapOrb ? ' is-map-ready' : ' cursor-default'
+            }${canUseMapOrb && mapOverlayOpen ? ' is-map-open' : ''}${
+              canUseMapOrb && hasUnseenMapUpdate ? ' has-map-alert' : ''
+            }${orbAbsorbPulse ? ' is-orb-absorbing' : ''} justify-self-start w-[clamp(36px,9vmin,58px)] h-[clamp(36px,9vmin,58px)] rounded-full flex items-center justify-center relative flex-shrink-0 bg-transparent border-0 p-0 focus:outline-none`}
+          >
+            <div className="pokedex-orb-aura absolute -inset-1.5 bg-blue-400/30 rounded-full blur-sm pointer-events-none"></div>
+            <div className="pokedex-orb-lens absolute inset-0 rounded-full bg-gradient-to-br from-blue-400 via-blue-500 to-blue-600 border-2 sm:border-[3px] md:border-4 border-white shadow-[inset_0_-4px_8px_rgba(0,0,0,0.3),inset_0_4px_8px_rgba(255,255,255,0.2),0_4px_12px_rgba(0,0,0,0.4)] overflow-hidden">
+              <div className="pokedex-orb-core absolute inset-[10%] rounded-full bg-[radial-gradient(circle_at_45%_45%,rgba(255,255,255,0.96)_0%,rgba(165,243,252,0.85)_42%,rgba(34,211,238,0)_78%)] pointer-events-none"></div>
               <div className="absolute inset-0 rounded-full bg-gradient-to-br from-transparent via-blue-300/20 to-transparent"></div>
-              <div className="absolute top-[12%] left-[12%] w-[22%] h-[22%] bg-gradient-to-br from-white to-blue-100 rounded-full opacity-70"></div>
+              <div className="absolute top-[12%] left-[12%] w-[22%] h-[22%] bg-gradient-to-br from-white to-blue-100 rounded-full opacity-75"></div>
               <div className="absolute top-[8%] right-[14%] w-[16%] h-[16%] bg-gradient-to-br from-white/60 to-transparent rounded-full blur-[1px]"></div>
               <div className="absolute inset-[16%] border border-white/30 rounded-full"></div>
               <div className="absolute inset-0 flex items-center justify-center">
                 <div className="w-[14%] h-[14%] bg-white/40 rounded-full blur-[1px]"></div>
               </div>
             </div>
-          </div>
+          </button>
 
           {/* Center Brand Lockup */}
           <div className="brand-lockup justify-self-center flex-shrink-0 text-center flex flex-col justify-center items-center">
@@ -4548,13 +5479,35 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             </p>
           </div>
 
-          {/* Red/Yellow/Green Status LEDs: Red = Offline, Yellow = Syncing/Fetching, Green = Online */}
-          <div className="justify-self-end self-center pr-0.5 flex-shrink-0">
+          {/* Red/Yellow/Green Status LEDs with Black-Glass Global Countdown Below */}
+          <div className="justify-self-end self-center pr-0.5 flex flex-col items-center justify-center gap-1 sm:gap-1.5 flex-shrink-0">
             <OfflineIndicator
               isLoggedIn={isLoggedIn}
               syncSummary={syncSummary}
               isFetching={syncBarPhase === 'syncing' || isRegSubmitting || signOutSyncing}
             />
+            <div
+              id="globalTimerDisplay"
+              role="timer"
+              aria-live="off"
+              aria-label={
+                globalTimerConfig.enabled
+                  ? `Global countdown timer: ${globalTimerDisplayText}`
+                  : 'Global countdown timer off'
+              }
+              title={
+                globalTimerConfig.enabled
+                  ? globalTimerStartedAt !== null
+                    ? isGlobalTimerExpired
+                      ? 'Time is over'
+                      : `Time remaining: ${globalTimerDisplayText}`
+                    : `Starts on Terminal entry (${globalTimerDisplayText})`
+                  : 'Global timer not set'
+              }
+              className={`global-timer-bezel${timerBezelStatusClass ? ` ${timerBezelStatusClass}` : ''}`}
+            >
+              {globalTimerDisplayText}
+            </div>
           </div>
         </div>
 
@@ -4590,76 +5543,77 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
             {/* Full-Width Minimal Internal Status HUD */}
             <div className="internal-status-bar">
-              <div
-                id="statusPoints"
-                className={`status-item ${!isLoggedIn || hudPointsValue < 0 ? 'is-empty' : 'is-filled'}`}
-                title="Total Current Points"
-              >
-                <span id="teamPointsDisplay" className="status-val tabular-nums">
-                  {hudPoints}
-                </span>
+              {/* Left: Static Trainer Identity (Team · Lang · Mission) */}
+              <div className="status-hud-identity">
+                <div
+                  id="statusTeam"
+                  className={`status-item status-item-team min-w-0 ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
+                  title={isLoggedIn ? hudTeamLabel : 'NO TEAM'}
+                >
+                  <span id="teamNameInput" className="team-val font-bold">
+                    {hudTeamName}
+                  </span>
+                </div>
+
+                <span className="status-dot" aria-hidden="true">·</span>
+
+                <div
+                  id="statusLang"
+                  className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
+                  title="Language"
+                >
+                  <span id="teamLangDisplay" className="status-val">
+                    {hudLang}
+                  </span>
+                </div>
+
+                <span className="status-dot" aria-hidden="true">·</span>
+
+                <div
+                  id="statusType"
+                  className={`status-item status-item-mission ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
+                  title="Active Mission"
+                >
+                  <span id="teamTypeDisplay" className="status-val truncate">
+                    {hudType}
+                  </span>
+                </div>
               </div>
 
-              <div className="status-divider" aria-hidden="true"></div>
+              {/* Right: Live Player Telemetry (TABS | SCORE) */}
+              <div className="status-hud-metrics">
+                <div
+                  id="statusTabSwitches"
+                  className={`status-item ${
+                    !isLoggedIn
+                      ? 'is-empty'
+                      : hudTabSwitches === 0
+                        ? 'is-filled'
+                        : (hudTabLimit > 0 && hudTabSwitches >= hudTabLimit) || hudTabSwitches >= 2
+                          ? 'is-tab-danger'
+                          : 'is-tab-warn'
+                  }`}
+                  title={`Tab switches: ${hudTabSwitches}`}
+                  aria-label={`Tab switches: ${hudTabSwitches}`}
+                >
+                  <span className="status-label">TABS</span>
+                  <span id="teamTabSwitchesDisplay" className="status-val tabular-nums">
+                    {hudTabSwitches}
+                  </span>
+                </div>
 
-              <div
-                id="statusLang"
-                className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
-                title="Language"
-              >
-                <span id="teamLangDisplay" className="status-val">
-                  {isLoggedIn ? hudLang : <AppIcon name="code" className="text-xs sm:text-sm" />}
-                </span>
-              </div>
+                <div className="status-divider" aria-hidden="true"></div>
 
-              <div className="status-divider" aria-hidden="true"></div>
-
-              <div
-                id="statusTeam"
-                className={`status-item status-item-team min-w-0 ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
-                title={isLoggedIn ? hudTeamLabel : 'NO TEAM'}
-              >
-                <AppIcon name={isLoggedIn ? 'verified_user' : 'shield_person'} className="text-xs sm:text-sm" />
-                <span id="teamNameInput" className="team-val font-bold">
-                  {hudTeamName}
-                </span>
-              </div>
-
-              <div className="status-divider" aria-hidden="true"></div>
-
-              <div
-                id="statusType"
-                className={`status-item ${isLoggedIn ? 'is-filled' : 'is-empty'}`}
-                title="Active Mission"
-              >
-                <span id="teamTypeDisplay" className="status-val">
-                  {hudType}
-                </span>
-              </div>
-
-              <div className="status-divider" aria-hidden="true"></div>
-
-              <div
-                id="statusTabSwitches"
-                className={`status-item ${
-                  !isLoggedIn
-                    ? 'is-empty'
-                    : hudTabSwitches === 0
-                      ? 'is-filled'
-                      : (hudTabLimit > 0 && hudTabSwitches >= hudTabLimit) || hudTabSwitches >= 2
-                        ? 'is-tab-danger'
-                        : 'is-tab-warn'
-                }`}
-                title={`Tab switches: ${hudTabSwitches}`}
-                aria-label={`Tab switches: ${hudTabSwitches}`}
-              >
-                <AppIcon
-                  name={isLoggedIn && hudTabSwitches > 0 ? 'warning' : 'shield_person'}
-                  className="text-[11px] sm:text-xs"
-                />
-                <span id="teamTabSwitchesDisplay" className="status-val tabular-nums">
-                  {hudTabSwitches}
-                </span>
+                <div
+                  id="statusPoints"
+                  className={`status-item ${!isLoggedIn || hudPointsValue < 0 ? 'is-empty' : 'is-filled'}`}
+                  title="Total Current Score"
+                >
+                  <span className="status-label">SCORE</span>
+                  <span id="teamPointsDisplay" className="status-val tabular-nums">
+                    {hudPoints}
+                  </span>
+                </div>
               </div>
 
               {(currentStep === 1 || syncBarPhase !== 'idle') && (
@@ -4732,6 +5686,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                   <Step2Scanner
                     active={currentStep === 2}
                     exiting={exitingStep === 2}
+                    timerExpired={isGlobalTimerRestricted}
                     onScanResult={handleScanResult}
                     onShowToast={showToast}
                     onOpenCameraGuide={(reason) =>
@@ -4803,7 +5758,13 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                     revealKey={revealKey}
                     isLoggedIn={isLoggedIn}
                     isExit={lastSolveExit}
+                    isRepeatSolve={lastSolveRepeat || lastSolveRepeatPenaltyPoints > 0}
                     repeatPenaltyPoints={lastSolveRepeatPenaltyPoints}
+                    onPokemonBallOpen={(key, stageEl, cardEl) => {
+                      ballOpenStageElRef.current = stageEl;
+                      locationCardElRef.current = cardEl ?? null;
+                      setBallOpenedMapRevealKey(key);
+                    }}
                     onShowToast={showToast}
                     celebrationCanvasRef={celebrationCanvasRef}
                     screenRef={screenRef}
@@ -4861,6 +5822,19 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                     setCameraGuideState((prev) => ({ ...prev, visible: false }))
                   }
                   onShowToast={showToast}
+                />
+              )}
+
+              {canUseMapOrb && mapOverlayOpen && (
+                <MapOverlay
+                  visible={mapOverlayOpen}
+                  unlockState={mapUnlockState}
+                  newlyUnlockedIndices={newlyUnlockedMapIndices}
+                  onClose={() => {
+                    setMapOverlayOpen(false);
+                    setHasUnseenMapUpdate(false);
+                    setNewlyUnlockedMapIndices([]);
+                  }}
                 />
               )}
             </Suspense>
@@ -5022,6 +5996,47 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       </div>
 
       <PortraitLockOverlay />
+
+      <Suspense fallback={null}>
+        {currentStep === 4 &&
+          isLoggedIn &&
+          canUseMapOrb &&
+          !lastSolveExit &&
+          !lastSolveRepeat &&
+          lastSolveRepeatPenaltyPoints <= 0 &&
+          !mapOverlayOpen &&
+          ballOpenedMapRevealKey === revealKey &&
+          completedDustRevealKey !== revealKey &&
+          (Boolean(lastMapRewardEvent) ||
+            (Boolean(currentPuzzle) &&
+              resolveEffectiveRevealMode(currentPuzzle) === 'map_celebration')) && (
+            <MapDustTransferOverlay
+              active
+              revealKey={revealKey}
+              mapRewardEvent={lastMapRewardEvent}
+              isMapCelebration={
+                Boolean(currentPuzzle) &&
+                resolveEffectiveRevealMode(currentPuzzle) === 'map_celebration'
+              }
+              screenRef={screenRef}
+              pokeballStageRef={ballOpenStageElRef}
+              locationCardRef={locationCardElRef}
+              orbRef={orbRef}
+              onOrbAbsorb={() => {
+                setHasUnseenMapUpdate(true);
+                setOrbAbsorbPulse(true);
+                if (orbAbsorbTimerRef.current !== null) {
+                  window.clearTimeout(orbAbsorbTimerRef.current);
+                }
+                orbAbsorbTimerRef.current = window.setTimeout(() => {
+                  orbAbsorbTimerRef.current = null;
+                  setOrbAbsorbPulse(false);
+                }, 720);
+              }}
+              onComplete={() => setCompletedDustRevealKey(revealKey)}
+            />
+          )}
+      </Suspense>
       </div>
     </MotionConfig>
   );

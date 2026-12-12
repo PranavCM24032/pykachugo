@@ -12,8 +12,8 @@ interface CustomSelectProps {
   groups?: MissionGroup[];
   placeholder?: string;
   playClick?: boolean;
-  darkBackdrop?: boolean;
   accent?: 'blue' | 'amber' | 'white';
+  size?: 'default' | 'compact';
 }
 
 export const CustomSelect: React.FC<CustomSelectProps> = ({
@@ -25,6 +25,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
   placeholder = 'Select...',
   playClick = true,
   accent = 'blue',
+  size = 'default',
 }) => {
   const [open, setOpen] = useState(false);
   const [menuStyle, setMenuStyle] = useState<React.CSSProperties>({
@@ -247,7 +248,7 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
         aria-expanded={open}
         aria-haspopup="listbox"
         onClick={handleToggle}
-        className={`w-full h-12 bg-[#070b14] border border-slate-800 rounded-lg pl-2.5 pr-2 sm:pl-3 sm:pr-3 text-white text-left flex items-center justify-between gap-2 ${accentStyles} focus:outline-none transition-all cursor-pointer text-[11px] sm:text-xs`}
+        className={`w-full ${size === 'compact' ? 'h-10' : 'h-12'} bg-[#070b14] border border-slate-800 rounded-lg pl-2.5 pr-2 sm:pl-3 sm:pr-3 text-white text-left flex items-center justify-between gap-2 ${accentStyles} focus:outline-none transition-all cursor-pointer text-[11px] sm:text-xs`}
       >
         <span className="flex items-center gap-1.5 sm:gap-2 min-w-0">
           {renderIcon(selectedOption?.icon)}
