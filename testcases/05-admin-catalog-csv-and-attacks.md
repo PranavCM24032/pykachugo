@@ -2,8 +2,8 @@
 
 ### TC-ADM-01: CSV Parser & Formula Injection Protection
 - **Preconditions:** `parseCsvText` and `csvFromRows` in `src/utils/excelCatalog.ts`.
-- **Steps:** Parse UTF-8 BOM CSV with escaped quotes, commas, and multiline cells; serialize rows starting with `=`, `+`, `-`, `@` via `csvFromRows`.
-- **Expected:** Multiline quoted fields parse intact; dangerous spreadsheet formula prefixes are escaped with a leading apostrophe (`'=SUM(...)`, `'+1`, etc.).
+- **Steps:** Parse UTF-8 BOM CSV with escaped quotes, commas, and multiline cells; parse malformed quoting (unclosed quote, quote in an unquoted field, and trailing characters after a closing quote); serialize rows starting with `=`, `+`, `-`, `@` via `csvFromRows`.
+- **Expected:** Multiline quoted fields parse intact; malformed quoting is rejected instead of silently corrupting row values; dangerous spreadsheet formula prefixes are escaped with a leading apostrophe (`'=SUM(...)`, `'+1`, etc.).
 
 ### TC-ADM-02: Teams, Memes & Puzzles CSV Import Validation
 - **Preconditions:** `parseTeamsSpreadsheet`, `parseMemesSpreadsheet`, and `parsePuzzlesSpreadsheet`.

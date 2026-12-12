@@ -37,6 +37,7 @@ export function parseCsvText(text: string): Record<string, unknown>[] {
   let row: string[] = [];
   let field = '';
   let quoted = false;
+  let closedQuote = false;
 
   for (let i = 0; i < normalized.length; i += 1) {
     const char = normalized[i];
@@ -46,22 +47,34 @@ export function parseCsvText(text: string): Record<string, unknown>[] {
         i += 1;
       } else if (char === '"') {
         quoted = false;
+        closedQuote = true;
       } else {
         field += char;
       }
     } else if (char === '"' && field.length === 0) {
       quoted = true;
+    } else if (char === '"') {
+      throw new Error('Invalid CSV: quote inside an unquoted field.');
     } else if (char === ',') {
       row.push(field);
       field = '';
+      closedQuote = false;
     } else if (char === '\n') {
       row.push(field);
       if (row.some((value) => value.trim() !== '')) rows.push(row);
       row = [];
       field = '';
+      closedQuote = false;
     } else if (char !== '\r') {
+      if (closedQuote) {
+        throw new Error('Invalid CSV: unexpected character after a closing quote.');
+      }
       field += char;
     }
+  }
+
+  if (quoted) {
+    throw new Error('Invalid CSV: unterminated quoted field. Check for a missing closing quote.');
   }
 
   if (field.length > 0 || row.length > 0) {

@@ -52,7 +52,9 @@ function isValidHttpUrl(raw: string): boolean {
 }
 
 function parsePositiveInt(raw: string | null, fallback = 0): number {
-  const parsed = Math.floor(Number(raw || ''));
+  const value = String(raw || '').trim();
+  if (!/^\d+$/.test(value)) return fallback;
+  const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1) return fallback;
   return parsed;
 }

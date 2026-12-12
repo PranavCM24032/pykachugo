@@ -737,6 +737,15 @@ const tests: Record<string, TestFn> = {
       );
       assert.equal(badRoot.status, 400);
 
+      const fractionalRoot = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=9.5', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ startCode: 'GO' }),
+        })
+      );
+      assert.equal(fractionalRoot.status, 400);
+
       globalThis.fetch = (async () =>
         new Response('invalid start code', { status: 400 })) as typeof fetch;
       const badCode = await puzzlePoolHandler(
@@ -887,6 +896,12 @@ const tests: Record<string, TestFn> = {
     assert.equal(parsed.length, 2);
     assert.equal(parsed[0].note, 'Line 1\nLine "2"');
     assert.equal(parsed[1].note, 'a,b');
+    assert.throws(
+      () => parseCsvText('name,note\nAlice,"missing closing quote\nBob,valid row'),
+      /unterminated quoted field/i
+    );
+    assert.throws(() => parseCsvText('name,note\nAlice,un"quoted'), /quote inside an unquoted field/i);
+    assert.throws(() => parseCsvText('name,note\nAlice,"quoted"oops'), /after a closing quote/i);
 
     const serialized = csvFromRows([{ safe: 'ok', eq: '=SUM(A1)', plus: '+1', at: '@cmd' }]);
     assert.ok(serialized.includes("'=SUM(A1)"));
@@ -1922,6 +1937,28 @@ const tests: Record<string, TestFn> = {
     } finally {
       globalThis.fetch = prevFetch;
       await wipeAllLocalGameStorage();
+    }
+  },
+
+  'TC-DEP-01': () => {
+    const manifest = JSON.parse(readRepoFile('package.json')) as {
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+      overrides?: Record<string, string>;
+    };
+    const lock = JSON.parse(readRepoFile('package-lock.json')) as {
+      packages?: Record<string, {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+        version?: string;
+      }>;
+    };
+    const root = lock.packages?.[''];
+    assert.ok(root, 'package-lock.json must contain the root package entry');
+    assert.deepEqual(root.dependencies, manifest.dependencies || {});
+    assert.deepEqual(root.devDependencies, manifest.devDependencies || {});
+    for (const [name, version] of Object.entries(manifest.overrides || {})) {
+      assert.equal(lock.packages?.[`node_modules/${name}`]?.version, version, `Lockfile override mismatch for ${name}`);
     }
   },
 };

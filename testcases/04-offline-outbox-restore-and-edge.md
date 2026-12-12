@@ -27,8 +27,8 @@
 
 ### TC-EDGE-06: Puzzle Pool Edge Route (`/api/puzzle-pool`) Validation & Caching
 - **Preconditions:** `api/puzzle-pool.ts` handler with mocked upstream RPC.
-- **Steps:** Send `GET` (405), invalid JSON (400), missing `rootId` (400), overlong `startCode` (400), invalid start code 403 (`invalid start`), and valid `POST` followed by cached hit + `If-None-Match` 304.
-- **Expected:** Validates inputs strictly, propagates 403 without stale cache pollution on bad start code, and caches valid linked pools per `(epoch, version, rootId, sha256(startCode))`.
+- **Steps:** Send `GET` (405), invalid JSON (400), missing, zero, and fractional `rootId` (400), overlong `startCode` (400), invalid start code 403 (`invalid start`), and valid `POST` followed by cached hit + `If-None-Match` 304.
+- **Expected:** Validates inputs strictly and rejects non-integer IDs instead of truncating them; propagates 403 without stale cache pollution on bad start code; caches valid linked pools per `(epoch, version, rootId, sha256(startCode))`.
 
 ### TC-EDGE-07: Restore State Edge Route (`/api/restore-state`) Auth & Validation
 - **Preconditions:** `api/restore-state.ts` handler.
