@@ -2517,7 +2517,7 @@ export const AdminCreatorPanel: React.FC<AdminCreatorPanelProps> = ({
                       </tr>
                       {isResettingKey && (
                         <tr className="bg-slate-900/50">
-                          <td colSpan={7} className="px-4 py-3">
+                          <td colSpan={6} className="px-4 py-3">
                             <form
                               onSubmit={async (e) => {
                                 e.preventDefault();

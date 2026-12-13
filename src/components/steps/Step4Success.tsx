@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
+import { Compass } from 'lucide-react';
 import { AppIcon } from '../ui/AppIcon';
 import {
   getAudioContextTime,
@@ -47,7 +48,13 @@ interface Step4SuccessProps {
   isExit?: boolean;
   isRepeatSolve?: boolean;
   repeatPenaltyPoints?: number;
+  canOpenMap?: boolean;
+  isMapComplete?: boolean;
+  hasMapReward?: boolean;
+  mapUnlockedCount?: number;
+  onOpenMap?: () => void;
   onPokemonBallOpen?: (revealKey: number, stageEl: HTMLDivElement | null) => void;
+  onPokemonRevealComplete?: (revealKey: number, stageEl: HTMLDivElement | null) => void;
   onShowToast: (message: string, type?: 'info' | 'success' | 'error') => void;
   celebrationCanvasRef: React.RefObject<HTMLCanvasElement | null>;
   screenRef: React.RefObject<HTMLDivElement | null>;
@@ -75,7 +82,13 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
   isExit = false,
   isRepeatSolve = false,
   repeatPenaltyPoints = 0,
+  canOpenMap = false,
+  isMapComplete = false,
+  hasMapReward = false,
+  mapUnlockedCount = 0,
+  onOpenMap,
   onPokemonBallOpen,
+  onPokemonRevealComplete,
   onShowToast,
   celebrationCanvasRef,
   screenRef,
@@ -89,6 +102,8 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
   const congratsFiredKeyRef = useRef<string | null>(null);
   const reducedMotionCongratsTimerRef = useRef<number | null>(null);
   const ballOpenNotifiedKeyRef = useRef<number | null>(null);
+  const revealCompleteNotifiedKeyRef = useRef<number | null>(null);
+  const revealCompleteTimerRef = useRef<number | null>(null);
   const celebSessionRef = useRef<number>(0);
   const confettiFnRef = useRef<ReturnType<CreateConfettiInstance> | null>(null);
   const confettiCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -105,9 +120,11 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     isRepeatSolve: boolean;
   }>({ puzzle, nextPuzzles, missionLevel, isExit, isRepeatSolve });
 
-  if (puzzle) {
-    frozenPropsRef.current = { puzzle, nextPuzzles, missionLevel, isExit, isRepeatSolve };
-  }
+  useEffect(() => {
+    if (puzzle) {
+      frozenPropsRef.current = { puzzle, nextPuzzles, missionLevel, isExit, isRepeatSolve };
+    }
+  }, [puzzle, nextPuzzles, missionLevel, isExit, isRepeatSolve]);
 
   const renderPuzzle = puzzle ?? (exiting ? frozenPropsRef.current.puzzle : null);
   const renderNextPuzzles = puzzle
@@ -146,6 +163,26 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     onPokemonBallOpen?.(revealKey, stageRef.current);
   }, [active, isLoggedIn, onPokemonBallOpen, puzzle, revealKey, shouldRunExitReveal]);
 
+  const notifyPokemonRevealComplete = useCallback(() => {
+    if (!active || !isLoggedIn || !puzzle || shouldRunExitReveal) return;
+    if (revealCompleteNotifiedKeyRef.current === revealKey) return;
+    revealCompleteNotifiedKeyRef.current = revealKey;
+    onPokemonRevealComplete?.(revealKey, stageRef.current);
+  }, [active, isLoggedIn, onPokemonRevealComplete, puzzle, revealKey, shouldRunExitReveal]);
+
+  const schedulePokemonRevealComplete = useCallback(
+    (delayMs: number) => {
+      if (!active || !isLoggedIn || !puzzle || shouldRunExitReveal) return;
+      if (revealCompleteNotifiedKeyRef.current === revealKey) return;
+      if (revealCompleteTimerRef.current !== null) return;
+      revealCompleteTimerRef.current = window.setTimeout(() => {
+        revealCompleteTimerRef.current = null;
+        notifyPokemonRevealComplete();
+      }, delayMs);
+    },
+    [active, isLoggedIn, notifyPokemonRevealComplete, puzzle, revealKey, shouldRunExitReveal]
+  );
+
   useEffect(() => {
     if (!active || !isLoggedIn || !puzzle || shouldRunExitReveal) return;
     const prefersReducedMotion =
@@ -157,10 +194,29 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
       },
       prefersReducedMotion ? 250 : 1750
     );
+    const completeFallbackTimer = window.setTimeout(
+      () => {
+        notifyPokemonRevealComplete();
+      },
+      prefersReducedMotion ? 550 : 4150
+    );
     return () => {
       window.clearTimeout(fallbackTimer);
+      window.clearTimeout(completeFallbackTimer);
+      if (revealCompleteTimerRef.current !== null) {
+        window.clearTimeout(revealCompleteTimerRef.current);
+        revealCompleteTimerRef.current = null;
+      }
     };
-  }, [active, isLoggedIn, notifyPokemonBallOpen, puzzle, revealKey, shouldRunExitReveal]);
+  }, [
+    active,
+    isLoggedIn,
+    notifyPokemonBallOpen,
+    notifyPokemonRevealComplete,
+    puzzle,
+    revealKey,
+    shouldRunExitReveal,
+  ]);
 
   useEffect(() => {
     if (!active || !puzzle || repeatPenaltyPoints <= 0 || renderIsExit) return;
@@ -584,6 +640,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
           fired.bounce = true;
           if (!shouldRunExitReveal) {
             stageRef.current?.classList.add('is-bouncing');
+            schedulePokemonRevealComplete(900);
           }
           return;
         }
@@ -608,6 +665,7 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
     revealKey,
     webglUnavailable,
     handleRevealBeat,
+    schedulePokemonRevealComplete,
   ]);
 
   // Immediately silence celebration audio if the trainer leaves/hides the tab mid-celebration
@@ -708,6 +766,9 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
                         stageRef.current?.classList.remove('is-bouncing');
                       } else {
                         stageRef.current?.classList.toggle('is-bouncing', bouncing);
+                        if (bouncing) {
+                          schedulePokemonRevealComplete(900);
+                        }
                       }
                     }}
                   />
@@ -974,6 +1035,30 @@ export const Step4Success: React.FC<Step4SuccessProps> = ({
                 Scan Next Signal
               </motion.button>
             )}
+
+            {/* Explorer Map Button — Always visible after earning a fragment or completing the map */}
+            {canOpenMap &&
+              onOpenMap &&
+              (isMapComplete || isMapCelebration || hasMapReward || mapUnlockedCount > 0) && (
+                <motion.button
+                  type="button"
+                  id="openMapBtn"
+                  whileHover={{ scale: 1.025, y: -1 }}
+                  whileTap={{ scale: 0.96, y: 1 }}
+                  transition={{ type: 'spring', stiffness: 450, damping: 24 }}
+                  onClick={() => {
+                    onOpenMap();
+                  }}
+                  className={`player-cta-width relative z-10 shrink-0 flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 font-pixel text-[clamp(9px,2.4vw,11px)] tracking-wider uppercase cursor-pointer transition-colors ${
+                    isMapComplete
+                      ? 'border-amber-400/80 bg-gradient-to-b from-amber-500/25 to-amber-600/15 text-amber-200 hover:border-amber-300 shadow-[0_0_16px_rgba(251,191,36,0.25)]'
+                      : 'border-cyan-400/60 bg-gradient-to-b from-cyan-500/20 to-slate-900/90 text-cyan-200 hover:border-cyan-300 shadow-[0_0_12px_rgba(34,211,238,0.18)]'
+                  }`}
+                >
+                  <Compass className="w-4 h-4 shrink-0" />
+                  <span>{isMapComplete ? 'OPEN COMPLETED MAP' : 'VIEW EXPLORER MAP'}</span>
+                </motion.button>
+              )}
           </div>
         </div>
       </div>

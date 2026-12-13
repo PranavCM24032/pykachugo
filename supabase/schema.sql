@@ -707,6 +707,10 @@ DECLARE
   v_team RECORD;
   v_lock RECORD;
   v_rl JSONB;
+  v_auth_bucket TEXT;
+  v_auth_limit INTEGER := 20;
+  v_auth_hits TIMESTAMPTZ[];
+  v_auth_recent INTEGER := 0;
   v_team_found BOOLEAN;
   v_session_id TEXT := LOWER(TRIM(COALESCE(p_session_id, '')));
   v_device_id TEXT := LEFT(LOWER(TRIM(COALESCE(p_device_id, ''))), 128);
@@ -752,23 +756,39 @@ BEGIN
   END IF;
 
   v_team_found := FOUND;
-  v_rl := public._check_sliding_rate_limit(
-    'auth:' || CASE
-      WHEN v_team_found THEN UPPER(TRIM(v_team.tid))
-      ELSE 'unknown:' || LEFT(encode(digest(v_email, 'sha256'), 'hex'), 16)
-    END,
-    60,
-    CASE WHEN v_team_found THEN 30 ELSE 20 END
-  );
-  IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
-    RETURN jsonb_build_object(
-      'authorized', FALSE,
-      'reason', 'RATE_LIMITED',
-      'retryAfterSeconds', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5)
-    );
+  v_auth_bucket := 'auth:' || CASE
+    WHEN v_team_found THEN UPPER(TRIM(v_team.tid))
+    ELSE 'unknown:' || LEFT(encode(digest(v_email, 'sha256'), 'hex'), 16)
+  END;
+  v_auth_limit := CASE WHEN v_team_found THEN 30 ELSE 20 END;
+
+  -- Lock-free pre-check prevents row locks & writes on valid logins under 300-user bursts
+  SELECT hit_times INTO v_auth_hits
+  FROM public.rate_limit_windows
+  WHERE bucket_key = v_auth_bucket;
+
+  IF v_auth_hits IS NOT NULL THEN
+    SELECT COUNT(*)::INTEGER INTO v_auth_recent
+    FROM UNNEST(v_auth_hits) AS t
+    WHERE t > (NOW() - INTERVAL '60 seconds');
+    IF v_auth_recent >= v_auth_limit THEN
+      RETURN jsonb_build_object(
+        'authorized', FALSE,
+        'reason', 'RATE_LIMITED',
+        'retryAfterSeconds', 10
+      );
+    END IF;
   END IF;
 
   IF NOT v_team_found THEN
+    v_rl := public._check_sliding_rate_limit(v_auth_bucket, 60, v_auth_limit);
+    IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+      RETURN jsonb_build_object(
+        'authorized', FALSE,
+        'reason', 'RATE_LIMITED',
+        'retryAfterSeconds', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5)
+      );
+    END IF;
     RETURN jsonb_build_object('authorized', FALSE, 'reason', 'NOT_FOUND');
   END IF;
 
@@ -778,6 +798,14 @@ BEGIN
          TRIM(COALESCE(p_security_key, '')) = v_key
          OR crypt(TRIM(COALESCE(p_security_key, '')), v_team.security_key_hash) <> v_team.security_key_hash
        ) THEN
+      v_rl := public._check_sliding_rate_limit(v_auth_bucket, 60, v_auth_limit);
+      IF COALESCE((v_rl->>'allowed')::BOOLEAN, TRUE) = FALSE THEN
+        RETURN jsonb_build_object(
+          'authorized', FALSE,
+          'reason', 'RATE_LIMITED',
+          'retryAfterSeconds', COALESCE((v_rl->>'retry_after_seconds')::INTEGER, 5)
+        );
+      END IF;
       RETURN jsonb_build_object('authorized', FALSE, 'reason', 'INVALID_KEY');
     END IF;
   ELSE
@@ -1419,7 +1447,7 @@ BEGIN
   END IF;
 
   v_rl_bucket := 'starter:' || CASE
-    WHEN v_tid = 'EDGE_CACHE' THEN 'edge'
+    WHEN v_tid = 'EDGE_CACHE' THEN 'edge:' || (floor(random() * 8)::INTEGER)::TEXT
     WHEN v_tid IN ('GUEST', '') AND COALESCE(TRIM(p_session_id), '') <> ''
       THEN 'guest:' || LEFT(encode(digest(TRIM(p_session_id), 'sha256'), 'hex'), 12)
     WHEN v_tid IN ('GUEST', '')
@@ -1561,7 +1589,7 @@ BEGIN
 
   v_rl_bucket := 'pool:' ||
     CASE
-      WHEN v_tid = 'EDGE_CACHE' THEN 'edge'
+      WHEN v_tid = 'EDGE_CACHE' THEN 'edge:' || (floor(random() * 8)::INTEGER)::TEXT
       WHEN v_tid IN ('GUEST', '') AND COALESCE(TRIM(p_session_id), '') <> ''
         THEN 'guest:' || LEFT(encode(digest(TRIM(p_session_id), 'sha256'), 'hex'), 12)
       WHEN v_tid IN ('GUEST', '')

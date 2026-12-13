@@ -94,8 +94,9 @@ function normalizeMapPartIndexList(raw: unknown): number[] {
   const seen = new Set<number>();
   const out: number[] = [];
   for (const item of raw) {
-    const idx = Math.floor(Number(item));
-    if (Number.isSafeInteger(idx) && idx >= 0 && idx < 20 && !seen.has(idx)) {
+    if (typeof item !== 'number' && (typeof item !== 'string' || item.trim() === '')) continue;
+    const idx = Number(item);
+    if (Number.isInteger(idx) && idx >= 0 && idx < 20 && !seen.has(idx)) {
       seen.add(idx);
       out.push(idx);
     }
@@ -293,7 +294,14 @@ export default async function handler(request: Request): Promise<Response> {
 
       let data: Record<string, unknown> | null = null;
       try {
-        data = JSON.parse(upstreamText) as Record<string, unknown>;
+        const parsedUpstream: unknown = JSON.parse(upstreamText);
+        if (!parsedUpstream || typeof parsedUpstream !== 'object' || Array.isArray(parsedUpstream)) {
+          return {
+            status: 502,
+            body: JSON.stringify({ ok: false, error: 'Invalid response from progress store.' }),
+          };
+        }
+        data = parsedUpstream as Record<string, unknown>;
       } catch {
         return {
           status: 502,

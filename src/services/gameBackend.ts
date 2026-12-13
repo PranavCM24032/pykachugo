@@ -985,16 +985,17 @@ export async function authenticateTeamCredentials(
     `auth:${cleanEmail}:${keyDigest}`,
     async () => {
       return requestScheduler.schedule(RequestPriority.CRITICAL, async () => {
-        const rpcTimeoutMs = networkMonitor.getAdaptiveRpcTimeoutMs(12000);
+        const rpcTimeoutMs = networkMonitor.getAdaptiveRpcTimeoutMs(15_000);
         let lastFailure: AuthRpcOutcome = {
           ok: false,
           reason: 'UNAVAILABLE',
           errorMessage: 'Sign-in server is busy right now. Please tap START GO again.',
         };
 
-        for (let attempt = 0; attempt < 2; attempt++) {
+        for (let attempt = 0; attempt < 3; attempt++) {
           if (attempt > 0) {
-            const retryJitter = 300 + Math.floor(Math.random() * 350);
+            const baseWait = attempt === 1 ? 350 : 850;
+            const retryJitter = baseWait + Math.floor(Math.random() * (attempt * 400));
             await new Promise<void>((resolve) => window.setTimeout(resolve, retryJitter));
           }
 
@@ -1033,7 +1034,7 @@ export async function authenticateTeamCredentials(
                 reason: 'UNAVAILABLE',
                 errorMessage: formatSupabaseRpcError(rpcRes.error, 'team sign-in'),
               };
-              if (attempt === 0 && transient && isBrowserOnline()) {
+              if (attempt < 2 && transient && isBrowserOnline()) {
                 continue;
               }
               break;
@@ -2596,7 +2597,7 @@ export async function hydrateSessionFromIndexedDb(epoch: number): Promise<{
   }
 
   let restoredProgressEpoch: number | null = null;
-  const tidKey = String(remembered?.tid || saved?.currentTeamTid || '').trim().toUpperCase();
+  const tidKey = String(saved?.currentTeamTid || remembered?.tid || '').trim().toUpperCase();
   if (tidKey) {
     let signedOut = false;
     try {
@@ -2759,6 +2760,60 @@ export function saveTeamScoreStateLocal(
         registeredAt: nowIso,
         updatedAt: nowIso,
       };
+  activeProgressMap.set(cleanTid, next);
+  void setSessionStateIdb(`progress:${cleanTid}`, next);
+}
+
+export function getTeamMapStateLocal(tid: string): {
+  collectedMapPuzzles: number[];
+  unlockedMapParts: number[];
+  mapCompleted: boolean;
+} {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid) return { collectedMapPuzzles: [], unlockedMapParts: [], mapCompleted: false };
+  const gp = activeProgressMap.get(cleanTid)?.gameplayState;
+  if (!gp) return { collectedMapPuzzles: [], unlockedMapParts: [], mapCompleted: false };
+  return {
+    collectedMapPuzzles: normalizeCollectedPuzzleIds(gp.collectedMapPuzzles),
+    unlockedMapParts: normalizeUnlockedMapParts(gp.unlockedMapParts, MAX_MAP_FRAGMENTS),
+    mapCompleted: Boolean(gp.mapCompleted),
+  };
+}
+
+export function saveTeamMapStateLocal(
+  tid: string,
+  mapState: {
+    collectedMapPuzzles: number[];
+    unlockedMapParts: number[];
+    mapCompleted: boolean;
+  }
+): void {
+  const cleanTid = String(tid || '').trim().toUpperCase();
+  if (!cleanTid) return;
+  const prev = activeProgressMap.get(cleanTid);
+  if (!prev) return;
+  const mergedMapPuzzles = normalizeCollectedPuzzleIds([
+    ...(prev.gameplayState?.collectedMapPuzzles || []),
+    ...(mapState.collectedMapPuzzles || []),
+  ]);
+  const mergedUnlockedMapParts = normalizeUnlockedMapParts(
+    [
+      ...(prev.gameplayState?.unlockedMapParts || []),
+      ...(mapState.unlockedMapParts || []),
+    ],
+    MAX_MAP_FRAGMENTS
+  );
+  const mergedMapCompleted = Boolean(prev.gameplayState?.mapCompleted || mapState.mapCompleted);
+  const next: TeamProgressDoc = {
+    ...prev,
+    gameplayState: {
+      ...(prev.gameplayState || {}),
+      collectedMapPuzzles: mergedMapPuzzles,
+      unlockedMapParts: mergedUnlockedMapParts,
+      mapCompleted: mergedMapCompleted,
+    },
+    updatedAt: new Date().toISOString(),
+  };
   activeProgressMap.set(cleanTid, next);
   void setSessionStateIdb(`progress:${cleanTid}`, next);
 }
@@ -3494,12 +3549,32 @@ export async function submitAndSyncRegistration(params: {
         ? (rTimerOffsetSeconds ?? 0)
         : (rTimerOffsetSeconds ?? teamProgress.timerOffsetSeconds ?? 0);
       const effectiveTimerSession = Math.max(rTimerSession, serverResetTimer ? rTimerSession : localTimerSession);
-      const baseGp =
+      const baseGpRaw =
         rVersion >= (teamProgress.stateVersion ?? 0) &&
         rGameplayState &&
         typeof rGameplayState === 'object'
           ? { ...rGameplayState }
           : { ...(teamProgress.gameplayState || {}) };
+      const regMapPuzzles = normalizeCollectedPuzzleIds([
+        ...(teamProgress.gameplayState?.collectedMapPuzzles || []),
+        ...(rGameplayState?.collectedMapPuzzles || []),
+      ]);
+      const regUnlockedMapParts = normalizeUnlockedMapParts(
+        [
+          ...(teamProgress.gameplayState?.unlockedMapParts || []),
+          ...(rGameplayState?.unlockedMapParts || []),
+        ],
+        MAX_MAP_FRAGMENTS
+      );
+      const regMapCompleted = Boolean(
+        teamProgress.gameplayState?.mapCompleted || rGameplayState?.mapCompleted
+      );
+      const baseGp: PersistedGameplayState = {
+        ...baseGpRaw,
+        collectedMapPuzzles: regMapPuzzles,
+        unlockedMapParts: regUnlockedMapParts,
+        mapCompleted: regMapCompleted,
+      };
       if (effectiveTimerStart) {
         baseGp.globalTimerStartedAt = effectiveTimerStart;
       } else {
@@ -4062,6 +4137,7 @@ export async function recordPuzzleSolveToDb(params: {
   const nextTotalSolveSeconds = prevTotalSolveSeconds + cleanSolveSeconds;
 
   const nextProgress: TeamProgressDoc = {
+    ...(existingProg || {}),
     tid: cleanTid,
     teamName: params.teamName,
     email: resolvedEmail,
@@ -7873,6 +7949,8 @@ export async function startTeamTimerInDb(params: {
   }
 }
 
+const blockStatusCoalescer = new SingleflightCoalescer();
+
 export async function fetchTeamBlockStatus(
   tid = '',
   sessionId = ''
@@ -7894,18 +7972,18 @@ export async function fetchTeamBlockStatus(
 }> {
   const cleanTid = sanitizeCatalogId(String(tid || '').toUpperCase(), 32);
   const cleanSid = String(sessionId || activeTeamSessionIds.get(cleanTid) || '').trim();
-  const localEpoch = Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
-  const localLimits = readLocalTabSwitchLimits();
-  const localTimer = readLocalGlobalTimerConfig();
-  const localMapConfig = readLocalMapConfig();
-  const localSession = Math.max(0, Math.floor(Number(localTimer.session || 0)));
-  const localStart = cleanTid
-    ? readLocalTeamTimerStart(cleanTid, localEpoch, localSession || undefined)
-    : null;
-  const localOffset = cleanTid ? readLocalTeamTimerOffset(cleanTid, localEpoch) : 0;
-  const client = isBrowserOnline() ? getSupabaseClient() : null;
-  if (!client) {
-    return {
+  const coalesceKey = `${cleanTid}:${cleanSid}`;
+  return blockStatusCoalescer.run(coalesceKey, async () => {
+    const localEpoch = Math.max(1, Number(localStorage.getItem(STORAGE_KEYS.gameEpoch) || 1));
+    const localLimits = readLocalTabSwitchLimits();
+    const localTimer = readLocalGlobalTimerConfig();
+    const localMapConfig = readLocalMapConfig();
+    const localSession = Math.max(0, Math.floor(Number(localTimer.session || 0)));
+    const localStart = cleanTid
+      ? readLocalTeamTimerStart(cleanTid, localEpoch, localSession || undefined)
+      : null;
+    const localOffset = cleanTid ? readLocalTeamTimerOffset(cleanTid, localEpoch) : 0;
+    const offlineFallback = {
       epoch: localEpoch,
       isBlocked: false,
       blockedReason: '',
@@ -7921,139 +7999,130 @@ export async function fetchTeamBlockStatus(
       serverNowMs: null,
       fromServer: false,
     };
-  }
-  try {
-    const rpcRes = await withPromiseTimeout(
-      client.rpc('check_team_block_status', {
-        p_tid: cleanTid,
-        p_session_id: cleanSid,
-      }),
-      6000,
-      'check_team_block_status'
-    );
-    if (rpcRes.error || !rpcRes.data || typeof rpcRes.data !== 'object') {
-      return {
-        epoch: localEpoch,
-        isBlocked: false,
-        blockedReason: '',
-        sessionRevoked: false,
-        tabSwitchLimit: localLimits.overall,
-        tabSwitchLimits: localLimits,
-        globalTimer: localTimer,
-        mapConfig: localMapConfig,
-        tabSwitches: 0,
-        teamTimerStartedAt: localStart,
-        teamTimerOffsetSeconds: localOffset,
-        teamTimerSession: localSession,
-        serverNowMs: null,
-        fromServer: false,
+    const client = isBrowserOnline() ? getSupabaseClient() : null;
+    if (!client || !canAttemptSupabaseRequest().allowed) {
+      return offlineFallback;
+    }
+    const startedAt = Date.now();
+    try {
+      const rpcRes = await requestScheduler.schedule(RequestPriority.BACKGROUND, () =>
+        withPromiseTimeout(
+          client.rpc('check_team_block_status', {
+            p_tid: cleanTid,
+            p_session_id: cleanSid,
+          }),
+          networkMonitor.getAdaptiveRpcTimeoutMs(5000),
+          'check_team_block_status'
+        )
+      );
+      if (rpcRes.error || !rpcRes.data || typeof rpcRes.data !== 'object') {
+        if (rpcRes.error) {
+          recordSupabaseCallFailure(
+            Date.now() - startedAt,
+            rpcRes.error.message,
+            isTransientBackendError(rpcRes.error.message)
+          );
+        }
+        return offlineFallback;
+      }
+      recordSupabaseCallSuccess(Date.now() - startedAt);
+      const payload = rpcRes.data as {
+        epoch?: number;
+        isBlocked?: boolean;
+        blockedReason?: string;
+        sessionRevoked?: boolean;
+        tabSwitchLimit?: number;
+        tabSwitchLimits?: unknown;
+        globalTimer?: unknown;
+        mapConfig?: unknown;
+        tabSwitches?: number;
+        teamTimerStartedAt?: number | null;
+        teamTimerOffsetSeconds?: number;
+        teamTimerSession?: number;
+        serverNowMs?: number;
       };
-    }
-    const payload = rpcRes.data as {
-      epoch?: number;
-      isBlocked?: boolean;
-      blockedReason?: string;
-      sessionRevoked?: boolean;
-      tabSwitchLimit?: number;
-      tabSwitchLimits?: unknown;
-      globalTimer?: unknown;
-      mapConfig?: unknown;
-      tabSwitches?: number;
-      teamTimerStartedAt?: number | null;
-      teamTimerOffsetSeconds?: number;
-      teamTimerSession?: number;
-      serverNowMs?: number;
-    };
-    const parsedEpoch = Number(payload.epoch ?? localEpoch);
-    const serverEpoch = Number.isFinite(parsedEpoch) && parsedEpoch >= 1 ? Math.floor(parsedEpoch) : localEpoch;
-    const isBlocked = Boolean(payload.isBlocked);
-    const sessionRevoked = Boolean(payload.sessionRevoked);
-    if ((isBlocked || sessionRevoked) && cleanTid) {
-      await invalidateCachedTeamAuth({ tid: cleanTid }).catch(() => {});
-    }
-    const limits = normalizeTabSwitchLimits(
-      payload.tabSwitchLimits,
-      clampTabLimit(payload.tabSwitchLimit)
-    );
-    writeLocalTabSwitchLimits(limits);
-    const globalTimer =
-      payload.globalTimer !== undefined
-        ? writeLocalGlobalTimerConfig(payload.globalTimer as GlobalTimerConfig, false)
-        : localTimer;
-    const mapConfig =
-      payload.mapConfig !== undefined
-        ? writeLocalMapConfig(normalizeMapConfig(payload.mapConfig), false)
-        : localMapConfig;
-    const rawTeamTimerSession = Number(
-      payload.teamTimerSession ?? globalTimer.session ?? localSession
-    );
-    const teamTimerSession =
-      Number.isFinite(rawTeamTimerSession) && rawTeamTimerSession >= 0
-        ? Math.floor(rawTeamTimerSession)
-        : 0;
-    const rawTeamStart = Number(payload.teamTimerStartedAt ?? 0);
-    const teamTimerStartedAt =
-      Number.isFinite(rawTeamStart) && rawTeamStart > 0 ? Math.floor(rawTeamStart) : null;
-    const teamTimerOffsetSeconds =
-      payload.teamTimerOffsetSeconds !== undefined
-        ? clampTeamTimerOffsetSeconds(payload.teamTimerOffsetSeconds)
-        : localOffset;
-    const rawServerNow = Number(payload.serverNowMs ?? 0);
-    const serverNowMs =
-      Number.isFinite(rawServerNow) && rawServerNow > 0 ? Math.floor(rawServerNow) : null;
-    if (cleanTid && serverEpoch <= localEpoch) {
-      if (teamTimerStartedAt !== null) {
-        const serverReanchored = Boolean(
-          globalTimer.updatedAtMs && teamTimerStartedAt >= globalTimer.updatedAtMs - 10_000
-        );
-        writeLocalTeamTimerStart(
-          cleanTid,
-          serverEpoch,
-          teamTimerStartedAt,
-          teamTimerSession || undefined,
-          teamTimerSession >= 2 || serverReanchored
-        );
-      } else if (teamTimerSession >= 2) {
-        clearLocalTeamTimerState(cleanTid, serverEpoch, teamTimerSession);
+      const parsedEpoch = Number(payload.epoch ?? localEpoch);
+      const serverEpoch = Number.isFinite(parsedEpoch) && parsedEpoch >= 1 ? Math.floor(parsedEpoch) : localEpoch;
+      const isBlocked = Boolean(payload.isBlocked);
+      const sessionRevoked = Boolean(payload.sessionRevoked);
+      if ((isBlocked || sessionRevoked) && cleanTid) {
+        await invalidateCachedTeamAuth({ tid: cleanTid }).catch(() => {});
       }
-      if (payload.teamTimerOffsetSeconds !== undefined) {
-        writeLocalTeamTimerOffset(cleanTid, serverEpoch, teamTimerOffsetSeconds);
+      const limits = normalizeTabSwitchLimits(
+        payload.tabSwitchLimits,
+        clampTabLimit(payload.tabSwitchLimit)
+      );
+      writeLocalTabSwitchLimits(limits);
+      const globalTimer =
+        payload.globalTimer !== undefined
+          ? writeLocalGlobalTimerConfig(payload.globalTimer as GlobalTimerConfig, false)
+          : localTimer;
+      const mapConfig =
+        payload.mapConfig !== undefined
+          ? writeLocalMapConfig(normalizeMapConfig(payload.mapConfig), false)
+          : localMapConfig;
+      const rawTeamTimerSession = Number(
+        payload.teamTimerSession ?? globalTimer.session ?? localSession
+      );
+      const teamTimerSession =
+        Number.isFinite(rawTeamTimerSession) && rawTeamTimerSession >= 0
+          ? Math.floor(rawTeamTimerSession)
+          : 0;
+      const rawTeamStart = Number(payload.teamTimerStartedAt ?? 0);
+      const teamTimerStartedAt =
+        Number.isFinite(rawTeamStart) && rawTeamStart > 0 ? Math.floor(rawTeamStart) : null;
+      const teamTimerOffsetSeconds =
+        payload.teamTimerOffsetSeconds !== undefined
+          ? clampTeamTimerOffsetSeconds(payload.teamTimerOffsetSeconds)
+          : localOffset;
+      const rawServerNow = Number(payload.serverNowMs ?? 0);
+      const serverNowMs =
+        Number.isFinite(rawServerNow) && rawServerNow > 0 ? Math.floor(rawServerNow) : null;
+      if (cleanTid && serverEpoch <= localEpoch) {
+        if (teamTimerStartedAt !== null) {
+          const serverReanchored = Boolean(
+            globalTimer.updatedAtMs && teamTimerStartedAt >= globalTimer.updatedAtMs - 10_000
+          );
+          writeLocalTeamTimerStart(
+            cleanTid,
+            serverEpoch,
+            teamTimerStartedAt,
+            teamTimerSession || undefined,
+            teamTimerSession >= 2 || serverReanchored
+          );
+        } else if (teamTimerSession >= 2) {
+          clearLocalTeamTimerState(cleanTid, serverEpoch, teamTimerSession);
+        }
+        if (payload.teamTimerOffsetSeconds !== undefined) {
+          writeLocalTeamTimerOffset(cleanTid, serverEpoch, teamTimerOffsetSeconds);
+        }
       }
+      return {
+        epoch: serverEpoch,
+        isBlocked,
+        blockedReason: String(payload.blockedReason || '').trim(),
+        sessionRevoked,
+        tabSwitchLimit: limits.overall,
+        tabSwitchLimits: limits,
+        globalTimer,
+        mapConfig,
+        tabSwitches: Math.max(0, Math.floor(Number(payload.tabSwitches || 0))),
+        teamTimerStartedAt,
+        teamTimerOffsetSeconds,
+        teamTimerSession,
+        serverNowMs,
+        fromServer: true,
+      };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      recordSupabaseCallFailure(
+        Date.now() - startedAt,
+        errMsg,
+        isTransientBackendError(errMsg)
+      );
+      return offlineFallback;
     }
-    return {
-      epoch: serverEpoch,
-      isBlocked,
-      blockedReason: String(payload.blockedReason || '').trim(),
-      sessionRevoked,
-      tabSwitchLimit: limits.overall,
-      tabSwitchLimits: limits,
-      globalTimer,
-      mapConfig,
-      tabSwitches: Math.max(0, Math.floor(Number(payload.tabSwitches || 0))),
-      teamTimerStartedAt,
-      teamTimerOffsetSeconds,
-      teamTimerSession,
-      serverNowMs,
-      fromServer: true,
-    };
-  } catch {
-    return {
-      epoch: localEpoch,
-      isBlocked: false,
-      blockedReason: '',
-      sessionRevoked: false,
-      tabSwitchLimit: localLimits.overall,
-      tabSwitchLimits: localLimits,
-      globalTimer: localTimer,
-      mapConfig: localMapConfig,
-      tabSwitches: 0,
-      teamTimerStartedAt: localStart,
-      teamTimerOffsetSeconds: localOffset,
-      teamTimerSession: localSession,
-      serverNowMs: null,
-      fromServer: false,
-    };
-  }
+  });
 }
 
 export async function reportTeamTabSwitchBlock(params: {

@@ -24,6 +24,9 @@ export type SoundName =
   | 'finalCelebration'
   | 'penalty'
   | 'penaltyComplete'
+  | 'mapOpen'
+  | 'mapFragment'
+  | 'mapComplete'
   | string;
 
 const CATCH_FEMALE_VOICE_NAMES = [
@@ -62,8 +65,99 @@ let audioContext: AudioContext | null = null;
 let isMutedState = false;
 let soundEnabled = true;
 let audioInitialized = false;
+let gestureHooksAttached = false;
 let lastUiSoundKey = '';
 let lastUiSoundTime = 0;
+
+const masterBusByContext = new WeakMap<BaseAudioContext, GainNode>();
+const silentUnlockTriggeredByContext = new WeakSet<BaseAudioContext>();
+
+function getMasterAudioBus(ctx: BaseAudioContext): GainNode {
+  const existing = masterBusByContext.get(ctx);
+  if (existing) return existing;
+
+  const master = ctx.createGain();
+  master.gain.value = 1.18;
+
+  const compressor = ctx.createDynamicsCompressor();
+  compressor.threshold.value = -9;
+  compressor.knee.value = 10;
+  compressor.ratio.value = 4.5;
+  compressor.attack.value = 0.002;
+  compressor.release.value = 0.12;
+
+  master.connect(compressor);
+  compressor.connect(ctx.destination);
+  masterBusByContext.set(ctx, master);
+  return master;
+}
+
+function playSilentUnlockSample(ctx: AudioContext): void {
+  if (silentUnlockTriggeredByContext.has(ctx)) return;
+  silentUnlockTriggeredByContext.add(ctx);
+  try {
+    const buf = ctx.createBuffer(1, 1, ctx.sampleRate || 44100);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const g = ctx.createGain();
+    g.gain.value = 0.0001;
+    src.connect(g);
+    g.connect(ctx.destination);
+    src.start(0);
+    src.stop(ctx.currentTime + 0.01);
+  } catch {
+    // ignore iOS/Safari unlock fallback errors
+  }
+}
+
+function unlockAudioFromGesture(): void {
+  if (!soundEnabled || typeof window === 'undefined') return;
+  const ctx = ensureAudioContext();
+  if (ctx) {
+    playSilentUnlockSample(ctx);
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+  }
+  unlockCatchVoice();
+}
+
+function attachEarlyGestureUnlock(): void {
+  if (gestureHooksAttached || typeof document === 'undefined') return;
+  gestureHooksAttached = true;
+  const opts: AddEventListenerOptions = { capture: true, passive: true };
+  document.addEventListener('pointerdown', unlockAudioFromGesture, opts);
+  document.addEventListener('touchstart', unlockAudioFromGesture, opts);
+  document.addEventListener('mousedown', unlockAudioFromGesture, opts);
+  document.addEventListener('keydown', unlockAudioFromGesture, opts);
+  document.addEventListener('click', unlockAudioFromGesture, opts);
+}
+
+attachEarlyGestureUnlock();
+
+function withRunningAudio(run: (ctx: AudioContext, masterBus: GainNode) => void): void {
+  if (!soundEnabled || isMutedState) return;
+  if (!audioContext || audioContext.state === 'closed') {
+    initAudio();
+  }
+  const ctx = ensureAudioContext();
+  if (!ctx || ctx.state === 'closed') return;
+  const bus = getMasterAudioBus(ctx);
+
+  if (ctx.state === 'running') {
+    run(ctx, bus);
+    return;
+  }
+
+  playSilentUnlockSample(ctx);
+  ctx
+    .resume()
+    .then(() => {
+      if (!soundEnabled || isMutedState || ctx.state !== 'running') return;
+      run(ctx, bus);
+    })
+    .catch(() => {});
+}
 
 let catchVoice: SpeechSynthesisVoice | null = null;
 let catchVoiceChecked = false;
@@ -239,137 +333,130 @@ function refreshCatchVoice(): void {
 }
 
 function playWhosThatPokemonMysterySting(): void {
-  if (!soundEnabled || isMutedState || !audioContext) return;
-  try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
-    const now = ctx.currentTime;
+  if (!soundEnabled || isMutedState) return;
+  withRunningAudio((ctx, masterBus) => {
+    try {
+      const now = ctx.currentTime + 0.004;
 
-    const master = ctx.createGain();
-    master.gain.setValueAtTime(0.0001, now);
-    master.gain.exponentialRampToValueAtTime(0.18, now + 0.02);
-    master.gain.setValueAtTime(0.18, now + 0.72);
-    master.gain.exponentialRampToValueAtTime(0.0001, now + 1.05);
+      const master = ctx.createGain();
+      master.gain.setValueAtTime(0.0001, now);
+      master.gain.exponentialRampToValueAtTime(0.24, now + 0.015);
+      master.gain.setValueAtTime(0.24, now + 0.72);
+      master.gain.exponentialRampToValueAtTime(0.0001, now + 1.05);
 
-    // Classic 90s TV broadcast warmth
-    const tv = ctx.createBiquadFilter();
-    tv.type = 'bandpass';
-    tv.frequency.value = 1450;
-    tv.Q.value = 0.75;
-    tv.connect(master);
-    master.connect(ctx.destination);
+      const tv = ctx.createBiquadFilter();
+      tv.type = 'lowpass';
+      tv.frequency.value = 3600;
+      tv.Q.value = 0.7;
+      tv.connect(master);
+      master.connect(masterBus);
 
-    // Snappy brass stab helper (detuned sawtooth pair + punchy lowpass)
-    const brassHit = (freq: number, at: number, dur: number, level: number) => {
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(1100, at);
-      lp.frequency.exponentialRampToValueAtTime(3200, at + 0.045);
-      lp.frequency.exponentialRampToValueAtTime(1600, at + dur);
+      const brassHit = (freq: number, at: number, dur: number, level: number) => {
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(1400, at);
+        lp.frequency.exponentialRampToValueAtTime(3400, at + 0.045);
+        lp.frequency.exponentialRampToValueAtTime(1750, at + dur);
 
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(0.0001, at);
-      g.gain.exponentialRampToValueAtTime(level, at + 0.015);
-      g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, at);
+        g.gain.exponentialRampToValueAtTime(level, at + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
 
-      const o1 = ctx.createOscillator();
-      const o2 = ctx.createOscillator();
-      o1.type = 'sawtooth';
-      o2.type = 'square';
-      o1.frequency.value = freq;
-      o2.frequency.value = freq * 1.005;
-      o1.connect(lp);
-      o2.connect(lp);
-      lp.connect(g);
-      g.connect(tv);
-      o1.start(at);
-      o2.start(at);
-      o1.stop(at + dur + 0.02);
-      o2.stop(at + dur + 0.02);
-    };
+        const o1 = ctx.createOscillator();
+        const o2 = ctx.createOscillator();
+        o1.type = 'square';
+        o2.type = 'sawtooth';
+        o1.frequency.value = freq;
+        o2.frequency.value = freq * 1.004;
+        o1.connect(lp);
+        o2.connect(lp);
+        lp.connect(g);
+        g.connect(tv);
+        o1.start(at);
+        o2.start(at);
+        o1.stop(at + dur + 0.02);
+        o2.stop(at + dur + 0.02);
+      };
 
-    // Punchy "Who's That Pokémon?" / "Kaun Hai Yeh Pokémon?" motif:
-    // Ba-da-da-DUM! (D4 -> E4 -> F#4 -> A4!)
-    brassHit(293.66, now, 0.11, 0.28);
-    brassHit(329.63, now + 0.12, 0.11, 0.28);
-    brassHit(369.99, now + 0.24, 0.12, 0.32);
-    brassHit(440.0, now + 0.39, 0.38, 0.42);
-    brassHit(587.33, now + 0.39, 0.38, 0.24);
+      // Punchy "Who's That Pokémon?" arcade motif (D4 -> E4 -> F#4 -> A4!)
+      brassHit(293.66, now, 0.11, 0.30);
+      brassHit(329.63, now + 0.12, 0.11, 0.30);
+      brassHit(369.99, now + 0.24, 0.12, 0.34);
+      brassHit(440.0, now + 0.39, 0.38, 0.44);
+      brassHit(587.33, now + 0.39, 0.38, 0.26);
 
-    // Snare + bass punch under the sting
-    const nLen = 0.12;
-    const nBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * nLen), ctx.sampleRate);
-    const nd = nBuf.getChannelData(0);
-    for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+      const nLen = 0.12;
+      const nBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * nLen), ctx.sampleRate);
+      const nd = nBuf.getChannelData(0);
+      for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
 
-    [0, 0.39].forEach((offset, idx) => {
-      const src = ctx.createBufferSource();
-      src.buffer = nBuf;
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.value = 1800;
-      const ng = ctx.createGain();
-      ng.gain.setValueAtTime(idx === 1 ? 0.22 : 0.14, now + offset);
-      ng.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.11);
-      src.connect(hp);
-      hp.connect(ng);
-      ng.connect(tv);
-      src.start(now + offset);
-    });
-  } catch (e) {
-    console.warn('Mystery sting failed:', e);
-  }
+      [0, 0.39].forEach((offset, idx) => {
+        const src = ctx.createBufferSource();
+        src.buffer = nBuf;
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.frequency.value = 1700;
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(idx === 1 ? 0.24 : 0.16, now + offset);
+        ng.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.11);
+        src.connect(hp);
+        hp.connect(ng);
+        ng.connect(tv);
+        src.start(now + offset);
+      });
+    } catch (e) {
+      console.warn('Mystery sting failed:', e);
+    }
+  });
 }
 
 function playPokemonRevealFanfare(): void {
-  if (!soundEnabled || isMutedState || !audioContext) return;
-  try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
-    const now = ctx.currentTime;
+  if (!soundEnabled || isMutedState) return;
+  withRunningAudio((ctx, masterBus) => {
+    try {
+      const now = ctx.currentTime + 0.004;
 
-    const master = ctx.createGain();
-    master.gain.setValueAtTime(0.0001, now);
-    master.gain.exponentialRampToValueAtTime(0.2, now + 0.02);
-    master.gain.setValueAtTime(0.18, now + 0.85);
-    master.gain.exponentialRampToValueAtTime(0.0001, now + 1.45);
+      const master = ctx.createGain();
+      master.gain.setValueAtTime(0.0001, now);
+      master.gain.exponentialRampToValueAtTime(0.25, now + 0.015);
+      master.gain.setValueAtTime(0.22, now + 0.85);
+      master.gain.exponentialRampToValueAtTime(0.0001, now + 1.45);
 
-    const tv = ctx.createBiquadFilter();
-    tv.type = 'bandpass';
-    tv.frequency.value = 1550;
-    tv.Q.value = 0.8;
-    tv.connect(master);
-    master.connect(ctx.destination);
+      const tv = ctx.createBiquadFilter();
+      tv.type = 'lowpass';
+      tv.frequency.value = 4200;
+      tv.Q.value = 0.7;
+      tv.connect(master);
+      master.connect(masterBus);
 
-    // Triumphant "It's [Pokemon]! / Yeh Hai [Pokemon]!" brass resolve (D5 -> G5!)
-    const hitNote = (freq: number, at: number, dur: number, level: number, type: OscillatorType = 'sawtooth') => {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = type;
-      osc.frequency.value = freq;
-      g.gain.setValueAtTime(0.0001, at);
-      g.gain.exponentialRampToValueAtTime(level, at + 0.014);
-      g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
-      osc.connect(g);
-      g.connect(tv);
-      osc.start(at);
-      osc.stop(at + dur + 0.02);
-    };
+      const hitNote = (freq: number, at: number, dur: number, level: number, type: OscillatorType = 'square') => {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = type;
+        osc.frequency.value = freq;
+        g.gain.setValueAtTime(0.0001, at);
+        g.gain.exponentialRampToValueAtTime(level, at + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+        osc.connect(g);
+        g.connect(tv);
+        osc.start(at);
+        osc.stop(at + dur + 0.02);
+      };
 
-    hitNote(587.33, now, 0.12, 0.25);
-    hitNote(659.25, now + 0.12, 0.12, 0.26);
-    // Final bright major triumph chord
-    [783.99, 987.77, 1174.66, 1567.98].forEach((freq, idx) => {
-      hitNote(freq, now + 0.25, 0.65, idx === 0 ? 0.28 : 0.18, idx % 2 === 0 ? 'sawtooth' : 'triangle');
-    });
+      hitNote(587.33, now, 0.12, 0.26);
+      hitNote(659.25, now + 0.12, 0.12, 0.28);
+      [783.99, 987.77, 1174.66, 1567.98].forEach((freq, idx) => {
+        hitNote(freq, now + 0.25, 0.65, idx === 0 ? 0.28 : 0.18, idx % 2 === 0 ? 'square' : 'triangle');
+      });
 
-    // Sparkle cascade on reveal
-    [1318.51, 1567.98, 1975.53, 2349.32, 2637.02].forEach((freq, idx) => {
-      hitNote(freq, now + 0.28 + idx * 0.075, 0.22, 0.08, 'sine');
-    });
-  } catch (e) {
-    console.warn('Reveal fanfare failed:', e);
-  }
+      [1318.51, 1567.98, 1975.53, 2349.32, 2637.02].forEach((freq, idx) => {
+        hitNote(freq, now + 0.28 + idx * 0.075, 0.22, 0.09, 'square');
+      });
+    } catch (e) {
+      console.warn('Reveal fanfare failed:', e);
+    }
+  });
 }
 
 function unlockCatchVoice(): void {
@@ -389,45 +476,39 @@ let catchVoiceCleanup: (() => void) | null = null;
 
 function playPokedexCommChirp(kind: 'open' | 'close'): void {
   if (!soundEnabled || isMutedState) return;
-  if (!audioContext || audioContext.state === 'closed') {
-    initAudio();
-  }
-  if (!audioContext) return;
-  try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
-    const now = ctx.currentTime;
+  withRunningAudio((ctx, masterBus) => {
+    try {
+      const now = ctx.currentTime + 0.004;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 3800;
+      lp.connect(masterBus);
 
-    const bp = ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = 1850;
-    bp.Q.value = 1.1;
-    bp.connect(ctx.destination);
+      const tone = (freq: number, at: number, dur: number, level: number) => {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(freq, at);
+        g.gain.setValueAtTime(0.0001, at);
+        g.gain.exponentialRampToValueAtTime(level, at + 0.004);
+        g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+        osc.connect(g);
+        g.connect(lp);
+        osc.start(at);
+        osc.stop(at + dur + 0.01);
+      };
 
-    const tone = (freq: number, at: number, dur: number, level: number) => {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, at);
-      g.gain.setValueAtTime(0.0001, at);
-      g.gain.exponentialRampToValueAtTime(level, at + 0.006);
-      g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
-      osc.connect(g);
-      g.connect(bp);
-      osc.start(at);
-      osc.stop(at + dur + 0.01);
-    };
-
-    if (kind === 'open') {
-      tone(1140, now, 0.036, 0.08);
-      tone(1560, now + 0.038, 0.052, 0.09);
-    } else {
-      tone(1320, now, 0.03, 0.05);
-      tone(880, now + 0.032, 0.045, 0.045);
+      if (kind === 'open') {
+        tone(1174.66, now, 0.036, 0.095);
+        tone(1567.98, now + 0.038, 0.055, 0.11);
+      } else {
+        tone(1318.51, now, 0.032, 0.065);
+        tone(880.0, now + 0.034, 0.048, 0.055);
+      }
+    } catch {
+      // ignore chirp failure
     }
-  } catch {
-    // ignore chirp failure
-  }
+  });
 }
 
 function clearPendingCatchSpeech(): void {
@@ -652,60 +733,55 @@ export function speakTeamRocketCapture(pokemonName: string): void {
 
 function playLevelCompletedChime(): void {
   if (!soundEnabled || isMutedState) return;
-  if (!audioContext || audioContext.state === 'closed') {
-    initAudio();
-  }
-  if (!audioContext) return;
-  try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
-    const now = ctx.currentTime;
+  withRunningAudio((ctx, masterBus) => {
+    try {
+      const now = ctx.currentTime + 0.004;
 
-    const master = ctx.createGain();
-    master.gain.setValueAtTime(0.0001, now);
-    master.gain.exponentialRampToValueAtTime(0.22, now + 0.02);
-    master.gain.setValueAtTime(0.2, now + 0.52);
-    master.gain.exponentialRampToValueAtTime(0.0001, now + 1.05);
-    master.connect(ctx.destination);
+      const master = ctx.createGain();
+      master.gain.setValueAtTime(0.0001, now);
+      master.gain.exponentialRampToValueAtTime(0.26, now + 0.015);
+      master.gain.setValueAtTime(0.24, now + 0.55);
+      master.gain.exponentialRampToValueAtTime(0.0001, now + 1.1);
+      master.connect(masterBus);
 
-    // Warm bright crystal bell arpeggio (C5 -> E5 -> G5 -> C6) leading into the voice
-    const notes: ReadonlyArray<readonly [number, number, number]> = [
-      [523.25, 0.0, 0.32],
-      [659.25, 0.09, 0.34],
-      [783.99, 0.18, 0.38],
-      [1046.5, 0.27, 0.65],
-    ];
-    notes.forEach(([freq, offset, dur]) => {
-      const t = now + offset;
-      const bell = ctx.createOscillator();
-      const shimmer = ctx.createOscillator();
-      const g = ctx.createGain();
-      bell.type = 'triangle';
-      bell.frequency.setValueAtTime(freq, t);
-      shimmer.type = 'sine';
-      shimmer.frequency.setValueAtTime(freq * 2, t);
+      // Crisp Game Boy arcade level-clear arpeggio (C5 -> E5 -> G5 -> C6 -> E6)
+      const notes: ReadonlyArray<readonly [number, number, number]> = [
+        [523.25, 0.0, 0.24],
+        [659.25, 0.085, 0.26],
+        [783.99, 0.17, 0.30],
+        [1046.5, 0.255, 0.65],
+        [1318.51, 0.36, 0.55],
+      ];
+      notes.forEach(([freq, offset, dur]) => {
+        const t = now + offset;
+        const pulse = ctx.createOscillator();
+        const tri = ctx.createOscillator();
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.value = 4600;
+        const g = ctx.createGain();
+        pulse.type = 'square';
+        pulse.frequency.setValueAtTime(freq, t);
+        tri.type = 'triangle';
+        tri.frequency.setValueAtTime(freq * 0.5, t);
 
-      g.gain.setValueAtTime(0.0001, t);
-      g.gain.exponentialRampToValueAtTime(0.24, t + 0.012);
-      g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.24, t + 0.008);
+        g.gain.exponentialRampToValueAtTime(0.0005, t + dur);
 
-      const sg = ctx.createGain();
-      sg.gain.setValueAtTime(0.0001, t);
-      sg.gain.exponentialRampToValueAtTime(0.08, t + 0.01);
-      sg.gain.exponentialRampToValueAtTime(0.0005, t + Math.min(0.28, dur));
-
-      bell.connect(g);
-      shimmer.connect(sg);
-      g.connect(master);
-      sg.connect(master);
-      bell.start(t);
-      shimmer.start(t);
-      bell.stop(t + dur + 0.02);
-      shimmer.stop(t + Math.min(0.3, dur + 0.02));
-    });
-  } catch {
-    // ignore chime errors
-  }
+        pulse.connect(lp);
+        tri.connect(lp);
+        lp.connect(g);
+        g.connect(master);
+        pulse.start(t);
+        tri.start(t);
+        pulse.stop(t + dur + 0.02);
+        tri.stop(t + dur + 0.02);
+      });
+    } catch {
+      // ignore chime errors
+    }
+  });
 }
 
 export function playLevelCompletedAnnouncement(): void {
@@ -820,40 +896,26 @@ export function playLevelCompletedAnnouncement(): void {
 }
 
 export function initAudio(): () => void {
-  if (audioInitialized) return () => {};
+  attachEarlyGestureUnlock();
+  if (audioInitialized && audioContext && audioContext.state !== 'closed') {
+    return () => {};
+  }
   audioInitialized = true;
 
   try {
-    const AudioCtx =
-      typeof window !== 'undefined'
-        ? window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
-        : undefined;
-    if (typeof AudioCtx !== 'function') {
+    const ctx = ensureAudioContext();
+    if (!ctx) {
       soundEnabled = false;
       return () => {};
     }
-    audioContext = new AudioCtx();
+    getMasterAudioBus(ctx);
 
     if (!catchVoiceChecked) refreshCatchVoice();
     if (typeof window !== 'undefined' && window.speechSynthesis && typeof window.speechSynthesis.addEventListener === 'function') {
       window.speechSynthesis.addEventListener('voiceschanged', refreshCatchVoice);
     }
 
-    const unlockAudio = () => {
-      if (audioContext && audioContext.state === 'suspended') {
-        audioContext.resume().catch(() => {});
-      }
-      unlockCatchVoice();
-    };
-
-    document.addEventListener('pointerdown', unlockAudio, { passive: true });
-    document.addEventListener('touchstart', unlockAudio, { passive: true });
-    document.addEventListener('keydown', unlockAudio, { passive: true });
-
     return () => {
-      document.removeEventListener('pointerdown', unlockAudio);
-      document.removeEventListener('touchstart', unlockAudio);
-      document.removeEventListener('keydown', unlockAudio);
       if (typeof window !== 'undefined' && window.speechSynthesis && typeof window.speechSynthesis.removeEventListener === 'function') {
         window.speechSynthesis.removeEventListener('voiceschanged', refreshCatchVoice);
       }
@@ -1319,7 +1381,7 @@ function playCelebrationBuffer(buf: AudioBuffer, startTime: number, volume: numb
   g.gain.setValueAtTime(0, startTime);
   g.gain.linearRampToValueAtTime(vol, startTime + CELEBRATION_FADE_IN);
   src.connect(g);
-  g.connect(audioContext.destination);
+  g.connect(getMasterAudioBus(audioContext));
   finalCelebSources.add(src);
   finalCelebGains.add(g);
   src.onended = () => {
@@ -1521,7 +1583,7 @@ function playMiniCelebrationBuffer(
   g.gain.exponentialRampToValueAtTime(0.0001, startTime + playDur);
 
   src.connect(g);
-  g.connect(ctx.destination);
+  g.connect(getMasterAudioBus(ctx));
   miniCelebMelodyGains.add(g);
   miniCelebMelodySources.add(src);
   src.onended = () => {
@@ -1611,7 +1673,7 @@ function scheduleVictoryPianoPhrase(
   limiter.attack.value = 0.003;
   limiter.release.value = 0.14;
   master.connect(limiter);
-  limiter.connect(ctx.destination);
+  limiter.connect(getMasterAudioBus(ctx));
   miniCelebMelodyGains.add(master);
 
   // Original cheerful victory melody
@@ -1808,8 +1870,7 @@ export function playMiniCelebration(
 
 export function playSound(soundName: SoundName, volume = 0.3): void {
   if (!soundEnabled || isMutedState) return;
-  if (!audioContext) initAudio();
-  if (!audioContext) return;
+  if (!audioContext || audioContext.state === 'closed') initAudio();
 
   const safeSoundName = String(soundName || 'click');
 
@@ -1819,14 +1880,20 @@ export function playSound(soundName: SoundName, volume = 0.3): void {
     safeSoundName === 'ok' ||
     safeSoundName === 'cancel' ||
     safeSoundName === 'toggle' ||
-    safeSoundName === 'submit'
+    safeSoundName === 'submit' ||
+    safeSoundName === 'mapOpen'
   ) {
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (safeSoundName === lastUiSoundKey && nowMs - lastUiSoundTime < 45) {
+    if (safeSoundName === lastUiSoundKey && nowMs - lastUiSoundTime < 35) {
       return;
     }
     lastUiSoundKey = safeSoundName;
     lastUiSoundTime = nowMs;
+  }
+
+  if (safeSoundName === 'finalCelebration') {
+    playFinalCelebration(volume);
+    return;
   }
 
   if (safeSoundName.startsWith('http') || safeSoundName.endsWith('.mp3') || safeSoundName.endsWith('.ogg')) {
@@ -1840,506 +1907,362 @@ export function playSound(soundName: SoundName, volume = 0.3): void {
     }
   }
 
-  try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
-    const sfxMaster = ctx.createGain();
-    const clampedVol = Math.max(0.02, Math.min(1, Number.isFinite(volume) ? volume : 0.3));
-    sfxMaster.gain.value = Math.min(2.2, clampedVol / 0.3);
-    sfxMaster.connect(ctx.destination);
+  withRunningAudio((ctx, masterBus) => {
+    try {
+      const sfxMaster = ctx.createGain();
+      const clampedVol = Math.max(0.04, Math.min(1, Number.isFinite(volume) ? volume : 0.3));
+      sfxMaster.gain.value = Math.min(2.3, (clampedVol / 0.3) * 1.15);
 
-    const createOsc = (freq: number, type: OscillatorType, startTime: number, duration: number, gain: number) => {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = type;
-      osc.frequency.setValueAtTime(freq, startTime);
-      g.gain.setValueAtTime(Math.max(0.0001, gain), startTime);
-      g.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
-      osc.connect(g);
-      g.connect(sfxMaster);
-      osc.start(startTime);
-      osc.stop(startTime + duration + 0.01);
-    };
+      // Warm DMG-01 / GBA arcade console speaker lowpass so pulse waves are punchy & pleasant
+      const arcadeTone = ctx.createBiquadFilter();
+      arcadeTone.type = 'lowpass';
+      arcadeTone.frequency.value = 5400;
+      arcadeTone.Q.value = 0.65;
+      sfxMaster.connect(arcadeTone);
+      arcadeTone.connect(masterBus);
 
-    const now = ctx.currentTime;
-
-    switch (safeSoundName) {
-      case 'click': {
-        // Tactile Pokédex micro-switch tap + crystal blip
+      const gbOsc = (
+        freq: number,
+        type: OscillatorType,
+        startTime: number,
+        duration: number,
+        gain: number,
+        endFreq?: number
+      ) => {
         const osc = ctx.createOscillator();
         const g = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(620, now);
-        osc.frequency.exponentialRampToValueAtTime(980, now + 0.032);
-        g.gain.setValueAtTime(0.0001, now);
-        g.gain.exponentialRampToValueAtTime(0.11, now + 0.004);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.055);
+        osc.type = type;
+        osc.frequency.setValueAtTime(Math.max(24, freq), startTime);
+        if (endFreq && endFreq !== freq) {
+          osc.frequency.exponentialRampToValueAtTime(Math.max(24, endFreq), startTime + duration);
+        }
+        const atk = Math.min(0.005, duration * 0.25);
+        g.gain.setValueAtTime(0.0001, startTime);
+        g.gain.exponentialRampToValueAtTime(Math.max(0.0004, gain), startTime + atk);
+        g.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
         osc.connect(g);
         g.connect(sfxMaster);
-        osc.start(now);
-        osc.stop(now + 0.065);
-        createOsc(1320, 'sine', now + 0.008, 0.04, 0.045);
-        break;
-      }
-      case 'ok': {
-        // Classic bright two-note Pokédex "OK / Confirm" chime (E5 -> B5)
-        createOsc(659.25, 'triangle', now, 0.065, 0.12);
-        createOsc(659.25, 'sine', now, 0.065, 0.06);
-        createOsc(987.77, 'triangle', now + 0.052, 0.13, 0.14);
-        createOsc(1975.53, 'sine', now + 0.052, 0.09, 0.035);
-        break;
-      }
-      case 'cancel': {
-        // Gentle downward two-note Pokédex "Back / Cancel" chirp (D5 -> G4)
-        createOsc(587.33, 'sine', now, 0.055, 0.09);
-        createOsc(392.0, 'triangle', now + 0.045, 0.1, 0.1);
-        break;
-      }
-      case 'toggle': {
-        // Crisp switch / dropdown toggle tick
-        const osc = ctx.createOscillator();
-        const g = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(540, now);
-        osc.frequency.exponentialRampToValueAtTime(860, now + 0.028);
-        g.gain.setValueAtTime(0.0001, now);
-        g.gain.exponentialRampToValueAtTime(0.09, now + 0.004);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + 0.045);
-        osc.connect(g);
-        g.connect(sfxMaster);
-        osc.start(now);
-        osc.stop(now + 0.055);
-        break;
-      }
-      case 'keystroke': {
-        // Whisper-soft terminal key tick with tiny organic pitch shift
-        const jitter = 0.96 + Math.random() * 0.08;
-        createOsc(1080 * jitter, 'sine', now, 0.024, 0.035);
-        createOsc(520 * jitter, 'triangle', now, 0.018, 0.025);
-        break;
-      }
-      case 'scanFound': {
-        // Pokédex radar lock-on ping
-        createOsc(1046.5, 'sine', now, 0.055, 0.11);
-        createOsc(1318.51, 'triangle', now + 0.055, 0.11, 0.13);
-        createOsc(1567.98, 'sine', now + 0.11, 0.14, 0.09);
-        break;
-      }
-      case 'materialize': {
-        // Energy particles coalescing into glowing silhouette -> reveal shimmer
-        const sweep = ctx.createOscillator();
-        const sweepG = ctx.createGain();
-        sweep.type = 'sine';
-        sweep.frequency.setValueAtTime(340, now);
-        sweep.frequency.exponentialRampToValueAtTime(1240, now + 0.72);
-        sweepG.gain.setValueAtTime(0.0001, now);
-        sweepG.gain.exponentialRampToValueAtTime(0.1, now + 0.18);
-        sweepG.gain.exponentialRampToValueAtTime(0.0001, now + 0.78);
-        sweep.connect(sweepG);
-        sweepG.connect(sfxMaster);
-        sweep.start(now);
-        sweep.stop(now + 0.8);
+        osc.start(startTime);
+        osc.stop(startTime + duration + 0.012);
+      };
 
-        [880, 1108.73, 1318.51, 1760].forEach((freq, i) => {
-          createOsc(freq, 'sine', now + 0.1 + i * 0.13, 0.34, 0.065);
-        });
-        break;
-      }
-      case 'success':
-        createOsc(523.25, 'sine', now, 0.4, 0.1);
-        createOsc(659.25, 'sine', now + 0.1, 0.4, 0.08);
-        createOsc(783.99, 'sine', now + 0.2, 0.4, 0.05);
-        createOsc(1046.5, 'sine', now + 0.3, 0.5, 0.1);
-        break;
-      case 'error': {
-        createOsc(110, 'square', now, 0.3, 0.15);
-        createOsc(115, 'square', now, 0.3, 0.1);
-        const noiseBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.2), ctx.sampleRate);
+      const gbNoise = (
+        startTime: number,
+        duration: number,
+        gain: number,
+        bandHz = 1800,
+        endBandHz = 600
+      ) => {
+        const len = Math.max(128, Math.floor(ctx.sampleRate * duration));
+        const noiseBuf = ctx.createBuffer(1, len, ctx.sampleRate);
         const noiseData = noiseBuf.getChannelData(0);
-        for (let i = 0; i < noiseData.length; i++) noiseData[i] = Math.random() * 2 - 1;
-        const noiseSrc = ctx.createBufferSource();
-        noiseSrc.buffer = noiseBuf;
-        const noiseGain = ctx.createGain();
-        noiseGain.gain.setValueAtTime(0.05, now);
-        noiseGain.gain.linearRampToValueAtTime(0, now + 0.2);
-        noiseSrc.connect(noiseGain);
-        noiseGain.connect(sfxMaster);
-        noiseSrc.start(now);
-        break;
-      }
-      case 'victory':
-        [523.25, 659.25, 783.99, 1046.5, 1318.51].forEach((f, i) => {
-          createOsc(f, 'sine', now + i * 0.1, 0.6, 0.15 - i * 0.02);
-        });
-        break;
-      case 'scanStart':
-        for (let i = 0; i < 5; i++) {
-          const osc = ctx.createOscillator();
-          const g = ctx.createGain();
-          osc.frequency.setValueAtTime(200 + i * 100, now + i * 0.1);
-          osc.frequency.exponentialRampToValueAtTime(800 + i * 100, now + i * 0.1 + 0.2);
-          g.gain.setValueAtTime(0.05, now + i * 0.1);
-          g.gain.linearRampToValueAtTime(0, now + i * 0.1 + 0.2);
-          osc.connect(g);
-          g.connect(sfxMaster);
-          osc.start(now + i * 0.1);
-          osc.stop(now + i * 0.1 + 0.2);
+        // Quantized staircase noise for authentic 8-bit Game Boy LFSR crunch
+        let held = 0;
+        for (let i = 0; i < len; i++) {
+          if (i % 4 === 0) held = Math.random() * 2 - 1;
+          noiseData[i] = held;
         }
-        break;
-      case 'penaltyReset':
-        createOsc(80, 'square', now, 0.4, 0.2);
-        createOsc(60, 'square', now + 0.1, 0.5, 0.15);
-        break;
-      case 'hintStart':
-        for (let i = 0; i < 8; i++) {
-          createOsc(1000 + Math.random() * 500, 'sine', now + i * 0.05, 0.1, 0.03);
-        }
-        break;
-      case 'hintReveal':
-        createOsc(880, 'sine', now, 0.2, 0.1);
-        createOsc(1760, 'sine', now + 0.1, 0.3, 0.05);
-        break;
-      case 'submit':
-        // Punchy terminal data transmission chirp
-        createOsc(440, 'triangle', now, 0.06, 0.12);
-        createOsc(659.25, 'sine', now + 0.04, 0.09, 0.11);
-        break;
-      case 'powerUp': {
-        const oscP = ctx.createOscillator();
-        const gP = ctx.createGain();
-        oscP.frequency.setValueAtTime(140, now);
-        oscP.frequency.exponentialRampToValueAtTime(1180, now + 0.85);
-        gP.gain.setValueAtTime(0.0001, now);
-        gP.gain.exponentialRampToValueAtTime(0.18, now + 0.18);
-        gP.gain.exponentialRampToValueAtTime(0.0001, now + 0.9);
-        oscP.connect(gP);
-        gP.connect(sfxMaster);
-        oscP.start(now);
-        oscP.stop(now + 0.92);
-        break;
-      }
-      case 'victoryLong':
-        [523.25, 523.25, 523.25, 523.25, 415.3, 466.16, 523.25, 466.16, 523.25].forEach((f, i) => {
-          createOsc(f, 'square', now + i * 0.15, 0.1, 0.1);
-        });
-        break;
-      case 'hologram': {
-        createOsc(880, 'sine', now, 0.05, 0.3);
-        createOsc(1760, 'sine', now + 0.05, 0.05, 0.2);
-        const oscH = ctx.createOscillator();
-        const gH = ctx.createGain();
-        oscH.type = 'sawtooth';
-        oscH.frequency.setValueAtTime(440, now);
-        oscH.frequency.exponentialRampToValueAtTime(880, now + 0.5);
-        gH.gain.setValueAtTime(0.1, now);
-        gH.gain.exponentialRampToValueAtTime(0.01, now + 0.5);
-        oscH.connect(gH);
-        gH.connect(sfxMaster);
-        oscH.start(now);
-        oscH.stop(now + 0.5);
-        break;
-      }
-      case 'pokeballDrop': {
-        const tImpact = now;
-
-        // Deep heavy sub-weight impact thud (fast 4ms attack so it feels physical)
-        const thud = ctx.createOscillator();
-        const thudG = ctx.createGain();
-        const thudLp = ctx.createBiquadFilter();
-        thud.type = 'sine';
-        thud.frequency.setValueAtTime(145, tImpact);
-        thud.frequency.exponentialRampToValueAtTime(42, tImpact + 0.22);
-        thudLp.type = 'lowpass';
-        thudLp.frequency.value = 380;
-        thudLp.Q.value = 0.7;
-        thudG.gain.setValueAtTime(0.0001, tImpact);
-        thudG.gain.exponentialRampToValueAtTime(0.36, tImpact + 0.004);
-        thudG.gain.exponentialRampToValueAtTime(0.001, tImpact + 0.25);
-        thud.connect(thudLp);
-        thudLp.connect(thudG);
-        thudG.connect(sfxMaster);
-        thud.start(tImpact);
-        thud.stop(tImpact + 0.27);
-
-        // Solid metallic-ceramic shell knock against the stage deck
-        const shell = ctx.createOscillator();
-        const shellG = ctx.createGain();
-        const shellLp = ctx.createBiquadFilter();
-        shell.type = 'triangle';
-        shell.frequency.setValueAtTime(320, tImpact);
-        shell.frequency.exponentialRampToValueAtTime(88, tImpact + 0.065);
-        shellLp.type = 'lowpass';
-        shellLp.frequency.value = 920;
-        shellG.gain.setValueAtTime(0.0001, tImpact);
-        shellG.gain.exponentialRampToValueAtTime(0.22, tImpact + 0.003);
-        shellG.gain.exponentialRampToValueAtTime(0.001, tImpact + 0.085);
-        shell.connect(shellLp);
-        shellLp.connect(shellG);
-        shellG.connect(sfxMaster);
-        shell.start(tImpact);
-        shell.stop(tImpact + 0.1);
-
-        // Short damped floor-contact burst
-        const airLen = 0.1;
-        const airBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * airLen), ctx.sampleRate);
-        const airData = airBuf.getChannelData(0);
-        for (let i = 0; i < airData.length; i++) airData[i] = Math.random() * 2 - 1;
-        const air = ctx.createBufferSource();
-        air.buffer = airBuf;
-        const airBp = ctx.createBiquadFilter();
-        airBp.type = 'bandpass';
-        airBp.frequency.setValueAtTime(620, tImpact);
-        airBp.frequency.exponentialRampToValueAtTime(190, tImpact + 0.09);
-        airBp.Q.value = 0.9;
-        const airG = ctx.createGain();
-        airG.gain.setValueAtTime(0.0001, tImpact);
-        airG.gain.exponentialRampToValueAtTime(0.11, tImpact + 0.004);
-        airG.gain.exponentialRampToValueAtTime(0.001, tImpact + 0.095);
-        air.connect(airBp);
-        airBp.connect(airG);
-        airG.connect(sfxMaster);
-        air.start(tImpact);
-        break;
-      }
-      case 'pokemonHop': {
-        // Light upward hop puff as the Pokémon jumps off the pedestal
-        const hop = ctx.createOscillator();
-        const hopG = ctx.createGain();
-        hop.type = 'sine';
-        hop.frequency.setValueAtTime(210, now);
-        hop.frequency.exponentialRampToValueAtTime(360, now + 0.075);
-        hopG.gain.setValueAtTime(0.0001, now);
-        hopG.gain.exponentialRampToValueAtTime(0.075, now + 0.012);
-        hopG.gain.exponentialRampToValueAtTime(0.0001, now + 0.085);
-        hop.connect(hopG);
-        hopG.connect(sfxMaster);
-        hop.start(now);
-        hop.stop(now + 0.095);
-        break;
-      }
-      case 'pokemonBounce': {
-        // Cushioned stage pad landing thump + soft springy rebound
-        const padThump = ctx.createOscillator();
-        const padThumpG = ctx.createGain();
-        padThump.type = 'sine';
-        padThump.frequency.setValueAtTime(155, now);
-        padThump.frequency.exponentialRampToValueAtTime(56, now + 0.13);
-        padThumpG.gain.setValueAtTime(0.0001, now);
-        padThumpG.gain.exponentialRampToValueAtTime(0.24, now + 0.005);
-        padThumpG.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
-        padThump.connect(padThumpG);
-        padThumpG.connect(sfxMaster);
-        padThump.start(now);
-        padThump.stop(now + 0.17);
-
-        // Soft elastic stage spring tone
-        const spring = ctx.createOscillator();
-        const springG = ctx.createGain();
-        const springLp = ctx.createBiquadFilter();
-        spring.type = 'triangle';
-        spring.frequency.setValueAtTime(260, now);
-        spring.frequency.exponentialRampToValueAtTime(135, now + 0.045);
-        spring.frequency.exponentialRampToValueAtTime(205, now + 0.11);
-        springLp.type = 'lowpass';
-        springLp.frequency.value = 980;
-        springG.gain.setValueAtTime(0.0001, now);
-        springG.gain.exponentialRampToValueAtTime(0.11, now + 0.006);
-        springG.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
-        spring.connect(springLp);
-        springLp.connect(springG);
-        springG.connect(sfxMaster);
-        spring.start(now);
-        spring.stop(now + 0.13);
-        break;
-      }
-      case 'pokeballOpen': {
-        const click = ctx.createOscillator();
-        const clickG = ctx.createGain();
-        click.type = 'sine';
-        click.frequency.setValueAtTime(760, now);
-        click.frequency.exponentialRampToValueAtTime(320, now + 0.09);
-        clickG.gain.setValueAtTime(0.0001, now);
-        clickG.gain.exponentialRampToValueAtTime(0.12, now + 0.012);
-        clickG.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-        click.connect(clickG);
-        clickG.connect(sfxMaster);
-        click.start(now);
-        click.stop(now + 0.1);
-
-        const t2 = now + 0.15;
-        const nLen = 0.28;
-        const noiseBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * nLen), ctx.sampleRate);
-        const nd = noiseBuf.getChannelData(0);
-        for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
-        const noiseSrc = ctx.createBufferSource();
-        noiseSrc.buffer = noiseBuf;
+        const src = ctx.createBufferSource();
+        src.buffer = noiseBuf;
         const bp = ctx.createBiquadFilter();
         bp.type = 'bandpass';
-        bp.frequency.setValueAtTime(2400, t2);
-        bp.frequency.exponentialRampToValueAtTime(450, t2 + 0.27);
-        bp.Q.value = 1.1;
-        const nG = ctx.createGain();
-        nG.gain.setValueAtTime(0.0001, t2);
-        nG.gain.exponentialRampToValueAtTime(0.16, t2 + 0.03);
-        nG.gain.exponentialRampToValueAtTime(0.001, t2 + 0.29);
-        noiseSrc.connect(bp);
-        bp.connect(nG);
-        nG.connect(sfxMaster);
-        noiseSrc.start(t2);
+        bp.frequency.setValueAtTime(bandHz, startTime);
+        bp.frequency.exponentialRampToValueAtTime(Math.max(120, endBandHz), startTime + duration);
+        bp.Q.value = 1.2;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(Math.max(0.0002, gain), startTime);
+        g.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+        src.connect(bp);
+        bp.connect(g);
+        g.connect(sfxMaster);
+        src.start(startTime);
+        src.stop(startTime + duration + 0.01);
+      };
 
-        const pop = ctx.createOscillator();
-        const popG = ctx.createGain();
-        pop.type = 'sine';
-        pop.frequency.setValueAtTime(190, t2);
-        pop.frequency.exponentialRampToValueAtTime(55, t2 + 0.12);
-        popG.gain.setValueAtTime(0.0001, t2);
-        popG.gain.exponentialRampToValueAtTime(0.2, t2 + 0.02);
-        popG.gain.exponentialRampToValueAtTime(0.001, t2 + 0.2);
-        pop.connect(popG);
-        popG.connect(sfxMaster);
-        pop.start(t2);
-        pop.stop(t2 + 0.22);
+      const now = ctx.currentTime + 0.004;
 
-        const t3 = now + 0.35;
-        const hum = ctx.createOscillator();
-        const humG = ctx.createGain();
-        hum.type = 'sine';
-        hum.frequency.setValueAtTime(240, t3);
-        hum.frequency.exponentialRampToValueAtTime(1150, t3 + 0.65);
-        const lfo = ctx.createOscillator();
-        const lfoG = ctx.createGain();
-        lfo.frequency.setValueAtTime(19, t3);
-        lfoG.gain.setValueAtTime(5, t3);
-        lfoG.gain.exponentialRampToValueAtTime(95, t3 + 0.55);
-        lfo.connect(lfoG);
-        lfoG.connect(hum.frequency);
-        lfo.start(t3);
-        lfo.stop(t3 + 0.68);
-        humG.gain.setValueAtTime(0.0001, t3);
-        humG.gain.exponentialRampToValueAtTime(0.14, t3 + 0.14);
-        humG.gain.exponentialRampToValueAtTime(0.001, t3 + 0.68);
-        hum.connect(humG);
-        humG.connect(sfxMaster);
-        hum.start(t3);
-        hum.stop(t3 + 0.72);
+      switch (safeSoundName) {
+        case 'click': {
+          // Crisp Game Boy A-button blip (B5 -> E6 micro-pip + triangle thump)
+          gbOsc(987.77, 'square', now, 0.038, 0.18, 1318.51);
+          gbOsc(493.88, 'triangle', now, 0.032, 0.12, 659.25);
+          break;
+        }
+        case 'ok': {
+          // Iconic handheld confirm double-chirp (B5 -> E6)
+          gbOsc(987.77, 'square', now, 0.048, 0.19);
+          gbOsc(493.88, 'triangle', now, 0.048, 0.13);
+          gbOsc(1318.51, 'square', now + 0.046, 0.115, 0.21);
+          gbOsc(659.25, 'triangle', now + 0.046, 0.115, 0.14);
+          break;
+        }
+        case 'cancel': {
+          // Classic Game Boy B-button back chirp (E5 -> A4)
+          gbOsc(659.25, 'square', now, 0.045, 0.16);
+          gbOsc(440.0, 'square', now + 0.042, 0.088, 0.15, 392.0);
+          gbOsc(220.0, 'triangle', now + 0.042, 0.09, 0.12);
+          break;
+        }
+        case 'toggle': {
+          // Snappy Game Boy menu cursor switch tick
+          gbOsc(783.99, 'square', now, 0.034, 0.16, 1174.66);
+          gbOsc(392.0, 'triangle', now, 0.03, 0.1);
+          break;
+        }
+        case 'keystroke': {
+          // Crisp Pokédex terminal 8-bit key pip with tiny organic pitch step
+          const jitter = 0.96 + Math.random() * 0.08;
+          gbOsc(940 * jitter, 'square', now, 0.022, 0.095);
+          gbOsc(470 * jitter, 'triangle', now, 0.02, 0.08);
+          break;
+        }
+        case 'submit': {
+          // Punchy 8-bit arcade data lock-in burst (C5 -> G5 -> C6)
+          gbOsc(523.25, 'square', now, 0.045, 0.18);
+          gbOsc(783.99, 'square', now + 0.042, 0.045, 0.19);
+          gbOsc(1046.5, 'square', now + 0.084, 0.095, 0.21);
+          gbOsc(261.63, 'triangle', now + 0.084, 0.1, 0.15);
+          break;
+        }
+        case 'scanStart': {
+          // Pokédex radar sweep arpeggio (A4 -> C#5 -> E5 -> A5)
+          [440.0, 554.37, 659.25, 880.0].forEach((f, i) => {
+            gbOsc(f, 'square', now + i * 0.055, 0.07, 0.15);
+            gbOsc(f * 0.5, 'triangle', now + i * 0.055, 0.07, 0.1);
+          });
+          break;
+        }
+        case 'scanFound': {
+          // Classic Game Boy QR radar lock-on ping (E5 -> G#5 -> B5 -> E6)
+          [659.25, 830.61, 987.77, 1318.51].forEach((f, i) => {
+            gbOsc(f, 'square', now + i * 0.042, i === 3 ? 0.14 : 0.06, 0.18);
+          });
+          gbOsc(329.63, 'triangle', now + 0.126, 0.15, 0.14);
+          break;
+        }
+        case 'materialize': {
+          // Sparkly 8-bit energy teleport coalescence
+          gbOsc(392.0, 'square', now, 0.42, 0.14, 1567.98);
+          [587.33, 880.0, 1174.66, 1760.0].forEach((freq, i) => {
+            gbOsc(freq, i % 2 === 0 ? 'square' : 'triangle', now + 0.07 + i * 0.09, 0.18, 0.13);
+          });
+          break;
+        }
+        case 'mapOpen': {
+          // Crisp Explorer Map unfold arcade flourish (E5 -> G5 -> B5 -> E6)
+          [659.25, 783.99, 987.77, 1318.51].forEach((freq, i) => {
+            gbOsc(freq, 'square', now + i * 0.036, i === 3 ? 0.16 : 0.06, 0.15);
+          });
+          gbOsc(329.63, 'triangle', now, 0.22, 0.13);
+          break;
+        }
+        case 'mapFragment': {
+          // Classic "Item Get!" shimmering shard fanfare (G5 -> B5 -> D6 -> G6)
+          [783.99, 987.77, 1174.66, 1567.98].forEach((freq, i) => {
+            gbOsc(freq, 'square', now + i * 0.055, i === 3 ? 0.24 : 0.075, 0.18);
+          });
+          gbOsc(392.0, 'triangle', now + 0.165, 0.26, 0.16);
+          break;
+        }
+        case 'mapComplete': {
+          // Triumphant "Full Map Unlocked!" Game Boy arcade fanfare
+          const notes: ReadonlyArray<readonly [number, number, number]> = [
+            [523.25, 0.0, 0.09],
+            [659.25, 0.085, 0.09],
+            [783.99, 0.17, 0.09],
+            [1046.5, 0.255, 0.16],
+            [987.77, 0.42, 0.09],
+            [1046.5, 0.51, 0.12],
+            [1318.51, 0.63, 0.12],
+            [1567.98, 0.75, 0.42],
+          ];
+          notes.forEach(([f, off, dur]) => {
+            gbOsc(f, 'square', now + off, dur, 0.2);
+          });
+          gbOsc(261.63, 'triangle', now + 0.255, 0.22, 0.18);
+          gbOsc(392.0, 'triangle', now + 0.75, 0.44, 0.2);
+          break;
+        }
+        case 'success': {
+          // Bright Game Boy item-get chime (C5 -> E5 -> G5 -> C6)
+          [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
+            gbOsc(f, 'square', now + i * 0.065, i === 3 ? 0.28 : 0.085, 0.19);
+          });
+          gbOsc(261.63, 'triangle', now + 0.195, 0.3, 0.16);
+          break;
+        }
+        case 'error': {
+          // Classic Game Boy denied low step-buzz + 8-bit noise crunch
+          gbOsc(196.0, 'square', now, 0.095, 0.22, 146.83);
+          gbOsc(130.81, 'square', now + 0.09, 0.21, 0.24, 92.5);
+          gbOsc(65.41, 'triangle', now, 0.28, 0.18);
+          gbNoise(now, 0.18, 0.14, 950, 260);
+          break;
+        }
+        case 'victory': {
+          // Classic 8-bit Pokédex Capture Victory phrase (C5 -> E5 -> G5 -> C6 -> G5 -> C6!)
+          const phrase: ReadonlyArray<readonly [number, number, number]> = [
+            [523.25, 0.0, 0.09],
+            [659.25, 0.085, 0.09],
+            [783.99, 0.17, 0.09],
+            [1046.5, 0.255, 0.18],
+            [783.99, 0.44, 0.09],
+            [1046.5, 0.53, 0.38],
+          ];
+          phrase.forEach(([f, off, d]) => {
+            gbOsc(f, 'square', now + off, d, 0.2);
+          });
+          gbOsc(261.63, 'triangle', now + 0.53, 0.4, 0.18);
+          break;
+        }
+        case 'penaltyReset': {
+          gbOsc(220.0, 'square', now, 0.14, 0.22, 110.0);
+          gbOsc(110.0, 'square', now + 0.13, 0.28, 0.24, 65.0);
+          gbNoise(now, 0.24, 0.16, 1200, 220);
+          break;
+        }
+        case 'hintStart': {
+          // Telemetry decrypt arcade sequence
+          [783.99, 987.77, 1174.66, 987.77, 1318.51, 1567.98].forEach((f, i) => {
+            gbOsc(f, 'square', now + i * 0.048, 0.055, 0.14);
+          });
+          break;
+        }
+        case 'hintReveal': {
+          // Sparkling Game Boy clue discovered chime
+          [880.0, 1108.73, 1318.51, 1760.0].forEach((f, i) => {
+            gbOsc(f, 'square', now + i * 0.052, i === 3 ? 0.24 : 0.07, 0.16);
+          });
+          gbOsc(440.0, 'triangle', now + 0.156, 0.26, 0.14);
+          break;
+        }
+        case 'powerUp': {
+          // Iconic Game Boy DMG-01 boot chime + rising synth power-up
+          gbOsc(180, 'triangle', now, 0.32, 0.18, 920);
+          gbOsc(1046.5, 'square', now + 0.28, 0.06, 0.22);
+          gbOsc(2093.0, 'square', now + 0.34, 0.45, 0.22);
+          gbOsc(523.25, 'triangle', now + 0.34, 0.45, 0.16);
+          break;
+        }
+        case 'victoryLong': {
+          const notes = [523.25, 523.25, 523.25, 523.25, 415.3, 466.16, 523.25, 466.16, 523.25];
+          const bass = [261.63, 261.63, 261.63, 261.63, 207.65, 233.08, 261.63, 233.08, 261.63];
+          notes.forEach((f, i) => {
+            const dur = i === 3 || i === 8 ? 0.24 : 0.11;
+            gbOsc(f, 'square', now + i * 0.14, dur, 0.2);
+            gbOsc(bass[i], 'triangle', now + i * 0.14, dur, 0.16);
+          });
+          break;
+        }
+        case 'hologram': {
+          // CRT holographic beam-in 8-bit shimmer
+          gbOsc(440, 'square', now, 0.28, 0.16, 1320);
+          gbOsc(880, 'square', now + 0.04, 0.08, 0.16);
+          gbOsc(1760, 'square', now + 0.12, 0.14, 0.14);
+          gbOsc(220, 'triangle', now, 0.34, 0.14, 440);
+          break;
+        }
+        case 'pokeballDrop': {
+          const tImpact = now;
 
-        const snLen = 0.5;
-        const sBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * snLen), ctx.sampleRate);
-        const sd = sBuf.getChannelData(0);
-        for (let i = 0; i < sd.length; i++) sd[i] = Math.random() * 2 - 1;
-        const sSrc = ctx.createBufferSource();
-        sSrc.buffer = sBuf;
-        const hp = ctx.createBiquadFilter();
-        hp.type = 'highpass';
-        hp.frequency.setValueAtTime(7000, t3);
-        const sG = ctx.createGain();
-        sG.gain.setValueAtTime(0.0001, t3);
-        sG.gain.exponentialRampToValueAtTime(0.028, t3 + 0.05);
-        sG.gain.exponentialRampToValueAtTime(0.001, t3 + 0.45);
-        sSrc.connect(hp);
-        hp.connect(sG);
-        sG.connect(sfxMaster);
-        sSrc.start(t3);
+          const thud = ctx.createOscillator();
+          const thudG = ctx.createGain();
+          const thudLp = ctx.createBiquadFilter();
+          thud.type = 'sine';
+          thud.frequency.setValueAtTime(145, tImpact);
+          thud.frequency.exponentialRampToValueAtTime(42, tImpact + 0.22);
+          thudLp.type = 'lowpass';
+          thudLp.frequency.value = 380;
+          thudLp.Q.value = 0.7;
+          thudG.gain.setValueAtTime(0.0001, tImpact);
+          thudG.gain.exponentialRampToValueAtTime(0.36, tImpact + 0.004);
+          thudG.gain.exponentialRampToValueAtTime(0.001, tImpact + 0.25);
+          thud.connect(thudLp);
+          thudLp.connect(thudG);
+          thudG.connect(sfxMaster);
+          thud.start(tImpact);
+          thud.stop(tImpact + 0.27);
 
-        [1320, 1760, 2200].forEach((f, k) => {
-          const ch = ctx.createOscillator();
-          const chG = ctx.createGain();
-          const t = t3 + 0.02 + k * 0.13;
-          ch.type = 'sine';
-          ch.frequency.setValueAtTime(f, t);
-          chG.gain.setValueAtTime(0.0001, t);
-          chG.gain.exponentialRampToValueAtTime(0.06, t + 0.02);
-          chG.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
-          ch.connect(chG);
-          chG.connect(sfxMaster);
-          ch.start(t);
-          ch.stop(t + 0.26);
-        });
+          const shell = ctx.createOscillator();
+          const shellG = ctx.createGain();
+          const shellLp = ctx.createBiquadFilter();
+          shell.type = 'triangle';
+          shell.frequency.setValueAtTime(320, tImpact);
+          shell.frequency.exponentialRampToValueAtTime(88, tImpact + 0.065);
+          shellLp.type = 'lowpass';
+          shellLp.frequency.value = 920;
+          shellG.gain.setValueAtTime(0.0001, tImpact);
+          shellG.gain.exponentialRampToValueAtTime(0.22, tImpact + 0.003);
+          shellG.gain.exponentialRampToValueAtTime(0.001, tImpact + 0.085);
+          shell.connect(shellLp);
+          shellLp.connect(shellG);
+          shellG.connect(sfxMaster);
+          shell.start(tImpact);
+          shell.stop(tImpact + 0.1);
 
-        const t4 = now + 0.65;
-        const thud = ctx.createOscillator();
-        const thudG = ctx.createGain();
-        thud.type = 'sine';
-        thud.frequency.setValueAtTime(120, t4);
-        thud.frequency.exponentialRampToValueAtTime(38, t4 + 0.42);
-        thudG.gain.setValueAtTime(0.0001, t4);
-        thudG.gain.exponentialRampToValueAtTime(0.26, t4 + 0.05);
-        thudG.gain.exponentialRampToValueAtTime(0.001, t4 + 0.5);
-        thud.connect(thudG);
-        thudG.connect(sfxMaster);
-        thud.start(t4);
-        thud.stop(t4 + 0.55);
+          gbNoise(tImpact, 0.095, 0.12, 620, 190);
+          break;
+        }
+        case 'pokemonHop': {
+          gbOsc(240, 'triangle', now, 0.08, 0.14, 420);
+          gbOsc(480, 'square', now + 0.015, 0.055, 0.06, 720);
+          break;
+        }
+        case 'pokemonBounce': {
+          gbOsc(155, 'sine', now, 0.14, 0.25, 56);
+          gbOsc(280, 'triangle', now, 0.11, 0.14, 150);
+          break;
+        }
+        case 'pokeballOpen': {
+          gbOsc(780, 'square', now, 0.085, 0.14, 340);
 
-        const cry = ctx.createOscillator();
-        const crySub = ctx.createOscillator();
-        const cryG = ctx.createGain();
-        cry.type = 'sawtooth';
-        cry.frequency.setValueAtTime(180, t4);
-        cry.frequency.exponentialRampToValueAtTime(520, t4 + 0.55);
-        crySub.type = 'square';
-        crySub.frequency.setValueAtTime(90, t4);
-        crySub.frequency.exponentialRampToValueAtTime(260, t4 + 0.55);
-        cryG.gain.setValueAtTime(0.0001, t4);
-        cryG.gain.exponentialRampToValueAtTime(0.16, t4 + 0.06);
-        cryG.gain.setValueAtTime(0.12, t4 + 0.3);
-        cryG.gain.exponentialRampToValueAtTime(0.001, t4 + 0.8);
-        const cryLFO = ctx.createOscillator();
-        const cryLfoG = ctx.createGain();
-        cryLFO.frequency.setValueAtTime(28, t4);
-        cryLfoG.gain.setValueAtTime(14, t4);
-        cryLFO.connect(cryLfoG);
-        cryLfoG.connect(cry.frequency);
-        cryLFO.start(t4);
-        cryLFO.stop(t4 + 0.85);
-        cry.connect(cryG);
-        crySub.connect(cryG);
-        cryG.connect(sfxMaster);
-        cry.start(t4);
-        crySub.start(t4);
-        cry.stop(t4 + 0.85);
-        crySub.stop(t4 + 0.85);
+          const t2 = now + 0.14;
+          gbNoise(t2, 0.26, 0.18, 2400, 480);
+          gbOsc(190, 'sine', t2, 0.18, 0.22, 55);
 
-        const an = ctx.createOscillator();
-        const anG = ctx.createGain();
-        an.type = 'triangle';
-        an.frequency.setValueAtTime(880, t4);
-        an.frequency.exponentialRampToValueAtTime(1320, t4 + 0.25);
-        anG.gain.setValueAtTime(0.0001, t4);
-        anG.gain.exponentialRampToValueAtTime(0.05, t4 + 0.02);
-        anG.gain.exponentialRampToValueAtTime(0.001, t4 + 0.3);
-        an.connect(anG);
-        anG.connect(sfxMaster);
-        an.start(t4);
-        an.stop(t4 + 0.32);
-        break;
+          const t3 = now + 0.34;
+          gbOsc(260, 'square', t3, 0.56, 0.13, 1240);
+          [1318.51, 1760.0, 2093.0].forEach((f, k) => {
+            gbOsc(f, 'square', t3 + 0.02 + k * 0.11, 0.2, 0.09);
+          });
+
+          const t4 = now + 0.64;
+          gbOsc(125, 'sine', t4, 0.44, 0.26, 38);
+          gbOsc(196, 'sawtooth', t4, 0.55, 0.16, 523.25);
+          gbOsc(98, 'square', t4, 0.55, 0.12, 261.63);
+          gbOsc(880, 'triangle', t4, 0.28, 0.08, 1320);
+          break;
+        }
+        case 'penalty': {
+          // Urgent 8-bit hazard siren
+          gbOsc(880, 'square', now, 0.13, 0.2);
+          gbOsc(622.25, 'square', now + 0.14, 0.14, 0.2);
+          gbOsc(880, 'square', now + 0.29, 0.14, 0.18);
+          break;
+        }
+        case 'penaltyComplete': {
+          // Uplifting 8-bit "shield restored" arpeggio
+          [392.0, 493.88, 587.33, 783.99].forEach((f, i) => {
+            gbOsc(f, 'square', now + i * 0.07, i === 3 ? 0.24 : 0.08, 0.17);
+          });
+          gbOsc(196.0, 'triangle', now + 0.21, 0.26, 0.15);
+          break;
+        }
       }
-      case 'penalty':
-        createOsc(880, 'square', now, 0.14, 0.14);
-        createOsc(620, 'square', now + 0.15, 0.16, 0.14);
-        createOsc(880, 'square', now + 0.32, 0.14, 0.12);
-        break;
-      case 'penaltyComplete':
-        createOsc(523.25, 'triangle', now, 0.15, 0.12);
-        createOsc(659.25, 'triangle', now + 0.1, 0.15, 0.12);
-        createOsc(783.99, 'triangle', now + 0.2, 0.25, 0.14);
-        break;
-      case 'finalCelebration':
-        playFinalCelebration(volume);
-        break;
-    }
 
-    if ('vibrate' in navigator) {
-      if (['ok', 'success', 'victory', 'powerUp', 'penaltyComplete', 'scanFound'].includes(safeSoundName)) {
-        navigator.vibrate(35);
-      } else if (['click', 'toggle'].includes(safeSoundName)) {
-        navigator.vibrate(10);
-      } else if (['error', 'penalty'].includes(safeSoundName)) {
-        navigator.vibrate([50, 50, 50]);
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        if (['ok', 'success', 'victory', 'powerUp', 'penaltyComplete', 'scanFound', 'mapComplete', 'mapFragment'].includes(safeSoundName)) {
+          navigator.vibrate(32);
+        } else if (['click', 'toggle', 'mapOpen'].includes(safeSoundName)) {
+          navigator.vibrate(10);
+        } else if (['error', 'penalty', 'penaltyReset'].includes(safeSoundName)) {
+          navigator.vibrate([45, 40, 45]);
+        }
       }
+    } catch {
+      // ignore audio errors
     }
-  } catch {
-    // ignore audio errors
-  }
+  });
 }
 
 export type ElementalSoundKind =
@@ -2382,18 +2305,14 @@ export type ElementalSoundKind =
 
 export function playElementalErrorSound(element: ElementalSoundKind, volume = 0.34): void {
   if (!soundEnabled || isMutedState) return;
-  if (!audioContext) initAudio();
-  if (!audioContext) return;
-
+  withRunningAudio((ctx, masterBus) => {
   try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
     const sfxMaster = ctx.createGain();
     const clampedVol = Math.max(0.02, Math.min(1, Number.isFinite(volume) ? volume : 0.34));
-    sfxMaster.gain.value = Math.min(2.2, clampedVol / 0.3);
-    sfxMaster.connect(ctx.destination);
+    sfxMaster.gain.value = Math.min(2.4, (clampedVol / 0.3) * 1.15);
+    sfxMaster.connect(masterBus);
 
-    const now = ctx.currentTime;
+    const now = ctx.currentTime + 0.004;
 
     const createOsc = (freq: number, type: OscillatorType, startTime: number, duration: number, gain: number) => {
       const osc = ctx.createOscillator();
@@ -3756,12 +3675,17 @@ export function playElementalErrorSound(element: ElementalSoundKind, volume = 0.
   } catch {
     // ignore audio errors
   }
+  });
 }
 
-// Chiptune 8-bit battle loop used automatically when offline or remote BGM is unreachable
+// Crisp 4-channel Game Boy arcade chiptune loop when offline or remote BGM is unreachable
 const SYNTH_BGM_LEAD = [
   329.63, 392.0, 440.0, 493.88, 523.25, 493.88, 440.0, 392.0,
   349.23, 440.0, 493.88, 587.33, 523.25, 493.88, 440.0, 392.0,
+];
+const SYNTH_BGM_ARP = [
+  659.25, 783.99, 880.0, 783.99, 1046.5, 880.0, 783.99, 659.25,
+  698.46, 880.0, 987.77, 880.0, 1046.5, 987.77, 880.0, 783.99,
 ];
 const SYNTH_BGM_BASS = [
   164.81, 164.81, 196.0, 196.0, 220.0, 220.0, 196.0, 196.0,
@@ -3776,7 +3700,7 @@ function stopSynthBgm(): void {
 }
 
 function ensureAudioContext(): AudioContext | null {
-  if (audioContext) return audioContext;
+  if (audioContext && audioContext.state !== 'closed') return audioContext;
   if (typeof window === 'undefined') return null;
   try {
     const AudioCtx =
@@ -3797,46 +3721,63 @@ function startSynthBgm(): void {
   if (ctx.state === 'suspended') {
     ctx.resume().catch(() => {});
   }
+  const bus = getMasterAudioBus(ctx);
   const playBeat = () => {
     if (!audioContext || !soundEnabled || isMutedState || !bgMusicDesiredActive || bgMusicPausedByLockdown) {
       stopSynthBgm();
       return;
     }
+    if (audioContext.state !== 'running') return;
     try {
-      const ctx = audioContext;
+      const activeCtx = audioContext;
       const idx = synthBgmStep % SYNTH_BGM_LEAD.length;
+      const stepNum = synthBgmStep;
       synthBgmStep += 1;
-      const now = ctx.currentTime;
+      const now = activeCtx.currentTime + 0.004;
 
-      const lead = ctx.createOscillator();
-      const leadGain = ctx.createGain();
+      const lead = activeCtx.createOscillator();
+      const leadGain = activeCtx.createGain();
       lead.type = 'square';
       lead.frequency.setValueAtTime(SYNTH_BGM_LEAD[idx], now);
       leadGain.gain.setValueAtTime(0.0001, now);
-      leadGain.gain.exponentialRampToValueAtTime(0.025, now + 0.015);
-      leadGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.17);
+      leadGain.gain.exponentialRampToValueAtTime(0.042, now + 0.008);
+      leadGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.155);
       lead.connect(leadGain);
-      leadGain.connect(ctx.destination);
+      leadGain.connect(bus);
       lead.start(now);
-      lead.stop(now + 0.18);
+      lead.stop(now + 0.165);
 
-      const bass = ctx.createOscillator();
-      const bassGain = ctx.createGain();
+      if (stepNum % 2 === 1) {
+        const arp = activeCtx.createOscillator();
+        const arpGain = activeCtx.createGain();
+        arp.type = 'square';
+        arp.frequency.setValueAtTime(SYNTH_BGM_ARP[idx], now);
+        arpGain.gain.setValueAtTime(0.0001, now);
+        arpGain.gain.exponentialRampToValueAtTime(0.024, now + 0.006);
+        arpGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+        arp.connect(arpGain);
+        arpGain.connect(bus);
+        arp.start(now);
+        arp.stop(now + 0.1);
+      }
+
+      const bass = activeCtx.createOscillator();
+      const bassGain = activeCtx.createGain();
       bass.type = 'triangle';
       bass.frequency.setValueAtTime(SYNTH_BGM_BASS[idx], now);
       bassGain.gain.setValueAtTime(0.0001, now);
-      bassGain.gain.exponentialRampToValueAtTime(0.032, now + 0.015);
-      bassGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+      bassGain.gain.exponentialRampToValueAtTime(0.056, now + 0.008);
+      bassGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.165);
       bass.connect(bassGain);
-      bassGain.connect(ctx.destination);
+      bassGain.connect(bus);
       bass.start(now);
-      bass.stop(now + 0.19);
+      bass.stop(now + 0.175);
     } catch {
       // ignore scheduler glitch
     }
   };
   playBeat();
-  synthBgmTimer = setInterval(playBeat, 200);
+  synthBgmTimer = setInterval(playBeat, 185);
 }
 
 function startActiveBgm(): void {
@@ -3955,7 +3896,7 @@ function createMiniCelebBus(ctx: AudioContext, volume: number, releaseAtSec: num
   const now = ctx.currentTime;
   const master = ctx.createGain();
   master.gain.setValueAtTime(Math.max(0.001, Math.min(1, volume)), now);
-  master.connect(ctx.destination);
+  master.connect(getMasterAudioBus(ctx));
   miniCelebMasterGains.add(master);
   const cleanupMs = Math.max(150, Math.ceil((releaseAtSec - now) * 1000) + 120);
   window.setTimeout(() => {
@@ -3995,11 +3936,8 @@ export function stopAllCelebrationAudio(): void {
 
 export function startAnarFountainAudio(durationSec = 14.86, volume = 0.08): void {
   if (!soundEnabled || isMutedState) return;
-  if (!audioContext) initAudio();
-  if (!audioContext) return;
+  withRunningAudio((ctx) => {
   try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
     const now = ctx.currentTime;
     const dur = Math.max(0.4, Math.min(16.5, durationSec));
     const noise = getMiniCelebNoiseBuffer(ctx);
@@ -4075,15 +4013,13 @@ export function startAnarFountainAudio(durationSec = 14.86, volume = 0.08): void
   } catch {
     // ignore audio errors
   }
+  });
 }
 
 export function playPatakhaLaunchAudio(durationSec = 0.72, basePitch = 520, volume = 0.22): void {
   if (!soundEnabled || isMutedState) return;
-  if (!audioContext) initAudio();
-  if (!audioContext) return;
+  withRunningAudio((ctx) => {
   try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
     const now = ctx.currentTime;
     const dur = Math.max(0.25, Math.min(1.5, durationSec));
     const noise = getMiniCelebNoiseBuffer(ctx);
@@ -4120,15 +4056,13 @@ export function playPatakhaLaunchAudio(durationSec = 0.72, basePitch = 520, volu
   } catch {
     // ignore audio errors
   }
+  });
 }
 
 export function playPatakhaBurstAudio(power = 1, volume = 0.36): void {
   if (!soundEnabled || isMutedState) return;
-  if (!audioContext) initAudio();
-  if (!audioContext) return;
+  withRunningAudio((ctx) => {
   try {
-    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {});
-    const ctx = audioContext;
     const now = ctx.currentTime;
     const scale = Math.max(0.6, Math.min(1.4, power));
     const noise = getMiniCelebNoiseBuffer(ctx);
@@ -4194,5 +4128,6 @@ export function playPatakhaBurstAudio(power = 1, volume = 0.36): void {
   } catch {
     // ignore audio errors
   }
+  });
 }
 

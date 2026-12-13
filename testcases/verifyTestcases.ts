@@ -2668,7 +2668,7 @@ const tests: Record<string, TestFn> = {
     assert.ok(overlaySrc.includes('p-1 sm:p-1.5'));
     assert.ok(overlaySrc.includes('ResizeObserver'));
     assert.ok(overlaySrc.includes('uprightOverride'));
-    assert.ok(overlaySrc.includes('rotate(90deg)'));
+    assert.ok(overlaySrc.includes('rotate(-90deg)'));
     assert.ok(overlaySrc.includes('unlockState.unlockedIndices'));
     assert.equal(overlaySrc.includes('backdrop-blur'), false);
 
@@ -2970,6 +2970,291 @@ const tests: Record<string, TestFn> = {
 
     const startCodeSrc = readRepoFile('src/components/steps/StartCodeStep.tsx');
     assert.ok(startCodeSrc.includes('inputRef.current?.blur()'));
+  },
+
+  'TC-AUDIT-08': () => {
+    // 1. Leading-whitespace/newline CSV formula neutralization
+    const escapedCsv = csvFromRows([
+      { a: ' =SUM(A1)', b: '\n+cmd', c: '\t@hack', d: '  -1' },
+    ]);
+    assert.ok(escapedCsv.includes("' =SUM(A1)"), 'Space-prefixed formula must be escaped');
+    assert.ok(escapedCsv.includes("'\n+cmd"), 'Newline-prefixed formula must be escaped');
+    assert.ok(escapedCsv.includes("'\t@hack"), 'Tab-prefixed formula must be escaped');
+    assert.ok(escapedCsv.includes("'  -1"), 'Space-prefixed minus formula must be escaped');
+
+    // 2. AdminCreatorPanel inline team password row matches 6-column team table
+    const creatorSrc = readRepoFile('src/components/admin/AdminCreatorPanel.tsx');
+    const resetIdx = creatorSrc.indexOf('{isResettingKey && (');
+    assert.ok(resetIdx !== -1, 'Inline team key reset row must exist');
+    const resetSnippet = creatorSrc.slice(resetIdx, resetIdx + 120);
+    assert.ok(resetSnippet.includes('<td colSpan={6}'), 'Inline reset cell must span 6 columns');
+
+    // 3. Step4Success syncs frozenPropsRef inside useEffect & lists schedulePokemonRevealComplete in deps
+    const step4Src = readRepoFile('src/components/steps/Step4Success.tsx');
+    assert.ok(
+      /useEffect\(\(\)\s*=>\s*\{\s*if\s*\(puzzle\)\s*\{\s*frozenPropsRef\.current\s*=/.test(step4Src),
+      'Step4Success must update frozenPropsRef inside useEffect'
+    );
+    assert.ok(
+      step4Src.includes('handleRevealBeat,\n    schedulePokemonRevealComplete,'),
+      'Step4Success WebGL fallback effect must include schedulePokemonRevealComplete in deps'
+    );
+
+    // 4. App clears signedOutResume before deep-link early returns and uses 28s / 15s jittered polling
+    const appSrc = readRepoFile('src/App.tsx');
+    const removeResumeIdx = appSrc.indexOf('localStorage.removeItem(STORAGE_KEYS.signedOutResume)');
+    const deepLinkIdx = appSrc.indexOf('const deepLink = pendingDeepLinkRef.current;');
+    assert.ok(removeResumeIdx !== -1 && deepLinkIdx !== -1 && removeResumeIdx < deepLinkIdx,
+      'signedOutResume must be cleared before deep-link login early returns'
+    );
+    assert.ok(appSrc.includes('const baseDelayMs = isLockedOut ? 15_000 : 28_000;'));
+    assert.ok(appSrc.includes('const jitterMs = Math.floor(Math.random() * (isLockedOut ? 6_000 : 12_000));'));
+
+    // 5. SQL schema shards EDGE_CACHE rate-limit buckets 8-ways while preserving the 600 cap
+    const sql = readRepoFile('supabase/schema.sql');
+    const shardExpr = "WHEN v_tid = 'EDGE_CACHE' THEN 'edge:' || (floor(random() * 8)::INTEGER)::TEXT";
+    assert.equal(
+      sql.split(shardExpr).length - 1,
+      2,
+      'Both get_starter_puzzle_pack and get_linked_puzzle_pool must shard EDGE_CACHE across 8 buckets'
+    );
+    assert.ok(sql.includes("WHEN v_tid = 'EDGE_CACHE' THEN 600"));
+  },
+
+  'TC-AUDIT-09': async () => {
+    // 1. authenticate_team performs lock-free rate-limit read before crypt() and only writes rate_limit_windows on failures
+    const sql = readRepoFile('supabase/schema.sql');
+    const authFnMatch = sql.match(/CREATE OR REPLACE FUNCTION public\.authenticate_team[\s\S]*?\$\$;/);
+    assert.ok(authFnMatch, 'Missing authenticate_team SQL definition');
+    const authFnSql = authFnMatch[0];
+    const selectHitsIdx = authFnSql.indexOf('SELECT hit_times INTO v_auth_hits');
+    const cryptIdx = authFnSql.indexOf('crypt(v_key');
+    const rlWriteMatches = authFnSql.split('public._check_sliding_rate_limit(v_auth_bucket').length - 1;
+    assert.ok(
+      selectHitsIdx !== -1 && cryptIdx !== -1 && selectHitsIdx < cryptIdx,
+      'authenticate_team must pre-check rate_limit_windows lock-free before crypt()'
+    );
+    assert.equal(
+      rlWriteMatches,
+      2,
+      'authenticate_team must only write rate_limit_windows on failed auth branches (NOT_FOUND & INVALID_KEY)'
+    );
+
+    // 2. App avoids redundant restore call & immediate login save on routine logins, and scans local cache immediately
+    const appSrc = readRepoFile('src/App.tsx');
+    assert.ok(appSrc.includes('const shouldFallbackBasicRestore ='), 'Login must gate restore fallback');
+    assert.ok(appSrc.includes('(!regResult.synced ||'), 'Login restore fallback must skip when regResult synced');
+    assert.ok(
+      appSrc.includes("immediate: Boolean(\n            !regResult.synced ||"),
+      'Post-login save must coalesce unless urgent'
+    );
+    assert.ok(
+      appSrc.includes('const hasLocalSummaries = puzzleSummariesRef.current.length > 0;'),
+      'QR scan must check local catalog before awaiting server epoch'
+    );
+
+    // 3. Backend uses 3 auth attempts under bursts & wraps fetchTeamBlockStatus in SingleflightCoalescer + BACKGROUND priority
+    const backendSrc = readRepoFile('src/services/gameBackend.ts');
+    assert.ok(
+      backendSrc.includes('for (let attempt = 0; attempt < 3; attempt++)'),
+      'authenticateTeamCredentials must support 3 burst retry attempts'
+    );
+    assert.ok(
+      backendSrc.includes('const blockStatusCoalescer = new SingleflightCoalescer();'),
+      'fetchTeamBlockStatus must use SingleflightCoalescer'
+    );
+    assert.ok(
+      backendSrc.includes("requestScheduler.schedule(RequestPriority.BACKGROUND, () =>\n        withPromiseTimeout(\n          client.rpc('check_team_block_status'"),
+      'fetchTeamBlockStatus must schedule check_team_block_status via BACKGROUND priority'
+    );
+
+    // 4. Behavioral check: fetchTeamBlockStatus singleflight returns server payload & falls back cleanly on RPC failure
+    const prevFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 10));
+      return new Response(
+        JSON.stringify({
+          epoch: 1,
+          isBlocked: false,
+          blockedReason: '',
+          sessionRevoked: false,
+          tabSwitchLimit: 0,
+          tabSwitchLimits: { mode: 'overall', overall: 0, l1: 0, l2: 0, l3: 0 },
+          tabSwitches: 0,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const [r1, r2] = await Promise.all([
+        fetchTeamBlockStatus('T001', 'sid_coalesce_test'),
+        fetchTeamBlockStatus('T001', 'sid_coalesce_test'),
+      ]);
+      assert.equal(r1.fromServer, true);
+      assert.equal(r2.fromServer, true);
+      assert.equal(calls, 1, 'Concurrent identical fetchTeamBlockStatus calls must coalesce into 1 RPC');
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  },
+
+  'TC-EDGE-09': async () => {
+    const prevFetch = globalThis.fetch;
+    try {
+      // 1. /api/starter-pack HEAD & upstream malformed JSON shape -> 502
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(['unexpected-array']), { status: 200 })) as typeof fetch;
+      const spBadUpstream = await starterPackHandler(
+        new Request('https://example.com/api/starter-pack?epoch=77&v=1', { method: 'GET' })
+      );
+      assert.equal(spBadUpstream.status, 502);
+
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            epoch: 78,
+            catalogVersion: 1,
+            puzzles: [{ id: 1, linkid: 'HEAD01', requiresStartCode: true }],
+            memes: [],
+          }),
+          { status: 200 }
+        )) as typeof fetch;
+      const spHead = await starterPackHandler(
+        new Request('https://example.com/api/starter-pack?epoch=78&v=1', { method: 'HEAD' })
+      );
+      assert.equal(spHead.status, 200);
+      assert.equal(await spHead.text(), '');
+      assert.ok((spHead.headers.get('ETag') || '').startsWith('W/"sp-78-1-'));
+
+      // 2. /api/puzzle-pool rejects null, array, oversized bodies, >256 startCode, and non-object upstream JSON
+      for (const badBody of ['null', '[]', '', 'x'.repeat(2100)]) {
+        const res = await puzzlePoolHandler(
+          new Request('https://example.com/api/puzzle-pool?rootId=1&epoch=1&v=1', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: badBody,
+          })
+        );
+        assert.equal(res.status, 400);
+      }
+      const tooLongCodeRes = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=1&epoch=1&v=1', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ startCode: 'A'.repeat(257) }),
+        })
+      );
+      assert.equal(tooLongCodeRes.status, 400);
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(null), { status: 200 })) as typeof fetch;
+      const poolBadUpstream = await puzzlePoolHandler(
+        new Request('https://example.com/api/puzzle-pool?rootId=77&epoch=77&v=1', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ startCode: 'EDGE77' }),
+        })
+      );
+      assert.equal(poolBadUpstream.status, 502);
+
+      // 3. /api/restore-state rejects malformed bodies, returns 502 on array/null upstream, and sanitizes map indices
+      for (const badBody of ['null', '[]', 'x'.repeat(4200)]) {
+        const res = await restoreStateHandler(
+          new Request('https://example.com/api/restore-state', {
+            method: 'POST',
+            body: badBody,
+          })
+        );
+        assert.equal(res.status, 400);
+        assert.match(res.headers.get('Cache-Control') || '', /no-store/);
+      }
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(['invalid-array']), { status: 200 })) as typeof fetch;
+      const rsBadUpstream = await restoreStateHandler(
+        new Request('https://example.com/api/restore-state', {
+          method: 'POST',
+          body: JSON.stringify({ tid: 'T001', sessionId: 'S1', sessionToken: 'TOK1', epoch: 1 }),
+        })
+      );
+      assert.equal(rsBadUpstream.status, 502);
+
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            found: true,
+            epoch: 2,
+            teamState: {
+              tid: 'T001',
+              teamName: 'Map Check',
+              score: 10,
+              solved: [1],
+              unlocked: [1, 2],
+              hintsUsed: [],
+              currentPuzzle: 2,
+              gameplayState: {
+                collectedMapPuzzles: [1, -3, 1],
+                unlockedMapParts: [null, '', false, 1.5, -1, 2, 99, 'bad', 2],
+                mapCompleted: false,
+              },
+              penalty: { wrongAttempts: 0, pointsLost: 0, tabSwitches: 0, hintCount: 0 },
+            },
+          }),
+          { status: 200 }
+        )) as typeof fetch;
+      const rsMapRes = await restoreStateHandler(
+        new Request('https://example.com/api/restore-state', {
+          method: 'POST',
+          body: JSON.stringify({ tid: 'T001', sessionId: 'S_MAP', sessionToken: 'TOK_MAP', epoch: 2 }),
+        })
+      );
+      assert.equal(rsMapRes.status, 200);
+      const rsMapJson = (await rsMapRes.json()) as {
+        resume: { unlockedMapParts: number[]; collectedMapPuzzles: number[] };
+      };
+      assert.deepEqual(rsMapJson.resume.unlockedMapParts, [2]);
+      assert.deepEqual(rsMapJson.resume.collectedMapPuzzles, [1]);
+
+      // 4. Vercel deployment config, Git ignore rules & public asset integrity
+      const vercelCfg = JSON.parse(readRepoFile('vercel.json')) as {
+        rewrites?: Array<{ source: string; destination: string }>;
+        headers?: Array<{ source: string; headers: Array<{ key: string; value: string }> }>;
+      };
+      assert.ok((vercelCfg.rewrites || []).some((r) => r.source === '/admin' && r.destination === '/index.html'));
+      assert.ok((vercelCfg.rewrites || []).some((r) => r.source.includes('(?!api/|assets/')));
+      const rootHeaders = vercelCfg.headers?.[0]?.headers || [];
+      const csp = rootHeaders.find((h) => h.key.toLowerCase() === 'content-security-policy')?.value || '';
+      assert.ok(csp.includes("frame-ancestors 'none'"));
+      assert.ok(csp.includes('https://*.supabase.co'));
+
+      const gitignore = readRepoFile('.gitignore');
+      for (const rule of ['.env', '.env.*', '!.env.example', 'dist/', '.vercel', 'node_modules/']) {
+        assert.ok(gitignore.includes(rule), `.gitignore must include ${rule}`);
+      }
+
+      const gameCfg = getGameConfig();
+      const assetFiles = [
+        'public/pokeball-192x192.png',
+        'public/pokeball-512x512.png',
+        'public/pokeball-apple-touch-icon.png',
+        'public/pokeball-maskable-512x512.png',
+        'public/assets/img/og-card.jpg',
+        'public/assets/img/pokeball.svg',
+        'public/assets/sound.mp3',
+        'public/assets/minicelebration.mp3',
+        ...gameCfg.languages.map((l) => `public/${l.icon}`),
+        ...gameCfg.missionTypes.map((m) => `public/${m.icon}`),
+        ...gameCfg.missionGroups.flatMap((g) => g.missions.map((m) => `public/${m.icon}`)),
+      ];
+      for (const rel of new Set(assetFiles)) {
+        assert.equal(fs.existsSync(path.join(ROOT_DIR, rel)), true, `Missing static asset ${rel}`);
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   },
 };
 

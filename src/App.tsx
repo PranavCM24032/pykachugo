@@ -47,6 +47,7 @@ import {
   getRememberedTeamInfo,
   getSavedGameState,
   getSyncStatusSnapshot,
+  getTeamMapStateLocal,
   getTeamScoreStateLocal,
   hasPendingPointMutationsIdb,
   hasRemoteBackend,
@@ -82,6 +83,7 @@ import {
   saveRememberedTeamInfo,
   saveTeamGameplayStateToDb,
   setActiveTeamSession,
+  saveTeamMapStateLocal,
   saveTeamScoreStateLocal,
   type SavedGameState,
   type TabSwitchLimitsConfig,
@@ -403,6 +405,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   const [newlyUnlockedMapIndices, setNewlyUnlockedMapIndices] = useState<number[]>([]);
   const [hasUnseenMapUpdate, setHasUnseenMapUpdate] = useState(false);
   const [ballOpenedMapRevealKey, setBallOpenedMapRevealKey] = useState<number | null>(null);
+  const [pokemonRevealCompletedKey, setPokemonRevealCompletedKey] = useState<number | null>(null);
   const ballOpenStageElRef = useRef<HTMLDivElement | null>(null);
   const [completedDustRevealKey, setCompletedDustRevealKey] = useState<number | null>(null);
   const [orbAbsorbPulse, setOrbAbsorbPulse] = useState(false);
@@ -575,13 +578,31 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
 
   const isLoggedIn = Boolean(currentTeamTid && currentTeamTid.trim() !== '');
   const canUseMapOrb =
-    isLoggedIn && currentStep !== 0 && currentStep !== 1 && mapConfig.enabled;
+    isLoggedIn &&
+    currentStep !== 0 &&
+    currentStep !== 1 &&
+    (mapConfig.enabled ||
+      mapCompleted ||
+      unlockedMapParts.length > 0 ||
+      collectedMapPuzzles.length > 0);
   const teamKey = currentTeamTid ? currentTeamTid.trim().toUpperCase() : '';
   const currentTeamTidRef = useRef(currentTeamTid);
   currentTeamTidRef.current = currentTeamTid;
   const isRegSubmittingRef = useRef(isRegSubmitting);
   isRegSubmittingRef.current = isRegSubmitting;
   tabSwitchCountRef.current = tabSwitchCount;
+
+  useEffect(() => {
+    initAudio();
+  }, []);
+
+  const openExplorerMap = useCallback(() => {
+    if (!canUseMapOrb) return;
+    playSound(mapUnlockState.isComplete && hasUnseenMapUpdate ? 'mapComplete' : 'mapOpen', 0.26);
+    setHasUnseenMapUpdate(false);
+    setCompletedDustRevealKey((prev) => (prev === revealKey ? prev : revealKey));
+    setMapOverlayOpen(true);
+  }, [canUseMapOrb, mapUnlockState.isComplete, hasUnseenMapUpdate, revealKey]);
 
   useEffect(() => {
     if (!canUseMapOrb) {
@@ -1894,21 +1915,28 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           const restoredHints = remoteProg
             ? Array.from(new Set([...localScoreState.hintsUsed, ...remoteProg.hintsUsed])).sort((a, b) => a - b)
             : localScoreState.hintsUsed;
+          const localMapForTid = getTeamMapStateLocal(tid);
+          const savedMatchesTid =
+            String(savedState.currentTeamTid || '').trim().toUpperCase() === tid;
           const restoredCollectedMap = Array.from(
             new Set([
-              ...normalizeCollectedPuzzleIds(savedState.collectedMapPuzzles),
+              ...localMapForTid.collectedMapPuzzles,
+              ...(savedMatchesTid ? normalizeCollectedPuzzleIds(savedState.collectedMapPuzzles) : []),
               ...normalizeCollectedPuzzleIds(remoteProg?.gameplayState?.collectedMapPuzzles),
             ])
           ).sort((a, b) => a - b);
           const restoredUnlockedMapParts = normalizeUnlockedMapParts(
             [
-              ...(savedState.unlockedMapParts || []),
+              ...localMapForTid.unlockedMapParts,
+              ...(savedMatchesTid ? (savedState.unlockedMapParts || []) : []),
               ...(remoteProg?.gameplayState?.unlockedMapParts || []),
             ],
             MAX_MAP_FRAGMENTS
           );
           const restoredMapDone = Boolean(
-            savedState.mapCompleted || remoteProg?.gameplayState?.mapCompleted
+            localMapForTid.mapCompleted ||
+              (savedMatchesTid && savedState.mapCompleted) ||
+              remoteProg?.gameplayState?.mapCompleted
           );
           const hasQueuedBootPoints = remoteProg
             ? await hasPendingPointMutationsIdb(tid, activeBootEpoch)
@@ -3537,25 +3565,28 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         .catch(() => null)
         .finally(bumpLoginTask);
 
-      // Call lightweight /api/restore-state in parallel for returning teams or unknown state (skip on fresh start)
-      const basicRestorePromise =
-        isBrowserOnline() && resolvedSessionToken && auth.team.hasProgress !== false
-          ? restoreTeamBasicStateViaApi({
+      // If starter catalog summaries already exist in local cache, don't stall login waiting on remote starter-pack check
+      const regResult = await regPromise;
+      const shouldFallbackBasicRestore =
+        isBrowserOnline() &&
+        Boolean(resolvedSessionToken) &&
+        auth.team.hasProgress !== false &&
+        (!regResult.synced ||
+          (auth.team.hasProgress === true &&
+            regResult.teamProgress.solved.length === 0 &&
+            Number(regResult.teamProgress.score || 0) === 0 &&
+            (regResult.teamProgress.stateVersion || 1) <= 1));
+      const basicRestoreResult = shouldFallbackBasicRestore
+        ? await Promise.race([
+            restoreTeamBasicStateViaApi({
               tid: resolvedTid,
               sessionId: nextSessionId,
               sessionToken: resolvedSessionToken,
               epoch: authServerEpoch,
-            }).catch(() => null)
-          : Promise.resolve(null);
-
-      // If starter catalog summaries already exist in local cache, don't stall login waiting on remote starter-pack check
-      const [regResult, basicRestoreResult] = await Promise.all([
-        regPromise,
-        Promise.race([
-          basicRestorePromise,
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1500)),
-        ]),
-      ]);
+            }).catch(() => null),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+          ])
+        : null;
       const catalogResult = hasCachedCatalogLocally
         ? await Promise.race([
             catalogPromise,
@@ -3986,6 +4017,12 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       clearPenalty();
       playSound('powerUp');
 
+      try {
+        localStorage.removeItem(STORAGE_KEYS.signedOutResume);
+      } catch {
+        // ignore storage errors
+      }
+
       const deepLink = pendingDeepLinkRef.current;
       if (deepLink && (deepLink.linkId || deepLink.memeId || deepLink.rawSlug)) {
         try {
@@ -4095,12 +4132,6 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
         }
       }
 
-      try {
-        localStorage.removeItem(STORAGE_KEYS.signedOutResume);
-      } catch {
-        // ignore storage errors
-      }
-
       // Explicit sign-in / re-registration always follows:
       // Loader -> Registration (Step 1) -> QR Scanner (Step 2) -> Terminal (Step 3) -> Success (Step 4).
       // Active-screen persistence (e.g. returning to Step 3 Terminal) runs on boot reload when NOT signed out.
@@ -4201,7 +4232,11 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
               : {}),
             updatedAtClient: Date.now(),
           },
-          immediate: true,
+          immediate: Boolean(
+            !regResult.synced ||
+              epochBumpedMidLogin ||
+              (resolvedLoginTimerStart !== null && !regResult.teamProgress.timerStartedAt)
+          ),
         }).catch(() => {});
       }
       setCurrentStep(2);
@@ -4223,7 +4258,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   };
 
   // Sync live overall / level-wise tab-switch auto-block limits & enforce admin block
-  // Optimized for 300+ concurrent players: 60s + 0-15s random jitter, paused while tab is hidden,
+  // Optimized for 300+ concurrent players: 28-40s jittered polling (15-21s when timer-expired), paused while tab is hidden,
   // immediate check on tab return (plus server-side session revocation on block).
   useEffect(() => {
     let cancelled = false;
@@ -4378,8 +4413,8 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       if (cancelled || !currentTeamTid) return;
       if (timerId !== null) window.clearTimeout(timerId);
       const isLockedOut = isGlobalTimerRestrictedRef.current;
-      const baseDelayMs = isLockedOut ? 8_000 : 14_000;
-      const jitterMs = Math.floor(Math.random() * (isLockedOut ? 4_000 : 6_000));
+      const baseDelayMs = isLockedOut ? 15_000 : 28_000;
+      const jitterMs = Math.floor(Math.random() * (isLockedOut ? 6_000 : 12_000));
       timerId = window.setTimeout(() => {
         timerId = null;
         if (cancelled) return;
@@ -4470,9 +4505,22 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
       scanPendingRef.current = true;
       void (async () => {
         try {
-          const liveServerEpoch = isBrowserOnline()
-            ? await fetchServerGameEpoch().catch(() => epoch)
-            : epoch;
+          const hasLocalSummaries = puzzleSummariesRef.current.length > 0;
+          if (hasLocalSummaries && isBrowserOnline()) {
+            void fetchServerGameEpoch()
+              .then((bgServerEpoch) => {
+                if (!isScanStillValid()) return;
+                if (bgServerEpoch > epochRef.current) {
+                  resetSessionStateForEpoch(bgServerEpoch, { clearIdentity: Boolean(scanTid) });
+                  showToast('New game started!', 'info');
+                }
+              })
+              .catch(() => {});
+          }
+          const liveServerEpoch =
+            !hasLocalSummaries && isBrowserOnline()
+              ? await fetchServerGameEpoch().catch(() => epoch)
+              : epoch;
           if (!isScanStillValid()) return;
           const baseScanEpoch = Math.max(epoch, liveServerEpoch);
           const catalog = await retrieveAndCacheStarterPackOnLogin({
@@ -5140,20 +5188,41 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     const solveSeconds = Math.max(0, Math.floor((solvedAt - effectiveStartMs) / 1000));
 
     // Progressive Map Fragment / Completion unlock (links puzzle IDs to exact part arrays or full map)
+    const puzzleRevealMode = resolveEffectiveRevealMode(currentPuzzle);
     const mapResolution = resolvePuzzleMapUnlockEffects({
       mapConfig,
       puzzleId: pid,
       puzzleMapReward: currentPuzzle.mapReward,
-      puzzleRevealMode: resolveEffectiveRevealMode(currentPuzzle),
+      puzzleRevealMode,
       collectedPuzzleIds: collectedMapPuzzles,
       unlockedParts: unlockedMapParts,
       mapCompleted,
     });
     const nextCollectedMap = mapResolution.nextCollectedPuzzleIds;
     const nextUnlockedMapParts = mapResolution.nextUnlockedParts;
-    const nextMapCompleted = mapResolution.nextMapCompleted;
-    const nextMapRewardEvent = mapResolution.event;
-    const nextNewlyUnlockedTiles = mapResolution.newlyUnlockedIndices;
+    const nextMapCompleted =
+      mapResolution.nextMapCompleted || (!isExit && !repeat && puzzleRevealMode === 'map_celebration');
+    const nextMapRewardEvent: MapRewardEvent | null =
+      mapResolution.event ||
+      (!isExit && !repeat && puzzleRevealMode === 'map_celebration'
+        ? {
+            kind: 'complete',
+            puzzleId: pid,
+            unlockedCount: mapConfig.totalFragments,
+            totalFragments: mapConfig.totalFragments,
+            newlyUnlockedIndices: Array.from(
+              { length: mapConfig.totalFragments },
+              (_, idx) => idx
+            ),
+            previewRect: null,
+          }
+        : null);
+    const nextNewlyUnlockedTiles =
+      mapResolution.newlyUnlockedIndices.length > 0
+        ? mapResolution.newlyUnlockedIndices
+        : nextMapCompleted && !mapCompleted
+          ? Array.from({ length: mapConfig.totalFragments }, (_, idx) => idx)
+          : [];
 
     scoreRef.current = newScore;
     setScore(newScore);
@@ -5164,6 +5233,16 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     setMapCompleted(nextMapCompleted);
     setLastMapRewardEvent(nextMapRewardEvent);
     setNewlyUnlockedMapIndices(nextNewlyUnlockedTiles);
+    if (mapResolution.hasReward || (!isExit && !repeat && puzzleRevealMode === 'map_celebration')) {
+      setHasUnseenMapUpdate(true);
+    }
+    if (teamKey) {
+      saveTeamMapStateLocal(teamKey, {
+        collectedMapPuzzles: nextCollectedMap,
+        unlockedMapParts: nextUnlockedMapParts,
+        mapCompleted: nextMapCompleted,
+      });
+    }
     setLastSolveExit(isExit);
     setLastSolveRepeat(repeat && !isExit);
     setLastSolveRepeatPenaltyPoints(repeat && !isExit ? repeatPenalty : 0);
@@ -5462,6 +5541,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
     setNewlyUnlockedMapIndices([]);
     setHasUnseenMapUpdate(false);
     setBallOpenedMapRevealKey(null);
+    setPokemonRevealCompletedKey(null);
     ballOpenStageElRef.current = null;
     setCompletedDustRevealKey(null);
     setOrbAbsorbPulse(false);
@@ -5625,6 +5705,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
   };
 
   const handleCancelSignOut = () => {
+    playSound('cancel', 0.22);
     signOutAttemptRef.current += 1;
     setSignOutVisible(false);
     setSignOutSyncing(false);
@@ -5787,15 +5868,14 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
             }
             onClick={() => {
               if (!canUseMapOrb) return;
-              playSound('toggle', 0.25);
-              setMapOverlayOpen((prev) => {
-                const next = !prev;
-                if (!next) {
-                  setNewlyUnlockedMapIndices([]);
-                }
-                return next;
-              });
-              setHasUnseenMapUpdate(false);
+              if (mapOverlayOpen) {
+                playSound('cancel', 0.22);
+                setMapOverlayOpen(false);
+                setNewlyUnlockedMapIndices([]);
+                setHasUnseenMapUpdate(false);
+              } else {
+                openExplorerMap();
+              }
             }}
             data-speaking={isPokedexSpeaking ? 'true' : 'false'}
             className={`pokedex-speaker-orb${isPokedexSpeaking ? ' is-speaking' : ''}${
@@ -6044,6 +6124,10 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                     active={currentStep === 2}
                     exiting={exitingStep === 2}
                     timerExpired={isGlobalTimerRestricted}
+                    canOpenMap={canUseMapOrb}
+                    isMapComplete={mapUnlockState.isComplete}
+                    mapUnlockedCount={mapUnlockState.unlockedCount}
+                    onOpenMap={openExplorerMap}
                     onScanResult={handleScanResult}
                     onShowToast={showToast}
                     onOpenCameraGuide={(reason) =>
@@ -6117,9 +6201,22 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                     isExit={lastSolveExit}
                     isRepeatSolve={lastSolveRepeat || lastSolveRepeatPenaltyPoints > 0}
                     repeatPenaltyPoints={lastSolveRepeatPenaltyPoints}
+                    canOpenMap={canUseMapOrb}
+                    isMapComplete={mapUnlockState.isComplete}
+                    hasMapReward={
+                      Boolean(lastMapRewardEvent) ||
+                      (Boolean(currentPuzzle) &&
+                        resolveEffectiveRevealMode(currentPuzzle) === 'map_celebration')
+                    }
+                    mapUnlockedCount={mapUnlockState.unlockedCount}
+                    onOpenMap={openExplorerMap}
                     onPokemonBallOpen={(key, stageEl) => {
                       ballOpenStageElRef.current = stageEl;
                       setBallOpenedMapRevealKey(key);
+                    }}
+                    onPokemonRevealComplete={(key, stageEl) => {
+                      ballOpenStageElRef.current = stageEl;
+                      setPokemonRevealCompletedKey(key);
                     }}
                     onShowToast={showToast}
                     celebrationCanvasRef={celebrationCanvasRef}
@@ -6218,6 +6315,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
                 aria-label="Install Offline App"
                 onClick={(e) => {
                   if (e.target === e.currentTarget) {
+                    playSound('cancel', 0.2);
                     setInstallGuideState((prev) => ({ ...prev, visible: false }));
                   }
                 }}
@@ -6362,6 +6460,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
           lastSolveRepeatPenaltyPoints <= 0 &&
           !mapOverlayOpen &&
           ballOpenedMapRevealKey === revealKey &&
+          pokemonRevealCompletedKey === revealKey &&
           completedDustRevealKey !== revealKey &&
           (Boolean(lastMapRewardEvent) ||
             (Boolean(currentPuzzle) &&
@@ -6370,6 +6469,7 @@ const PokedexGameApp: React.FC<PokedexGameAppProps> = ({
               active
               revealKey={revealKey}
               mapRewardEvent={lastMapRewardEvent}
+              unlockedIndices={mapUnlockState.unlockedIndices}
               isMapCelebration={
                 Boolean(currentPuzzle) &&
                 resolveEffectiveRevealMode(currentPuzzle) === 'map_celebration'

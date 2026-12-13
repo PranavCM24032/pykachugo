@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 import { AnimatePresence, motion } from 'motion/react';
+import { Compass } from 'lucide-react';
 import { AppIcon } from '../ui/AppIcon';
 import { playSound } from '../../services/audio';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
@@ -15,6 +16,10 @@ interface Step2ScannerProps {
   active: boolean;
   exiting?: boolean;
   timerExpired?: boolean;
+  canOpenMap?: boolean;
+  isMapComplete?: boolean;
+  mapUnlockedCount?: number;
+  onOpenMap?: () => void;
   onScanResult: (rawCode: string) => void;
   onShowToast: (msg: string, type: 'info' | 'success' | 'error') => void;
   onOpenCameraGuide: (reason: 'inapp' | 'permission') => void;
@@ -83,6 +88,10 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
   active,
   exiting = false,
   timerExpired = false,
+  canOpenMap = false,
+  isMapComplete = false,
+  mapUnlockedCount = 0,
+  onOpenMap,
   onScanResult,
   onShowToast,
   onOpenCameraGuide,
@@ -568,6 +577,26 @@ export const Step2Scanner: React.FC<Step2ScannerProps> = ({
           >
             Manual Override
           </motion.button>
+          {canOpenMap && onOpenMap && (isMapComplete || mapUnlockedCount > 0) && (
+            <motion.button
+              type="button"
+              id="scannerOpenMapBtn"
+              whileHover={{ scale: 1.015 }}
+              whileTap={{ scale: 0.97 }}
+              transition={{ type: 'spring', stiffness: 450, damping: 24 }}
+              onClick={() => {
+                onOpenMap();
+              }}
+              className={`w-full flex items-center justify-center gap-2 px-3 text-[clamp(9px,2.3vw,11px)] font-pixel rounded-xl border transition-colors uppercase tracking-wider cursor-pointer ${
+                isMapComplete
+                  ? 'border-amber-400/75 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 shadow-[0_0_12px_rgba(251,191,36,0.2)]'
+                  : 'border-cyan-500/55 bg-cyan-500/12 text-cyan-200 hover:bg-cyan-500/20'
+              }`}
+            >
+              <Compass className="w-3.5 h-3.5 shrink-0" />
+              <span>{isMapComplete ? 'VIEW COMPLETED MAP' : 'EXPLORER MAP'}</span>
+            </motion.button>
+          )}
         </div>
       </div>
 

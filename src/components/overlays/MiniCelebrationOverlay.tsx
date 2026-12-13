@@ -1639,14 +1639,19 @@ export const MiniCelebrationOverlay: React.FC<MiniCelebrationOverlayProps> = ({
           cf.tilt += cf.vTilt * dt;
           const fade = Math.min(1, cf.life / 0.65);
           const scaleY = Math.max(0.18, Math.abs(Math.cos(cf.tilt)));
-          fgCtx.save();
-          fgCtx.translate(cf.x, cf.y);
-          fgCtx.rotate(cf.rot);
-          fgCtx.scale(1, scaleY);
+          const cosR = Math.cos(cf.rot);
+          const sinR = Math.sin(cf.rot);
+          fgCtx.setTransform(
+            dpr * cosR,
+            dpr * sinR,
+            -dpr * sinR * scaleY,
+            dpr * cosR * scaleY,
+            dpr * cf.x,
+            dpr * cf.y
+          );
           fgCtx.globalAlpha = fade * 0.92;
           fgCtx.fillStyle = cf.color;
           fgCtx.fillRect(-cf.w * 0.5, -cf.h * 0.5, cf.w, cf.h);
-          fgCtx.restore();
         }
         fgCtx.restore();
       }
